@@ -289,6 +289,53 @@ class Approval(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
+class QuotaBlock(Base):
+    """Unified quota block: percentage windows, credits, tokens or money.
+
+    An account can own several blocks (e.g. a Codex account holds the 5-hour
+    window, the weekly window and the spend-control limit; a credit account
+    holds a points balance and an expiry). Every block records where its data
+    came from so official data, manual entries and estimates stay distinct.
+    """
+
+    __tablename__ = "quota_blocks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False, index=True)
+    block_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)  # percent_window | credits | tokens | money
+    label: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    unit: Mapped[str] = mapped_column(String(20), default="percent", nullable=False)  # percent | credits | tokens | usd | cny
+    limit_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    used_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    remaining_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    remaining_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
+    window_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resets_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reset_credits_available: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source: Mapped[str] = mapped_column(String(30), default="manual", nullable=False)  # provider_reported | manual | estimated | simulated
+    is_estimated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_simulated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class QuotaSnapshot(Base):
+    """Historical quota state kept for trend display and verification."""
+
+    __tablename__ = "quota_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    block_key: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+    source: Mapped[str] = mapped_column(String(30), default="provider_reported", nullable=False)
+    data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+
 class AppSetting(Base):
     __tablename__ = "app_settings"
 

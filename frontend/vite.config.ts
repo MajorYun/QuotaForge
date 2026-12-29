@@ -15,16 +15,21 @@ export default defineConfig({
       },
     },
   },
+  optimizeDeps: {
+    exclude: ['monaco-editor'],
+  },
   build: {
     outDir: 'dist',
     sourcemap: false,
-    chunkSizeWarningLimit: 900,
+    chunkSizeWarningLimit: 1400,
     rollupOptions: {
       output: {
         manualChunks: {
           react: ['react', 'react-dom', 'react-router-dom'],
           data: ['@tanstack/react-query', '@tanstack/react-virtual'],
           markdown: ['react-markdown', 'remark-gfm'],
+          editor: ['@monaco-editor/react'],
+          terminal: ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-web-links'],
         },
       },
     },

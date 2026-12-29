@@ -8,9 +8,11 @@ import {
   Gauge,
   LayoutDashboard,
   MessagesSquare,
+  PackageCheck,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Puzzle,
   Settings,
   SquareCheckBig,
   UsersRound,
@@ -39,7 +41,10 @@ const WORKSPACE_NAV: NavItem[] = [
 const RESOURCE_NAV: NavItem[] = [
   { to: '/team', label: 'AI 团队', icon: UsersRound },
   { to: '/providers', label: '平台与账号', icon: Cable },
+  { to: '/quota', label: '额度中心', icon: Gauge },
   { to: '/usage', label: '用量与资源', icon: Gauge },
+  { to: '/extensions', label: '扩展中心', icon: Puzzle },
+  { to: '/delivery', label: '交付中心', icon: PackageCheck },
 ]
 
 export function Sidebar() {
@@ -73,7 +78,7 @@ export function Sidebar() {
             <Icon size={16} strokeWidth={1.85} className={clsx('shrink-0', isActive ? 'text-accent-strong' : 'text-text-faint group-hover:text-text-muted')} />
             {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
             {!sidebarCollapsed && item.to === '/collab' && wsStatus === 'online' && (
-              <span className="ml-auto h-[5px] w-[5px] rounded-full bg-success/80" aria-label="实时连接在线" />
+              <span className="ml-auto h-[5px] w-[5px] rounded-full bg-success opacity-80" aria-label="实时连接在线" />
             )}
           </>
         )}
@@ -90,6 +95,22 @@ export function Sidebar() {
       aria-label="主导航"
     >
       <nav className="flex-1 overflow-y-auto overflow-x-hidden px-2 pb-3 pt-3">
+        <NavLink
+          to="/workbench"
+          title={sidebarCollapsed ? '四区工作台' : undefined}
+          className={clsx(
+            'mb-2 flex h-[32px] items-center gap-2.5 rounded-[6px] border border-[color-mix(in_srgb,var(--accent)_30%,transparent)] bg-accent-soft text-[12.5px] font-medium text-accent-strong transition-colors hover:border-accent',
+            sidebarCollapsed ? 'justify-center px-0' : 'px-2.5',
+          )}
+        >
+          <MessagesSquare size={15} strokeWidth={1.9} className="shrink-0" />
+          {!sidebarCollapsed && (
+            <>
+              <span className="truncate">四区工作台</span>
+              <span className="ml-auto text-[10px] font-normal text-text-faint">对话 · 代码 · 终端</span>
+            </>
+          )}
+        </NavLink>
         {!sidebarCollapsed && <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-text-faint">工作区</div>}
         <div className="space-y-0.5">{WORKSPACE_NAV.map(renderLink)}</div>
 
@@ -140,7 +161,7 @@ export function Sidebar() {
                       )}
                       title={`${project.name} · ${project.path}`}
                     >
-                      <span className={clsx('h-[5px] w-[5px] shrink-0 rounded-full', running ? 'bg-accent' : 'bg-text-faint/50')} />
+                      <span className={clsx('h-[5px] w-[5px] shrink-0 rounded-full', running ? 'bg-accent' : 'bg-text-faint opacity-50')} />
                       <span className="min-w-0 flex-1 truncate">{project.name}</span>
                       {running && <Activity size={11} className="shrink-0 text-accent-strong" aria-label="有任务在运行" />}
                     </button>

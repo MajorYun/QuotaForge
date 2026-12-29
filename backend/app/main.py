@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import projects, providers, tasks, teams, usage, ws
+from .api import git_ext, projects, providers, quota, tasks, teams, terminal, usage, ws
 from .config import get_settings
 from .db import SessionLocal, dispose_engine
 from .events import bus
@@ -43,9 +43,34 @@ async def lifespan(app: FastAPI):
     app.state.engine = engine
     app.state.bus = bus
     await engine.start()
+    # startup quota sync: read official quota once (no high-frequency polling)
+    app.state.quota_sync_task = None
+    try:
+        from .services import quota_service as _qs
+
+        _qs.bootstrap(SessionLocal, bus)
+
+        async def _startup_quota_sync() -> None:
+            try:
+                await _qs.sync_in_background(SessionLocal, bus)
+            except Exception:
+                logging.getLogger("quotaforge.quota").exception("startup quota sync failed")
+
+        app.state.quota_sync_task = asyncio.create_task(_startup_quota_sync())
+    except Exception:
+        pass
     try:
         yield
     finally:
+        task = getattr(app.state, "quota_sync_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+        try:
+            from .providers import _codex_core
+
+            await _codex_core.close_hosts()
+        except Exception:
+            pass
         await engine.stop()
         await dispose_engine()
 
@@ -73,6 +98,9 @@ def create_app() -> FastAPI:
     app.include_router(projects.router)
     app.include_router(tasks.router)
     app.include_router(usage.router)
+    app.include_router(quota.router)
+    app.include_router(git_ext.router)
+    app.include_router(terminal.router)
     app.include_router(ws.router)
 
     @app.get("/api/health")

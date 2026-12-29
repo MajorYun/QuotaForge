@@ -11,8 +11,10 @@ import {
   LayoutDashboard,
   MessagesSquare,
   Moon,
+  PackageCheck,
   PanelLeft,
   PanelRight,
+  Puzzle,
   Search,
   Settings,
   Sparkles,
@@ -89,6 +91,7 @@ export function CommandPalette() {
       close()
     }
     const nav: Array<[string, string, LucideIcon, string]> = [
+      ['四区工作台', '/workbench', MessagesSquare, 'workbench agent terminal editor 工作台 对话 终端 编辑器'],
       ['控制中心', '/', LayoutDashboard, 'dashboard home 首页'],
       ['项目工作台', '/projects', FolderKanban, 'project 项目'],
       ['任务列表 / 看板 / 依赖图', '/tasks', SquareCheckBig, 'task board dag 任务'],
@@ -96,7 +99,10 @@ export function CommandPalette() {
       ['成果中心', '/artifacts', Boxes, 'artifact diff 成果'],
       ['AI 团队', '/team', UsersRound, 'team role agent 团队 角色 智能体'],
       ['平台与账号', '/providers', Cable, 'provider account 平台 账号 模型'],
+      ['统一额度中心', '/quota', Gauge, 'quota credit codex workbuddy 额度 积分 窗口'],
       ['用量与资源', '/usage', Gauge, 'usage quota 用量 额度'],
+      ['扩展中心', '/extensions', Puzzle, 'mcp skills connector extension 扩展 技能 连接器'],
+      ['交付中心', '/delivery', PackageCheck, 'delivery approve merge artifact 交付 审批 合并'],
       ['设置', '/settings', Settings, 'settings 设置'],
     ]
     for (const [label, to, icon, keywords] of nav) {

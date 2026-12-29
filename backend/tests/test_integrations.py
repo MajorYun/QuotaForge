@@ -234,22 +234,41 @@ async def test_cli_providers_do_not_fabricate_capabilities_or_results(client):
     for kind in ("codex", "workbuddy"):
         p = providers[kind]
         assert p["is_mock"] is False
-        assert p["capabilities"]["get_usage"] == "unavailable"
-        assert p["capabilities"]["discover_models"] == "unavailable"
-        r = await client.post(f"/api/providers/{p['id']}/discover-models")
-        assert r.status_code == 400
-        assert "不支持" in r.json()["detail"] or "没有官方" in r.json()["detail"]
-        r = await client.post(f"/api/providers/{p['id']}/check")
-        assert r.status_code == 200
-        body = r.json()
-        binary = "codex" if kind == "codex" else "codebuddy"
-        if shutil.which(binary) is None:
-            assert body["ok"] is False
-            assert body["status"] == "unavailable"
-            assert binary in body["message"] or "未找到" in body["message"]
-        else:
-            assert isinstance(body["ok"], bool)
-            assert body["message"]
+    # WorkBuddy CLI still exposes no official quota/model APIs
+    wb = providers["workbuddy"]
+    assert wb["capabilities"]["get_usage"] == "unavailable"
+    assert wb["capabilities"]["discover_models"] == "unavailable"
+    r = await client.post(f"/api/providers/{wb['id']}/discover-models")
+    assert r.status_code == 400
+    assert "不支持" in r.json()["detail"] or "没有官方" in r.json()["detail"]
+    r = await client.post(f"/api/providers/{wb['id']}/check")
+    assert r.status_code == 200
+    body = r.json()
+    if shutil.which("codebuddy") is None:
+        assert body["ok"] is False
+        assert body["status"] == "unavailable"
+        assert "codebuddy" in body["message"] or "未找到" in body["message"]
+    else:
+        assert isinstance(body["ok"], bool)
+        assert body["message"]
+
+    # Codex declares real App Server capabilities (rate-limit windows + model list)
+    cx = providers["codex"]
+    assert cx["capabilities"]["get_usage"] == "available"
+    assert cx["capabilities"]["discover_models"] == "available"
+    r = await client.post(f"/api/providers/{cx['id']}/check")
+    assert r.status_code == 200
+    body = r.json()
+    if shutil.which("codex") is None and not Path(cx["config"].get("cli_path") or "").exists():
+        assert body["ok"] is False
+        assert body["status"] == "unavailable"
+        assert "codex" in body["message"].lower() or "未找到" in body["message"]
+    else:
+        # binary present: ok only if the user is logged in; discovery works regardless
+        assert isinstance(body["ok"], bool)
+        assert body["message"]
+        r = await client.post(f"/api/providers/{cx['id']}/discover-models")
+        assert r.status_code in (200, 400)
 
     # creating a codex account with chatgpt_login requires no stored credential
     r = await client.post("/api/accounts", json={

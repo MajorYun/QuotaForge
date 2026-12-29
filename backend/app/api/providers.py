@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,8 +44,10 @@ class AccountStatusUpdate(BaseModel):
 
 
 async def _quota_for(db: AsyncSession, account: Account) -> dict:
-    res = await db.execute(select(UsageRecord).where(UsageRecord.account_id == account.id))
-    return compute_account_quota(account, res.scalars().all())
+    """Unified quota view: percentage windows / credits blocks + legacy summary."""
+    from ..services import quota_service
+
+    return await quota_service.quota_view(db, account)
 
 
 async def _capabilities(provider: Provider) -> dict[str, str]:
@@ -427,6 +429,145 @@ async def check_account(account_id: int, db: AsyncSession = Depends(get_db)):
     bus.publish("provider_update", {"provider_id": p.id})
     return {"ok": result.ok, "status": result.status, "message": result.message, "details": result.details,
             "account": account_to_dict(account, p, quota=await _quota_for(db, account))}
+
+
+@router.post("/accounts/{account_id}/quota/sync")
+async def sync_account_quota(account_id: int, db: AsyncSession = Depends(get_db)):
+    """Manually refresh the account's real quota from the official platform."""
+    from ..services import quota_service
+
+    account = await db.get(Account, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    p = await db.get(Provider, account.provider_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="平台不存在")
+    if p.is_mock:
+        raise HTTPException(status_code=400, detail="模拟平台没有官方额度接口，不参与官方额度同步")
+    result = await quota_service.sync_account_usage(db, account, p)
+    await db.commit()
+    if result.get("ok"):
+        bus.publish("quota_update", {"account_id": account.id, "source": "provider_reported"})
+        bus.publish("account_update", {"account_id": account.id})
+    return {
+        "ok": bool(result.get("ok")),
+        "reason": result.get("reason"),
+        "message": result.get("message"),
+        "blocks": result.get("blocks") or [],
+        "account": account_to_dict(account, p, quota=await _quota_for(db, account)),
+    }
+
+
+@router.get("/accounts/{account_id}/quota")
+async def get_account_quota(account_id: int, db: AsyncSession = Depends(get_db)):
+    """Unified quota blocks + snapshot history for one account."""
+    from ..services import quota_service
+
+    account = await db.get(Account, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    p = await db.get(Provider, account.provider_id)
+    quota = await quota_service.quota_view(db, account)
+    return {
+        "account": account_to_dict(account, p, quota=quota),
+        "quota": quota,
+        "snapshots": await quota_service.account_snapshots(db, account_id, limit=120),
+    }
+
+
+class QuotaBlockIn(BaseModel):
+    block_key: str = Field(min_length=1, max_length=120)
+    kind: str = Field(default="credits")
+    label: str = ""
+    unit: str = ""
+    limit: Optional[float] = None
+    used: Optional[float] = None
+    remaining: Optional[float] = None
+    remaining_percent: Optional[float] = None
+    window_minutes: Optional[int] = None
+    resets_at: Optional[str] = None
+    expires_at: Optional[str] = None
+    source: str = "manual"
+    is_estimated: bool = False
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class QuotaBlocksUpdate(BaseModel):
+    blocks: list[QuotaBlockIn] = Field(default_factory=list)
+    source: str = "manual"
+    is_estimated: bool = False
+    mode: str = "replace"  # replace | merge (merge keeps official blocks not touched by the manual edit)
+
+
+@router.put("/accounts/{account_id}/quota/blocks")
+async def set_manual_quota_blocks(account_id: int, payload: QuotaBlocksUpdate, db: AsyncSession = Depends(get_db)):
+    """Set manual / estimated quota blocks (e.g. WorkBuddy points balance & expiry)."""
+    from ..services import quota_model, quota_service
+
+    account = await db.get(Account, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    p = await db.get(Provider, account.provider_id)
+    if p is not None and p.is_mock:
+        raise HTTPException(status_code=400, detail="模拟平台的额度由 Mock 场景生成，不能手动覆盖")
+    if payload.source not in ("manual", "estimated"):
+        raise HTTPException(status_code=400, detail="手动额度块来源只能是 manual 或 estimated；官方额度由适配器同步，不能伪造")
+    incoming: list[dict] = []
+    seen: set[str] = set()
+    for b in payload.blocks:
+        key = b.block_key.strip()
+        if not key or key in seen:
+            raise HTTPException(status_code=400, detail="block_key 必须唯一且非空")
+        seen.add(key)
+        kind = b.kind if b.kind in (quota_model.KIND_PERCENT, quota_model.KIND_CREDITS,
+                                    quota_model.KIND_TOKENS, quota_model.KIND_MONEY) else quota_model.KIND_CREDITS
+        resets_at = quota_model._parse_ts(b.resets_at)
+        expires_at = quota_model._parse_ts(b.expires_at)
+        if b.remaining_percent is not None and not (0 <= b.remaining_percent <= 100):
+            raise HTTPException(status_code=400, detail="remaining_percent 必须在 0-100 之间")
+        incoming.append({
+            "block_key": key, "kind": kind, "label": b.label or key,
+            "unit": b.unit or ("percent" if kind == quota_model.KIND_PERCENT else "credits"),
+            "limit": b.limit, "used": b.used, "remaining": b.remaining,
+            "remaining_percent": b.remaining_percent, "window_minutes": b.window_minutes,
+            "resets_at": resets_at, "expires_at": expires_at,
+            "source": b.source if b.source in ("manual", "estimated") else payload.source,
+            "is_estimated": bool(b.is_estimated or payload.is_estimated),
+            "is_simulated": False, "meta": b.meta or {},
+        })
+    if payload.mode == "merge":
+        # update the blocks the user touched, keep other (e.g. official) blocks as-is
+        existing_rows = await quota_service.list_blocks_rows(db, account.id)
+        by_key = {row.block_key: {"block_key": row.block_key, "kind": row.kind, "label": row.label,
+                                  "unit": row.unit, "limit": row.limit_value, "used": row.used_value,
+                                  "remaining": row.remaining_value,
+                                  "remaining_percent": row.remaining_percent,
+                                  "window_minutes": row.window_minutes,
+                                  "resets_at": row.resets_at, "expires_at": row.expires_at,
+                                  "reset_credits_available": row.reset_credits_available,
+                                  "source": row.source, "is_estimated": bool(row.is_estimated),
+                                  "is_simulated": bool(row.is_simulated), "meta": row.meta or {}}
+                         for row in existing_rows}
+        for item in incoming:
+            by_key[item["block_key"]] = item
+        await quota_service.replace_blocks(db, account, p, list(by_key.values()), source=payload.source,
+                                            snapshot=True, keep_stale=False)
+    else:
+        await quota_service.replace_blocks(db, account, p, incoming, source=payload.source,
+                                            snapshot=True, keep_stale=False)
+    account.quota_source = "manual" if payload.source == "manual" else "estimated"
+    account.quota_updated_at = utcnow()
+    if account.status == "quota_exceeded":
+        quota = await _quota_for(db, account)
+        if not quota.get("exhausted"):
+            account.status = "active"
+            account.status_detail = "手动更新额度后解除额度不足状态"
+    await db.commit()
+    bus.publish("account_update", {"account_id": account.id})
+    bus.publish("quota_update", {"account_id": account.id, "source": payload.source})
+    quota = await _quota_for(db, account)
+    return {"account": account_to_dict(account, p, quota=quota), "quota": quota,
+            "blocks": await quota_service.list_blocks_dicts(db, account_id)}
 
 
 @router.post("/accounts/{account_id}/status")

@@ -139,3 +139,39 @@ async def reject_task(task_id: int, payload: NoteBody, db: AsyncSession = Depend
     await _get_task(db, task_id)
     task = await engine.reject_task(task_id, note=payload.note, actor="user")
     return await task_payload(db, task)
+
+
+class ReassignBody(BaseModel):
+    account_id: int
+    note: str = ""
+
+
+class OverrunBody(BaseModel):
+    approved: bool = True
+    note: str = ""
+
+
+@router.get("/tasks/{task_id}/reassign-candidates")
+async def reassign_candidates(task_id: int, db: AsyncSession = Depends(get_db), engine=Depends(get_engine)):
+    """Legal alternatives (same platform, other active accounts with remaining quota)."""
+    task = await _get_task(db, task_id)
+    candidates = await engine.reassign_candidates(db, task)
+    return {"task_id": task_id, "task_status": task.status, "error_code": task.error_code,
+            "candidates": candidates,
+            "note": "仅列出同一平台下其他可用账号；不会跨平台，也不会绕过平台额度限制"}
+
+
+@router.post("/tasks/{task_id}/reassign")
+async def reassign_task(task_id: int, payload: ReassignBody, db: AsyncSession = Depends(get_db),
+                        engine=Depends(get_engine)):
+    await _get_task(db, task_id)
+    task = await engine.reassign_task(task_id, payload.account_id, actor="user", note=payload.note)
+    return await task_payload(db, task)
+
+
+@router.post("/tasks/{task_id}/budget-overrun")
+async def budget_overrun(task_id: int, payload: OverrunBody, db: AsyncSession = Depends(get_db),
+                         engine=Depends(get_engine)):
+    await _get_task(db, task_id)
+    task = await engine.approve_overrun(task_id, approved=payload.approved, actor="user", note=payload.note)
+    return await task_payload(db, task)

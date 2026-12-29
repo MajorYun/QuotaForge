@@ -44,6 +44,7 @@ from ..serializers import (
     task_to_dict,
     usage_to_dict,
 )
+from . import quota_model, quota_service
 from .usage_calc import aggregate_usage, compute_account_quota
 from .worktree import (
     artifact_kind,
@@ -202,8 +203,61 @@ class Engine:
         return value
 
     async def _quota(self, db: AsyncSession, account: Account) -> dict:
-        res = await db.execute(select(UsageRecord).where(UsageRecord.account_id == account.id))
-        return compute_account_quota(account, res.scalars().all())
+        """Unified quota view: official/manual blocks + legacy limit/usage summary."""
+        try:
+            return await quota_service.quota_view(db, account)
+        except Exception:  # pragma: no cover - never let quota meta break scheduling
+            logger.exception("quota view failed for account %s", account.id)
+            res = await db.execute(select(UsageRecord).where(UsageRecord.account_id == account.id))
+            view = compute_account_quota(account, res.scalars().all())
+            view.setdefault("blocks", [])
+            view.setdefault("low", False)
+            view.setdefault("expiring", False)
+            return view
+
+    def _quota_exhausted(self, account: Account, quota: dict) -> bool:
+        if quota.get("exhausted"):
+            return True
+        if quota.get("limit") is not None and quota.get("remaining") is not None and quota["remaining"] <= 0:
+            return True
+        return account.status == "quota_exceeded"
+
+    def _quota_summary(self, quota: dict) -> str:
+        blocks = quota.get("blocks") or []
+        if blocks:
+            parts = []
+            for b in blocks:
+                rp = b.get("remaining_percent")
+                if b.get("kind") == quota_model.KIND_PERCENT and isinstance(rp, (int, float)):
+                    parts.append(f"{b.get('label') or b.get('block_key')} 剩余 {rp:.1f}%")
+                elif b.get("remaining") is not None:
+                    parts.append(f"{b.get('label') or b.get('block_key')} 剩余 {b.get('remaining')} {b.get('unit')}")
+            if parts:
+                return "；".join(parts)
+        return f"剩余 {quota.get('remaining')} {quota.get('unit')}（上限 {quota.get('limit')}，已用 {quota.get('used')}）"
+
+    async def _notify_quota(self, db: AsyncSession, account: Account, quota: dict) -> None:
+        """Publish low-quota and expiring-resource alerts once per state change."""
+        low = bool(quota.get("low"))
+        expiring_blocks = list(quota.get("expiring_blocks") or [])
+        state = {"low": low, "expiring": sorted(expiring_blocks)}
+        previous = (account.config or {}).get("_quota_alert")
+        if previous == state:
+            return
+        account.config = {**(account.config or {}), "_quota_alert": state}
+        if low:
+            self.bus.publish("quota_alert", {
+                "level": "warning", "kind": "low_quota", "account_id": account.id, "label": account.label,
+                "message": f"账号「{account.label}」额度偏低：{self._quota_summary(quota)}",
+                "quota": {"blocks": quota.get("blocks") or [], "remaining": quota.get("remaining"),
+                          "unit": quota.get("unit"), "next_reset_at": quota.get("next_reset_at")},
+            })
+        if expiring_blocks:
+            self.bus.publish("quota_alert", {
+                "level": "warning", "kind": "expiring", "account_id": account.id, "label": account.label,
+                "message": f"账号「{account.label}」有即将到期/重置的额度块：{', '.join(expiring_blocks)}",
+                "blocks": expiring_blocks, "next_expiry_at": quota.get("next_expiry_at"),
+            })
 
     async def _deps_done(self, db: AsyncSession, task: Task) -> tuple[bool, str]:
         deps = list(task.depends_on or [])
@@ -336,24 +390,18 @@ class Engine:
                                               pre_account.status_detail or f"账号「{pre_account.label}」当前不可用")
                             continue
                         pre_quota = await self._quota(db, pre_account)
-                        pre_remaining = pre_quota["remaining"]
-                        pre_dead = (
-                            pre_account.status == "quota_exceeded"
-                            or (pre_quota["limit"] is not None and pre_remaining is not None and pre_remaining <= 0)
-                        )
+                        pre_dead = self._quota_exhausted(pre_account, pre_quota)
                         if pre_dead:
                             if pre_account.status != "quota_exceeded":
                                 pre_account.status = "quota_exceeded"
-                                pre_account.status_detail = (
-                                    f"额度已用尽：剩余 {pre_remaining} {pre_quota['unit']}"
-                                    f"（上限 {pre_quota['limit']}，已用 {pre_quota['used']}）"
-                                )
+                                pre_account.status_detail = f"额度已用尽：{self._quota_summary(pre_quota)}"
                                 pre_account.quota_updated_at = utcnow()
                                 self.bus.publish("account_update", {"account_id": pre_account.id})
                             await self._block(db, task, "quota_exceeded",
-                                              f"账号「{pre_account.label}」额度不足（已用尽或余额未知），任务已暂停等待恢复",
+                                              f"账号「{pre_account.label}」额度不足（{self._quota_summary(pre_quota)}），任务已暂停等待恢复",
                                               status="quota_exceeded")
                             continue
+                        await self._notify_quota(db, pre_account, pre_quota)
                     deps_ok, dep_reason = await self._deps_done(db, task)
                     if not deps_ok:
                         if dep_reason == "dependency_blocked":
@@ -392,31 +440,39 @@ class Engine:
                                           account.status_detail or f"账号「{account.label}」当前不可用")
                         continue
                     quota = await self._quota(db, account)
-                    if account.status == "quota_exceeded":
-                        await self._block(db, task, "quota_exceeded",
-                                          f"账号「{account.label}」额度不足（已用尽或余额未知），任务已暂停等待恢复",
-                                          status="quota_exceeded")
-                        continue
-                    if quota["limit"] is not None and quota["remaining"] is not None and quota["remaining"] <= 0:
+                    if self._quota_exhausted(account, quota):
                         if account.status != "quota_exceeded":
                             account.status = "quota_exceeded"
-                            account.status_detail = (f"额度已用尽：剩余 {quota['remaining']} {quota['unit']}"
-                                                     f"（上限 {quota['limit']}，已用 {quota['used']}）")
+                            account.status_detail = f"额度已用尽：{self._quota_summary(quota)}"
                             account.quota_updated_at = utcnow()
+                            self.bus.publish("account_update", {"account_id": account.id})
                         await self._block(db, task, "quota_exceeded",
-                                          f"账号「{account.label}」额度不足（剩余 0 {quota['unit']}），任务已暂停等待恢复",
+                                          f"账号「{account.label}」额度不足（{self._quota_summary(quota)}），任务已暂停等待恢复；"
+                                          "可在任务上执行「重新分配」改用同平台的其他可用账号",
                                           status="quota_exceeded")
-                        self.bus.publish("account_update", {"account_id": account.id})
                         continue
+                    await self._notify_quota(db, account, quota)
                     if task.budget_limit is not None:
-                        spent = await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
-                                                .where(UsageRecord.task_id == task.id))
-                        if float(spent or 0.0) >= float(task.budget_limit):
-                            await self._block(db, task, "budget_exhausted",
-                                              f"任务预算已用尽（已消耗 {float(spent):.2f} / 上限 {task.budget_limit}），"
-                                              "请调整任务预算或分工",
-                                              status="quota_exceeded")
-                            continue
+                        spent = float(await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
+                                                      .where(UsageRecord.task_id == task.id)) or 0.0)
+                        if spent >= float(task.budget_limit):
+                            if not (task.audit_report or {}).get("budget_overrun_approved"):
+                                await self._block(db, task, "budget_exhausted",
+                                                  f"任务预算已用尽（已消耗 {spent:.2f} / 上限 {task.budget_limit}），"
+                                                  "请调整任务预算或分工；若确需继续，可提交超预算审批",
+                                                  status="quota_exceeded")
+                                continue
+                    account_budget = float((account.config or {}).get("budget_limit") or 0) or None
+                    if account_budget:
+                        acc_spent = float(await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
+                                                          .where(UsageRecord.account_id == account.id)) or 0.0)
+                        if acc_spent >= account_budget:
+                            if not (account.config or {}).get("budget_overrun_approved"):
+                                await self._block(db, task, "account_budget_exhausted",
+                                                  f"账号「{account.label}」预算已用尽（已消耗 {acc_spent:.2f} / 上限 {account_budget}），"
+                                                  "请调整账号预算或提交超预算审批",
+                                                  status="quota_exceeded")
+                                continue
 
                     running_now = [t for t in running if (t.id in self._active or t.id in running_ids) and t.id != task.id]
                     acc_running = sum(1 for t in running_now if t.assigned_account_id == account.id)
@@ -684,6 +740,9 @@ class Engine:
                     stream = adapter.start_task(req)
                 async for ev in stream:
                     await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
+                if self._should_sync_quota(db, account, provider, acc):
+                    await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)
+                    await self._refresh_account(db, account)
             except CapabilityUnavailable:
                 acc["error"] = {"code": "capability_unavailable", "message": "平台不支持所需能力", "retryable": False}
             except ProviderError as exc:
@@ -944,6 +1003,9 @@ class Engine:
         try:
             async for ev in adapter.start_task(req):
                 await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
+            if self._should_sync_quota(db, account, provider, acc):
+                await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)
+                await self._refresh_account(db, account)
         except CapabilityUnavailable:
             acc["error"] = {"code": "capability_unavailable", "message": "平台不支持审计调用", "retryable": False}
         except ProviderError as exc:
@@ -1148,14 +1210,162 @@ class Engine:
                     quota = await self._quota(db, account)
                     if account.status == "quota_exceeded":
                         raise EngineError(
-                            "账号仍处于额度不足状态，请补充额度或调整角色绑定后再恢复任务",
+                            "账号仍处于额度不足状态，请补充额度、调整角色绑定或使用「重新分配」后再恢复任务",
                             "quota_exceeded", 409)
-                    if quota["limit"] is not None and quota["remaining"] is not None and quota["remaining"] <= 0:
+                    if self._quota_exhausted(account, quota):
                         raise EngineError(
-                            f"账号额度仍然不足（剩余 {quota['remaining']} {quota['unit']}），请补充额度或调整角色绑定",
+                            f"账号额度仍然不足（{self._quota_summary(quota)}），请补充额度或调整角色绑定",
                             "quota_exceeded", 409)
+                    await self._notify_quota(db, account, quota)
             task.resume_requested = bool(task.session_id)
             await self._set_status(db, task, "pending", "用户恢复，等待调度继续执行", error_code=None)
+            await db.commit()
+            self.notify()
+            return task
+
+    async def _refresh_account(self, db: AsyncSession, account: Account) -> None:
+        """Re-read the account row after an out-of-band quota sync (keep the session coherent)."""
+        try:
+            await db.refresh(account)
+        except Exception:  # pragma: no cover
+            logger.debug("refresh account failed", exc_info=True)
+
+    def _should_sync_quota(self, db: AsyncSession, account: Account, provider: Provider, acc: dict) -> bool:
+        """Refresh official quota blocks after a run on a real provider (skip mock & after quota errors)."""
+        err = acc.get("error") or {}
+        if err.get("code") in ("quota_exceeded", "rate_limited"):
+            return False
+        return bool(provider is not None and not provider.is_mock and account is not None)
+
+    def _model_is_api_money(self, provider: Provider, account: Account) -> bool:
+        return bool(provider.is_mock is False and (
+            account.auth_mode == "api_key" or provider.kind == "openai_compatible"
+        ) and provider.kind != "workbuddy")
+
+    async def reassign_candidates(self, db: AsyncSession, task: Task, source: str = "") -> list[dict]:
+        """Legal alternatives for a task: same provider, another enabled account with remaining quota.
+
+        Never crosses platforms, never touches an exhausted/expired account's official limits;
+        a candidate must be ``active`` and, when quota is known, not exhausted.
+        """
+        role = await db.get(Role, task.role_id) if task.role_id else None
+        if role is None or role.provider_id is None or role.account_id is None:
+            return []
+        provider = await db.get(Provider, role.provider_id)
+        source_account = await db.get(Account, role.account_id)
+        model = await db.get(ModelRecord, role.model_id) if role.model_id else None
+        if provider is None or source_account is None or not provider.enabled:
+            return []
+        accounts = (await db.execute(
+            select(Account).where(Account.provider_id == provider.id, Account.id != source_account.id)
+            .order_by(Account.id))).scalars().all()
+        goal_text = str(task.goal or "")
+        task_complexity = "complex" if len(goal_text) > 600 else ("standard" if len(goal_text) > 120 else "simple")
+        existing_runs = set((await db.execute(
+            select(TaskRun.account_id).where(TaskRun.task_id == task.id))).scalars().all())
+        now = utcnow()
+        out: list[dict] = []
+        for acc in accounts:
+            if acc.status not in ("active", "unknown"):
+                continue
+            quota = await self._quota(db, acc)
+            if self._quota_exhausted(acc, quota):
+                continue
+            block = quota_model.pick_scheduling_block(quota.get("blocks") or [])
+            reason_parts = [f"剩余 {quota.get('remaining')} {quota.get('unit')}"
+                            if quota.get("remaining") is not None else "额度未知（不阻断）"]
+            if quota.get("next_reset_at"):
+                reason_parts.append(f"最近窗口重置 {quota['next_reset_at']}")
+            if quota.get("expiring"):
+                reason_parts.append("含即将到期额度块")
+            score = quota_model.account_priority(
+                blocks=quota.get("blocks") or [],
+                model_capabilities=list(model.capabilities or []) if model else [],
+                model_context_window=model.context_window if model else None,
+                role_key=role.template_key,
+                task_complexity=task_complexity,
+                now=now,
+                is_mock=bool(provider.is_mock),
+                is_api_money=self._model_is_api_money(provider, acc),
+            )
+            out.append({
+                "account_id": acc.id, "label": acc.label, "status": acc.status,
+                "remaining": quota.get("remaining"), "unit": quota.get("unit"),
+                "quota_source": quota.get("source"), "next_reset_at": quota.get("next_reset_at"),
+                "expiring": bool(quota.get("expiring")), "used_before": acc.id in existing_runs,
+                "score": score, "reason": "；".join(reason_parts),
+                "status_detail": acc.status_detail,
+            })
+        out.sort(key=lambda c: (c["score"], 0 if c["used_before"] else 1, -c["account_id"]), reverse=True)
+        return out
+
+    async def reassign_task(self, task_id: int, account_id: int, actor: str = "user", note: str = "") -> Task:
+        """User-approved legal reallocation to another account on the same platform.
+
+        Records an explicit Approval, never bypasses platform limits: only an active account
+        with remaining quota is accepted and the task is requeued.
+        """
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            if task.status not in ("quota_exceeded", "blocked", "pending", "paused"):
+                raise EngineError(f"当前状态（{task.status}）不能重新分配", "invalid_state", 409)
+            role = await db.get(Role, task.role_id) if task.role_id else None
+            if role is None or role.provider_id is None:
+                raise EngineError("任务未绑定角色或平台", "role_unbound", 409)
+            old_account = await db.get(Account, role.account_id) if role.account_id else None
+            new_account = await db.get(Account, account_id)
+            if new_account is None:
+                raise EngineError("目标账号不存在", "not_found", 404)
+            if new_account.provider_id != role.provider_id:
+                raise EngineError("只能重新分配到同一平台下的其他账号，不能跨平台绕过额度限制", "invalid_account", 409)
+            if old_account is not None and new_account.id == old_account.id:
+                raise EngineError("目标账号与当前绑定账号相同", "invalid_account", 409)
+            if new_account.status not in ("active", "unknown"):
+                raise EngineError(f"目标账号当前状态为 {new_account.status}，不可用于执行", "account_unavailable", 409)
+            quota = await self._quota(db, new_account)
+            if self._quota_exhausted(new_account, quota):
+                raise EngineError("目标账号额度不可用（已用尽），请先补充额度或选择其他账号", "quota_exceeded", 409)
+            role.account_id = new_account.id
+            old_label = old_account.label if old_account else "?"
+            db.add(Approval(task_id=task.id, action="reassign", actor=actor,
+                            note=clip(f"账号 {old_label} → {new_account.label}: {note}", 1000)))
+            await self._emit(db, task, None, "reassign",
+                             f"用户批准重新分配：{old_label} → {new_account.label}（同平台合法切换，不绕过平台限制）",
+                             {"from_account_id": old_account.id if old_account else None,
+                              "to_account_id": new_account.id, "actor": actor, "note": note})
+            task.error_code = None
+            await self._set_status(db, task, "pending", "已重新分配到其他账号，等待调度继续执行")
+            await db.commit()
+            self.notify()
+            return task
+
+    async def approve_overrun(self, task_id: int, approved: bool = True, actor: str = "user", note: str = "") -> Task:
+        """Record a user decision on continuing a task/account past its budget."""
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            db.add(Approval(task_id=task.id, action="overrun_approve" if approved else "overrun_reject",
+                            actor=actor, note=clip(note, 1000)))
+            report = dict(task.audit_report or {})
+            report["budget_overrun_approved"] = bool(approved)
+            report["budget_overrun_decided_at"] = iso(utcnow())
+            task.audit_report = report
+            bundle = await self._bundle(db, task)
+            account = bundle["account"]
+            if account is not None:
+                cfg = dict(account.config or {})
+                cfg["budget_overrun_approved"] = bool(approved)
+                account.config = cfg
+            if approved and task.status == "quota_exceeded" and task.error_code in ("budget_exhausted", "account_budget_exhausted"):
+                task.error_code = None
+                await self._set_status(db, task, "pending", "用户已批准超预算继续执行")
+            await self._emit(db, task, None, "budget_overrun",
+                             "用户批准超出预算继续执行" if approved else "用户未批准超预算",
+                             {"approved": approved, "actor": actor, "note": note},
+                             level="info" if approved else "warning")
             await db.commit()
             self.notify()
             return task

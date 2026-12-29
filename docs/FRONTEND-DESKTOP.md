@@ -1,6 +1,6 @@
 # QuotaForge 桌面端前端：设计、开发与打包说明
 
-> 分支：`feat/desktop-workbench`（基于现有后端基线提交 `587bb78` 创建；本工作流只修改 `frontend/`、`docs/screenshots/`、`docs/FRONTEND-DESKTOP.md`、`scripts/seed-demo.mjs`、`scripts/build-sidecar.mjs` 与 `.gitignore`，不修改 `backend/` 业务代码与接口。）
+> 分支：`feat/desktop-workbench`（基于现有后端基线提交 `587bb78` 创建；第一阶段只修改 `frontend/`、`docs/screenshots/`、`docs/FRONTEND-DESKTOP.md`、`scripts/seed-demo.mjs`、`scripts/build-sidecar.mjs` 与 `.gitignore`。第二阶段（见 §6.5）在此基础上新增四区工作台、统一额度中心、扩展中心、交付中心，并只新增/修改本人负责的后端接口 `api/terminal.py`、`services/terminal.py`、`api/git_ext.py`、`api/quota.py`、`tests/test_workbench_ext.py`；其余后端文件由并行后端工作流维护。）
 
 ---
 
@@ -8,14 +8,14 @@
 
 | 项目 | 结果 |
 | --- | --- |
-| 前端技术栈 | React 18 + TypeScript 5.6 + Vite 5 + Tailwind CSS 3.4 + TanStack Query / Virtual |
+| 前端技术栈 | React 18 + TypeScript 5.6 + Vite 5 + Tailwind CSS 3.4 + TanStack Query / Virtual + Monaco Editor + xterm.js |
 | 设计系统 | 「Graphite Forge」深色默认 + 完整浅色 + 跟随系统；统一 token、组件与状态样式 |
-| 页面 | 控制中心、项目工作台、AI 团队、平台与账号、任务（列表/看板/依赖图）、实时协作台、成果中心、用量与资源、设置 |
-| 实时数据 | REST + 单条全局 WebSocket（`/api/ws`）；事件批处理、查询失效合并、断线重连与游标补洞 |
+| 页面 | 控制中心、项目工作台、AI 团队、平台与账号、任务（列表/看板/依赖图）、实时协作台、成果中心、用量与资源、设置、四区工作台（`/workbench`）、统一额度中心（`/quota`）、扩展中心（`/extensions`）、交付中心（`/delivery`） |
+| 实时数据 | REST + 单条全局 WebSocket（`/api/ws`）+ 终端 WebSocket（`/api/ws/terminal`）；事件批处理、查询失效合并、断线重连与游标补洞 |
 | 桌面容器 | Tauri 2（原生窗口、WebView2、内置后端边车、原生文件夹/多文件选择、退出时结束后端进程） |
 | 可运行版本 | `frontend/release/QuotaForge-win-x64/` 便携版（`QuotaForge.exe` + 后端边车 + 前端资源） |
-| 自动化测试 | 类型检查通过；构建通过；vitest 24 项通过；Playwright 端到端 2 条完整流程通过 |
-| 真实截图 | `docs/screenshots/` 共 24 张（深色、浅色、交互态、实时捕获与桌面原生窗口；全部由真实前端 + 真实本地后端 + Mock 账号运行产生） |
+| 自动化测试 | 类型检查通过；构建通过；vitest 35 项通过；Playwright 端到端 2 条完整流程通过；后端工作台测试 8 项通过；运行时巡检（深/浅）零错误 |
+| 真实截图 | `docs/screenshots/` 共 44 张（深色、浅色、交互态、实时捕获、四区工作台、统一额度中心、扩展与交付，以及桌面原生窗口；全部由真实前端 + 真实本地后端 + Mock 账号运行产生） |
 
 > 截图中的演示数据来自真实本地后端和 Mock 模拟平台（界面均有「模拟 / 估算」标记）。它不代表真实 ChatGPT / WorkBuddy 额度或真实模型调用结果；后端真实 CLI 的验证状态请以仓库根 `README.md` 为准。
 
@@ -90,6 +90,75 @@
 | 权限不足 | 账号授权过期/凭据问题通过真实 `status_detail` 展示并引导到平台与账号；未绑定角色在角色列表与任务执行处明确提示；不伪造授权弹窗 |
 | 额度不足 | 任务状态 `quota_exceeded` 在列表、看板、依赖图、检查器、协作台使用危险色与专门筛选；账号额度条耗尽变红；恢复动作由后端校验 |
 | 未实现能力 | 语言（English 未交付）、更新通道、手动任务前置依赖等明确标注为未实现，不提供假开关/假按钮 |
+
+---
+
+## 6.5 第二阶段：四区工作台与统一额度中心
+
+第二阶段在保留第一阶段全部页面与交互的前提下，新增「四区工作台」（`/workbench`）、「统一额度中心」（`/quota`）、「扩展中心」（`/extensions`）、「交付中心」（`/delivery`），并把 Monaco、xterm 与只读 Git 面板接入真实后端。
+
+### 6.5.1 布局与入口
+
+- 入口：侧栏顶部「四区工作台 · 对话 / 代码 / 终端」；`/workbench` 使用独立外壳 `WorkbenchShell`（自带 `QuotaStatusBar` + `StatusBar`，不嵌套经典外壳，避免双状态栏）。
+- **左侧 `LeftWorkbench`**：项目切换下拉、文件树（双击 `.py/.ts` 等在中间打开 Monaco 标签，单击在右侧/标签预览）、会话历史、任务列表、返回经典导航。
+- **中间 `WorkbenchTabs`**：多标签区域，按标签 `kind` 渲染 `AgentChatPanel`（对话）/ `MonacoEditor`（代码）/ `ProjectBoard`（看板）/ `PreviewPanel`（文件预览）；标签栏带 `+` 新建 Agent 对话、看板、文件预览。
+- **右侧 `RightPanel`**：四个标签 `AI 团队 / 执行计划 / 代码变更 / 审查结果`；标签栏 `whitespace-nowrap + shrink-0 + overflow-x-auto`，四个中文标签不再被挤成竖排。
+- **底部 `BottomPanel`**：可折叠（`Ctrl+J`、拖拽分隔条调整高度），四个标签 `终端 / 运行日志 / 测试结果 / 错误诊断`。
+- 顶栏 `Topbar`、侧栏 `Sidebar`、命令面板 `CommandPalette` 均已收录新页面路由（`/quota`、`/extensions`、`/delivery`）；经典页面底部同样渲染全局 `quota-status-bar`。
+
+### 6.5.2 统一额度中心 `/quota`
+
+六个标签：`总览 / 账户与额度 / 平台能力 / 历史趋势 / 明细 / 快照`，数据来自新增只读接口（`/api/quota/center|filters|detail|snapshots`，见 `backend/app/api/quota.py`）。
+
+- **口径**：所有额度显示都区分 `官方 / 估算 / 缓存 / 未知 / 不支持`；`source_state` 标签由 `lib/quotaUtils.ts` 的 `SOURCE_STATE_META` 统一映射。未上报显示「未知，未设置为 0」，模拟数据带「模拟」标记，**绝不相加不同单位**。
+- **Codex**：读取 5 小时 / 周窗口 `remaining_percent`（优先）或回退 `used_percent` 换算剩余百分比，并显示重置倒计时（`countdownTo`）、订阅档位、可用重置权益（`blockIsUsable`/`creditBlocks`）；新账号未同步时如实显示未知。
+- **WorkBuddy**：显示积分与到期时间，按实际计量与到期提醒。
+- **筛选**：按平台、账户、模型、Agent、项目与时间筛选，返回历史趋势。
+- **历史趋势**：按天聚合；单日数据补 7 天窗口，多日按首末日期补齐空日为 `records:0, cost_usd:null`（上限 400 天），空日以虚线基线渲染，不制造假柱子。
+- **刷新**：`POST /api/quota/sync` 触发同步，显示最近同步时间；低额与到期提醒汇总在 `QuotaStatusBar` 与页面头部。
+- **不造假**：没有后端能力的平台显示「不支持实时查询 / 需要后端接口」，不给 0% 或假数值。
+
+### 6.5.3 Monaco Editor（真实本地运行时）
+
+- 不再 `import * as monaco from 'monaco-editor'`（运行时由 `@monaco-editor/react` 从 `/monaco/vs` 本地 AMD bundle 加载）；`MonacoEnvironment.getWorkerUrl()` 按 label 返回 `/monaco/vs/language/{json,css,html,typescript}/*.worker.js` 或 `/monaco/vs/editor/editor.worker.js`。
+- `vite.config.ts` 的 `manualChunks.editor` 只包含 `['@monaco-editor/react']`，构建不再产出 7MB 的 `ts.worker` chunk（`dist` 约 19M）。
+- 自定义 `qf-dark / qf-light` 主题；`Ctrl+F` 打开查找；编辑器内搜索栏支持项目内可见成果文件搜索（最多扫描 24 个文本成果、≤400KB、命中 ≤50 条；实测 `describe` 命中 6 条）。
+- 源码：`frontend/src/components/workbench/MonacoEditor.tsx`。
+
+### 6.5.4 真实交互式终端（xterm + 后端 PTY + WebSocket）
+
+- 协议：`/api/ws/terminal?project_id=`，帧 `{type: ready|data|exit|error|pong}`；前端 xterm 使用 `atob/btoa`，**前后端统一 base64 编解码**（`backend/app/api/terminal.py` 输出 `base64.b64encode`，输入 `base64.b64decode(..., validate=True)` 失败回退 UTF-8）。
+- 后端 `services/terminal.py` 使用 `winpty` 启动真实 `cmd.exe`（Windows），输出经 WebSocket 实时推送；实测发送 `echo QF_TERM_OK` 可在 `data` 帧中解码到真实回显。
+- 「测试结果」标签可在只读守卫白名单内运行命令（例如 `python -c "print(40+2)"`），真实输出 `42`；不在白名单的命令被拒绝执行并给出原因。
+- 边界：终端只用于本地项目工作区，命令执行受后端白名单约束；不提供任意 shell 写操作绕过。
+
+### 6.5.5 Git 只读与诚实标注
+
+- 「代码变更」支持「工作区」视图（对应 `GET /api/git/ext` 扩展状态、分支、提交、diff）；`untracked` 统一为 `{path, code:'??'}`，前端 `asEntry()` 兼容字符串与对象两种形态。
+- 该视图**只读**，不提供提交/推送/PR 按钮，并在面板内明确标注「只读」；写操作需要后端接口，不伪造按钮。
+- **扩展中心**：MCP 服务器 / Skills / 连接器当前均标注「需要后端接口」，页面说明「当前仅接入后端真实存在的接口；尚未提供接口的能力会如实标注需要后端接口，不展示假开关或假数据」，无伪造的启用按钮。
+- **交付中心**：审批/驳回/查看差异/打开对话均走真实任务接口；交付列表与统计来自真实任务与成果，不编造已交付数据。
+
+### 6.5.6 状态与边界
+
+- 覆盖登录/空/加载/失败/断线/审批/同步失败/未支持：登录与授权引导沿用平台与账号页；各面板使用 `LoadingBlock / InlineLoading / ErrorState / EmptyState`；断线时 `OfflineBanner` + 状态栏提示；审批与合并走确认弹窗；同步失败显示后端错误并可重试；未支持能力明确文案。
+- 长列表：事件流、明细记录使用虚拟滚动/分页；趋势日期最多补 400 天，避免无限渲染。
+- 未提前实现没有后端接口的功能（终端写操作之外的 Git 写、PR、扩展安装/启用等），统一标注「需要后端接口」。
+
+### 6.5.7 第二阶段验证记录
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| TypeScript | `cd frontend && npx tsc --noEmit` | 通过（0 error） |
+| 生产构建 | `cd frontend && npm run build` | 通过；`dist` 约 19M，无 7MB worker chunk |
+| 单元测试 | `cd frontend && npx vitest run` | **4 个文件，35 项全部通过**（新增 `lib/quotaUtils.test.ts` 11 项） |
+| 端到端测试 | `cd frontend && npx playwright test` | **2 / 2 通过**（含平台账号未知态断言更新） |
+| 后端工作台测试 | `cd backend && pytest tests/test_workbench_ext.py` | **8 项通过**（含 `test_terminal_ws_base64_roundtrip`） |
+| 运行时巡检 | `node frontend/scripts/wb-smoke.mjs`（深/浅主题） | 控制台/页面错误 **0**；验证四区布局、右侧 4 标签与工作区只读、Monaco 语法高亮与项目搜索 6 命中、终端真实回显、测试面板输出 42、新建对话建任务、额度中心 6 标签、扩展/交付页、命令面板与额度状态栏 |
+
+巡检脚本的通用说明：`Ctrl+F` 在无头浏览器中会被浏览器层拦截，Monaco 查找窗口不会打开，因此脚本只记录为 note；终端回显由独立 WebSocket 探针验证真实存在（`ready` 帧 `backend=winpty, shell=cmd.exe`，`data` 帧解码含 `QF_TERM_OK`）。`scripts/wb-smoke.mjs` 的环境变量：`QF_BASE / QF_API / QF_OUT / QF_THEME`，需要运行中的后端（隔离数据）与 Vite 开发服务器。
+
+> 并行后端说明：本阶段新增/修改的后端文件仅限我负责的 `api/terminal.py`、`services/terminal.py`、`api/git_ext.py`、`api/quota.py`、`tests/test_workbench_ext.py`。并行后端工作流的 `backend/app/services/quota_service.py` 曾出现一处并发写入导致的缩进语法错误（`try/except` 块错位），我做了最小缩进修复使其可导入，**未改动其逻辑**，请后端工作流核对。
 
 ---
 
@@ -232,3 +301,15 @@ npm run desktop:build      # 等价于 npx tauri build
 | `settings.png` / `light-settings.png` | 设置：分类与主题 |
 | `light-tasks.png` / `light-team.png` | 浅色任务列表与 AI 团队 |
 | `desktop-window.png` | **Tauri 2 原生 Windows 窗口实拍**：便携版 `QuotaForge.exe` 启动后加载的空白控制中心（原生标题栏与窗口按钮可见） |
+| `workbench.png` / `light-workbench.png` | **四区工作台**：左侧项目/文件树/会话、中间多标签、右侧 AI 团队、底部终端标签（深 / 浅） |
+| `workbench-monaco.png` / `light-workbench-monaco.png` | Monaco 代码编辑：Python 语法高亮与 `qf-dark/qf-light` 主题 |
+| `workbench-changes.png` | 右侧「代码变更 · 工作区」只读视图（分支、提交、diff、只读说明） |
+| `workbench-terminal.png` / `light-workbench-terminal.png` | 底部真实交互式终端（xterm + 后端 PTY，WinPTY / cmd.exe） |
+| `workbench-tests.png` | 「测试结果」标签在守卫白名单内运行真实命令并输出结果 |
+| `workbench-right-review.png` | 右侧「审查结果」：真实验证报告与结论 |
+| `quota-center.png` / `light-quota-center.png` | 统一额度中心 · 总览 |
+| `quota-accounts.png` / `quota-platforms.png` | 账户与额度（Codex 窗口 / WorkBuddy 积分 / 来源状态）、平台能力 |
+| `quota-trend.png` / `light-quota-trend.png` | 历史趋势：按天聚合、7 天窗口补空日、估算/模拟图例 |
+| `quota-records.png` / `quota-snapshots.png` | 明细记录与快照 |
+| `extensions.png` | 扩展中心：MCP / Skills / 连接器均诚实标注「需要后端接口」 |
+| `delivery.png` | 交付中心：待审批/已交付/待合并/成果统计与真实任务操作 |

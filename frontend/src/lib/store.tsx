@@ -17,6 +17,22 @@ export type WsStatus = 'connecting' | 'online' | 'offline'
 export type InspectorTab = 'context' | 'runs' | 'outputs'
 export type GlobalDialog = 'new-project' | 'new-task' | 'new-team' | 'generate-plan' | null
 
+/** Center multi-tab area of the workbench shell. */
+export type WorkbenchTab =
+  | { id: string; kind: 'chat'; title: string; taskId: number | null }
+  | { id: string; kind: 'editor'; title: string; path: string | null; projectId: number }
+  | { id: string; kind: 'board'; title: string }
+  | { id: string; kind: 'preview'; title: string; artifactId: number | null }
+
+/** Right-hand collapsible panel of the workbench shell. */
+export type RightPanelTab = 'team' | 'plan' | 'changes' | 'review'
+
+/** Bottom collapsible panel of the workbench shell. */
+export type BottomPanelTab = 'terminal' | 'logs' | 'tests' | 'diagnostics'
+
+/** Which workbench layout a route uses: four-zone shell for project work, classic otherwise. */
+export type ShellMode = 'workbench' | 'classic'
+
 export interface ToastItem {
   id: number
   kind: 'info' | 'success' | 'error' | 'warning'
@@ -55,6 +71,44 @@ interface AppStateValue {
   wsStatus: WsStatus
   activeTaskIds: number[]
   subscribeWs: (listener: WsListener) => () => void
+
+  // ---- phase 2: workbench shell state ----
+  workbenchTabs: WorkbenchTab[]
+  activeWorkbenchTabId: string
+  openWorkbenchTab: (tab: WorkbenchTab) => void
+  closeWorkbenchTab: (id: string) => void
+  setActiveWorkbenchTab: (id: string) => void
+  rightPanelOpen: boolean
+  setRightPanelOpen: (open: boolean) => void
+  toggleRightPanel: () => void
+  rightPanelTab: RightPanelTab
+  setRightPanelTab: (tab: RightPanelTab) => void
+  bottomPanelOpen: boolean
+  setBottomPanelOpen: (open: boolean) => void
+  toggleBottomPanel: () => void
+  bottomPanelTab: BottomPanelTab
+  setBottomPanelTab: (tab: BottomPanelTab) => void
+  bottomPanelHeight: number
+  setBottomPanelHeight: (height: number) => void
+  /** Which project-relative file path is focused in the editor (synced with the file tree). */
+  activeFilePath: string | null
+  setActiveFilePath: (path: string | null, projectId?: number | null) => void
+  /** Artifact currently selected in the preview tab. */
+  activeArtifactId: number | null
+  setActiveArtifactId: (id: number | null) => void
+  /** Last test/command run shown in the bottom "tests" tab. */
+  lastCommandResult: {
+    command: string
+    passed: boolean
+    exit_code: number | null
+    output: string
+    duration_ms: number
+    at: string
+    verified?: boolean
+  } | null
+  setLastCommandResult: (result: AppStateValue['lastCommandResult']) => void
+  workspaceRefreshTick: number
+  bumpWorkspaceRefresh: () => void
 }
 
 const AppStateContext = createContext<AppStateValue | null>(null)
@@ -118,6 +172,29 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [globalDialog, setGlobalDialog] = useState<GlobalDialog>(null)
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const toastSeq = useRef(0)
+  const [workbenchTabs, setWorkbenchTabs] = useState<WorkbenchTab[]>([
+    { id: 'chat-default', kind: 'chat', title: 'Agent 对话', taskId: null },
+  ])
+  const [activeWorkbenchTabId, setActiveWorkbenchTabId] = useState('chat-default')
+  const tabsSeq = useRef(0)
+  const [rightPanelOpen, setRightPanelOpenState] = useState(() => readStorage('qf.rightPanel', 'open') === 'open')
+  const [rightPanelTab, setRightPanelTabState] = useState<RightPanelTab>(() => {
+    const raw = readStorage('qf.rightTab', 'team')
+    return raw === 'plan' || raw === 'changes' || raw === 'review' ? raw : 'team'
+  })
+  const [bottomPanelOpen, setBottomPanelOpenState] = useState(() => readStorage('qf.bottomPanel', 'closed') === 'open')
+  const [bottomPanelTab, setBottomPanelTabState] = useState<BottomPanelTab>(() => {
+    const raw = readStorage('qf.bottomTab', 'terminal')
+    return raw === 'logs' || raw === 'tests' || raw === 'diagnostics' ? raw : 'terminal'
+  })
+  const [bottomPanelHeight, setBottomPanelHeightState] = useState(() => {
+    const n = Number(readStorage('qf.bottomHeight', '260'))
+    return Number.isFinite(n) ? Math.min(560, Math.max(140, n)) : 260
+  })
+  const [activeFilePath, setActiveFilePathState] = useState<string | null>(null)
+  const [activeArtifactId, setActiveArtifactId] = useState<number | null>(null)
+  const [lastCommandResult, setLastCommandResult] = useState<AppStateValue['lastCommandResult']>(null)
+  const [workspaceRefreshTick, setWorkspaceRefreshTick] = useState(0)
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting')
   const [activeTaskIds, setActiveTaskIds] = useState<number[]>([])
   const listenersRef = useRef(new Set<WsListener>())
@@ -207,6 +284,91 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const openGlobalDialog = useCallback((dialog: GlobalDialog) => setGlobalDialog(dialog), [])
+
+  const openWorkbenchTab = useCallback((tab: WorkbenchTab) => {
+    setWorkbenchTabs((prev) => {
+      const existing = prev.find((t) => t.id === tab.id)
+      if (existing) return prev.map((t) => (t.id === tab.id ? { ...t, ...tab } : t))
+      return [...prev, tab]
+    })
+    setActiveWorkbenchTabId(tab.id)
+  }, [])
+
+  const closeWorkbenchTab = useCallback((id: string) => {
+    setWorkbenchTabs((prev) => {
+      const next = prev.filter((t) => t.id !== id)
+      if (next.length === 0) {
+        const fallback: WorkbenchTab = { id: 'chat-default', kind: 'chat', title: 'Agent 对话', taskId: null }
+        setActiveWorkbenchTabId(fallback.id)
+        return [fallback]
+      }
+      setActiveWorkbenchTabId((current) => {
+        if (current !== id) return current
+        const idx = prev.findIndex((t) => t.id === id)
+        const candidate = next[Math.min(idx, next.length - 1)]
+        return candidate?.id ?? next[0].id
+      })
+      return next
+    })
+  }, [])
+
+  const setActiveWorkbenchTab = useCallback((id: string) => setActiveWorkbenchTabId(id), [])
+
+  const setRightPanelOpen = useCallback((open: boolean) => {
+    setRightPanelOpenState(open)
+    writeStorage('qf.rightPanel', open ? 'open' : 'closed')
+  }, [])
+  const toggleRightPanel = useCallback(() => {
+    setRightPanelOpenState((prev) => {
+      writeStorage('qf.rightPanel', prev ? 'closed' : 'open')
+      return !prev
+    })
+  }, [])
+  const setRightPanelTab = useCallback((tab: RightPanelTab) => {
+    setRightPanelTabState(tab)
+    writeStorage('qf.rightTab', tab)
+  }, [])
+
+  const setBottomPanelOpen = useCallback((open: boolean) => {
+    setBottomPanelOpenState(open)
+    writeStorage('qf.bottomPanel', open ? 'open' : 'closed')
+  }, [])
+  const toggleBottomPanel = useCallback(() => {
+    setBottomPanelOpenState((prev) => {
+      writeStorage('qf.bottomPanel', prev ? 'closed' : 'open')
+      return !prev
+    })
+  }, [])
+  const setBottomPanelTab = useCallback((tab: BottomPanelTab) => {
+    setBottomPanelTabState(tab)
+    writeStorage('qf.bottomTab', tab)
+  }, [])
+  const setBottomPanelHeight = useCallback((height: number) => {
+    const clamped = Math.min(560, Math.max(140, Math.round(height)))
+    setBottomPanelHeightState(clamped)
+    writeStorage('qf.bottomHeight', String(clamped))
+  }, [])
+
+  // The selected project is read through a ref so the callback stays stable while
+  // still resolving the current project when a caller does not pass one explicitly.
+  const selectedProjectRef = useRef<number | null>(selectedProjectId)
+  selectedProjectRef.current = selectedProjectId
+
+  const setActiveFilePath = useCallback((path: string | null, projectId?: number | null) => {
+    setActiveFilePathState(path)
+    if (path === null) return
+    const pid = projectId ?? selectedProjectRef.current ?? 0
+    const id = `editor:${pid}:${path}`
+    setWorkbenchTabs((prev) => {
+      if (!prev.some((t) => t.id === id)) {
+        return [...prev, { id, kind: 'editor', title: path, path, projectId: pid } as WorkbenchTab]
+      }
+      return prev.map((t) => (t.id === id ? ({ ...t, title: path, path, projectId: pid } as WorkbenchTab) : t))
+    })
+    setActiveWorkbenchTabId(id)
+  }, [])
+
+  const bumpWorkspaceRefresh = useCallback(() => setWorkspaceRefreshTick((n) => n + 1), [])
 
   const subscribeWs = useCallback((listener: WsListener) => {
     listenersRef.current.add(listener)
@@ -372,6 +534,31 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       wsStatus,
       activeTaskIds,
       subscribeWs,
+      workbenchTabs,
+      activeWorkbenchTabId,
+      openWorkbenchTab,
+      closeWorkbenchTab,
+      setActiveWorkbenchTab,
+      rightPanelOpen,
+      setRightPanelOpen,
+      toggleRightPanel,
+      rightPanelTab,
+      setRightPanelTab,
+      bottomPanelOpen,
+      setBottomPanelOpen,
+      toggleBottomPanel,
+      bottomPanelTab,
+      setBottomPanelTab,
+      bottomPanelHeight,
+      setBottomPanelHeight,
+      activeFilePath,
+      setActiveFilePath,
+      activeArtifactId,
+      setActiveArtifactId,
+      lastCommandResult,
+      setLastCommandResult,
+      workspaceRefreshTick,
+      bumpWorkspaceRefresh,
     }),
     [
       themeMode,
@@ -400,6 +587,31 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       wsStatus,
       activeTaskIds,
       subscribeWs,
+      workbenchTabs,
+      activeWorkbenchTabId,
+      openWorkbenchTab,
+      closeWorkbenchTab,
+      setActiveWorkbenchTab,
+      rightPanelOpen,
+      setRightPanelOpen,
+      toggleRightPanel,
+      rightPanelTab,
+      setRightPanelTab,
+      bottomPanelOpen,
+      setBottomPanelOpen,
+      toggleBottomPanel,
+      bottomPanelTab,
+      setBottomPanelTab,
+      bottomPanelHeight,
+      setBottomPanelHeight,
+      activeFilePath,
+      setActiveFilePath,
+      activeArtifactId,
+      setActiveArtifactId,
+      lastCommandResult,
+      setLastCommandResult,
+      workspaceRefreshTick,
+      bumpWorkspaceRefresh,
     ],
   )
 

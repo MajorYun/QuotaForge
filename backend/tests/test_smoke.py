@@ -19,10 +19,12 @@ async def test_health_and_seed(client):
     assert mock["status"] == "available"
     caps = mock["capabilities"]
     assert caps["start_task"] == "available"
-    # Capabilities that are honestly unavailable on real CLI providers
-    assert providers["codex"]["capabilities"]["discover_models"] == "unavailable"
-    assert providers["codex"]["capabilities"]["get_usage"] == "unavailable"
+    # Codex now talks to the official App Server: model discovery + rate-limit windows are real.
+    assert providers["codex"]["capabilities"]["discover_models"] == "available"
+    assert providers["codex"]["capabilities"]["get_usage"] == "available"
+    # WorkBuddy CLI exposes no official balance/credit query; honesty is preserved.
     assert providers["workbuddy"]["capabilities"]["get_usage"] == "unavailable"
+    assert providers["workbuddy"]["capabilities"]["discover_models"] == "unavailable"
 
     r = await client.get("/api/accounts")
     accounts = r.json()["accounts"]

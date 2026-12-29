@@ -78,6 +78,10 @@ const args = [
   '--collect-all', 'websockets',
   '--collect-all', 'wsproto',
   '--collect-all', 'httptools',
+  // pywinpty (PTY backend for the interactive workbench terminal on Windows; posix-pty is
+  // pure Python and needs nothing extra). --collect-all keeps its DLLs/helpers together.
+  '--collect-all', 'winpty',
+  '--collect-all', 'pywinpty',
   '--add-data', `${path.join(backendStage, 'alembic.ini')}${path.delimiter}.`,
   '--add-data', `${path.join(backendStage, 'alembic')}${path.delimiter}alembic`,
   '--hidden-import', 'aiosqlite',

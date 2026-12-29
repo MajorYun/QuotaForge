@@ -1,7 +1,7 @@
 """Usage statistics, manual usage records, dashboard and settings endpoints."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
@@ -56,6 +56,45 @@ async def _runtime_settings(db: AsyncSession) -> dict:
             value = value["value"]
         out[key] = value
     return out
+
+
+@router.post("/quota/sync")
+async def sync_all_quotas(account_id: Optional[int] = Query(default=None), db: AsyncSession = Depends(get_db)):
+    """Manually refresh official quota for all accounts (or one account)."""
+    from ..services import quota_service
+
+    results = await quota_service.sync_all(db, account_ids=[account_id] if account_id is not None else None)
+    for item in results:
+        if item.get("ok"):
+            bus.publish("quota_update", {"account_id": item["account_id"], "source": "provider_reported"})
+            bus.publish("account_update", {"account_id": item["account_id"]})
+    out = []
+    for item in results:
+        entry = dict(item)
+        if item.get("ok"):
+            entry["blocks"] = await quota_service.list_blocks_dicts(db, item["account_id"])
+        out.append(entry)
+    return {"results": out}
+
+
+@router.get("/quota/blocks")
+async def list_quota_blocks(db: AsyncSession = Depends(get_db)):
+    """All quota blocks grouped by account (unified model)."""
+    from ..services import quota_service
+
+    accounts = (await db.execute(select(Account).order_by(Account.id))).scalars().all()
+    providers = {p.id: p for p in (await db.execute(select(Provider))).scalars().all()}
+    out = []
+    for a in accounts:
+        p = providers.get(a.provider_id)
+        quota = await quota_service.quota_view(db, a)
+        out.append({
+            "account_id": a.id, "account_label": a.label,
+            "provider_id": a.provider_id, "provider_kind": p.kind if p else None,
+            "provider_name": p.display_name if p else None, "is_mock": bool(p.is_mock) if p else False,
+            "quota": quota,
+        })
+    return {"accounts": out}
 
 
 @router.get("/settings")

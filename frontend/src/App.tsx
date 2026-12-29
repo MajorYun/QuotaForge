@@ -1,6 +1,10 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from './components/layout/AppShell'
+import { WorkbenchShell } from './components/workbench/WorkbenchShell'
+import { QuotaCenterPage } from './pages/quota/QuotaCenterPage'
+import { ExtensionsPage } from './pages/ExtensionsPage'
+import { DeliveryPage } from './pages/DeliveryPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { ProjectsPage } from './pages/ProjectsPage'
 import { TeamPage } from './pages/TeamPage'
@@ -63,8 +67,12 @@ export function App() {
           <Route path="artifacts" element={<ArtifactsPage />} />
           <Route path="usage" element={<UsagePage />} />
           <Route path="settings" element={<SettingsPage />} />
+          <Route path="quota" element={<QuotaCenterPage />} />
+          <Route path="extensions" element={<ExtensionsPage />} />
+          <Route path="delivery" element={<DeliveryPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
+        <Route path="/workbench" element={<WorkbenchShell />} />
       </Routes>
     </AppErrorBoundary>
   )

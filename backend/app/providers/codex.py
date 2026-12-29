@@ -1,8 +1,19 @@
-"""OpenAI Codex official CLI adapter (``codex exec --json``).
+"""OpenAI Codex adapter.
 
-Reference: OpenAI Codex non-interactive mode documentation
-(``codex exec [--json] [--sandbox workspace-write] [-C dir] [-m model]``,
-``codex exec resume <SESSION_ID>``, ``codex login status``).
+Primary integration is the official Codex *App Server* (``codex app-server``),
+a persistent newline-delimited JSON-RPC session. It provides:
+
+- ``account/rateLimits/read`` / ``account/rateLimits/updated`` for real
+  usage windows, remaining percentages, reset times and reset credits. Protocol
+  fields are taken from the installed version's schema (``codex app-server
+  generate-json-schema``), never hardcoded;
+- ``model/list`` for the account's actual models and reasoning efforts;
+- ``thread/start`` + ``turn/start`` for real task execution with streaming
+  deltas, approvals, diff and token usage; ``turn/interrupt`` for cancellation;
+  ``thread/resume`` for resuming a session after an interruption.
+
+``codex exec --json`` remains as an automatic fallback when the App Server
+cannot be used (e.g. a much older CLI without ``app-server``).
 
 Subscription (ChatGPT login) and API key billing are kept distinct:
 - ``auth_mode == "chatgpt_login"`` reuses the official CLI login in
@@ -10,8 +21,12 @@ Subscription (ChatGPT login) and API key billing are kept distinct:
 - ``auth_mode == "api_key"`` injects the secret from the OS store as
   ``CODEX_API_KEY`` for this process only and records cost only if the user
   configured per-million-token prices.
-Real-time credit balance is not exposed by the CLI → ``get_usage`` unavailable.
+
+Capability notes (reported truthfully in ``get_capabilities``):
+``get_usage`` is available through the App Server (percentage windows); the
+``codex exec`` fallback cannot query quotas and reports it unavailable.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -22,13 +37,14 @@ from typing import Any, AsyncIterator
 
 from ..command_guard import scrubbed_env
 from ..config import get_settings
-from ..secrets_store import SecretStore
+from ..secrets_store import SecretStore, redact
 from .base import (
     CAP_AVAILABLE,
     CAP_UNAVAILABLE,
     Capability,
     CapabilityUnavailable,
     ConnectionResult,
+    ModelInfo,
     ProviderAdapter,
     ProviderEvent,
     TaskRequest,
@@ -36,10 +52,20 @@ from .base import (
 from .cli_common import (
     cancel_registered,
     classify_cli_error,
+    kill_process_tree,
     register_process,
     spawn_cli,
     stream_cli_lines,
+    unregister_process,
 )
+from .codex_appserver import (
+    RunClient,
+    _Slot,
+    classify_appserver_error,
+    normalize_rate_limits,
+)
+from .codex_appserver import _ACTIVE_RUNS
+from ._codex_core import codex_available, codex_binary, codex_env, get_host
 
 ALLOWED_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_REASONING = {"low", "medium", "high"}
@@ -53,44 +79,29 @@ class CodexAdapter(ProviderAdapter):
         super().__init__(provider, account)
         self.secrets = SecretStore()
 
+    # -- capabilities --------------------------------------------------------
     async def get_capabilities(self) -> dict[str, str]:
         return {
-            "discover_models": CAP_UNAVAILABLE,
+            "discover_models": CAP_AVAILABLE,
             "check_connection": CAP_AVAILABLE,
             "start_task": CAP_AVAILABLE,
             "stream_events": CAP_AVAILABLE,
             "resume_task": CAP_AVAILABLE,
             "cancel_task": CAP_AVAILABLE,
-            "get_usage": CAP_UNAVAILABLE,
+            "get_usage": CAP_AVAILABLE,
             "get_capabilities": CAP_AVAILABLE,
             "repo_edit": CAP_AVAILABLE,
             "code_execution": CAP_AVAILABLE,
             "chat": CAP_AVAILABLE,
         }
 
-    async def discover_models(self) -> list:
-        raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value,
-                                    "Codex CLI 没有官方模型列表命令；请在平台页手动添加模型标识")
-
-    async def get_usage(self, since: Any = None) -> dict:
-        raise CapabilityUnavailable(Capability.GET_USAGE.value,
-                                    "Codex CLI 不提供实时额度余额查询；用量取自事件流中的 token 统计")
-
-    # -- helpers -----------------------------------------------------------
     def _binary(self) -> str:
-        return str(self.config.get("cli_path") or "codex")
+        return codex_binary(self.config)
 
     def _env(self) -> dict[str, str]:
-        env = scrubbed_env()
-        home = self.account_config.get("codex_home")
-        if home:
-            env["CODEX_HOME"] = str(home)
-        if self.account is not None and getattr(self.account, "auth_mode", "") == "api_key":
-            key = self.secrets.get_secret(getattr(self.account, "credential_ref", None))
-            if key:
-                env["CODEX_API_KEY"] = key
-        return env
+        return codex_env(self.provider, self.account)
 
+    # -- connection / discovery ------------------------------------------------
     async def _run_simple(self, argv: list[str], timeout: float = 20.0) -> tuple[int | None, str]:
         try:
             proc = await spawn_cli(argv, cwd=str(Path.home()), env=self._env())
@@ -109,7 +120,7 @@ class CodexAdapter(ProviderAdapter):
         return proc.returncode, "\n".join(lines)[:1500]
 
     async def check_connection(self) -> ConnectionResult:
-        if shutil.which(self._binary()) is None:
+        if not codex_available(self._binary()):
             return ConnectionResult(False, "unavailable",
                                     "未找到 codex CLI。请安装官方 CLI（npm install -g @openai/codex）并完成登录")
         code, version_out = await self._run_simple([self._binary(), "--version"])
@@ -121,14 +132,34 @@ class CodexAdapter(ProviderAdapter):
             key = self.secrets.get_secret(getattr(self.account, "credential_ref", None))
             if not key:
                 return ConnectionResult(False, "auth_expired", "API Key 凭据缺失，请重新配置")
+            details: dict[str, Any] = {"auth_mode": "api_key", "version": version}
+            try:
+                host = get_host(self.provider, self.account)
+                limits = normalize_rate_limits(await asyncio.wait_for(host.read_rate_limits(), timeout=20))
+                details["usage_available"] = bool(limits.get("available"))
+            except Exception as exc:  # non-fatal
+                details["usage_error"] = redact(str(exc))[:200]
             return ConnectionResult(True, "available",
                                     f"Codex CLI 可用（{version}）；API Key 模式，按 API 计费，不占用订阅额度",
-                                    {"auth_mode": "api_key", "version": version})
+                                    details)
+        details = {"auth_mode": "chatgpt_login", "version": version}
+        # 1) App Server: real login check + quota availability
+        try:
+            host = get_host(self.provider, self.account)
+            limits = normalize_rate_limits(await asyncio.wait_for(host.read_rate_limits(), timeout=25))
+            if limits.get("available"):
+                details["usage_available"] = True
+                details["plan_type"] = limits.get("plan_type")
+                return ConnectionResult(True, "available",
+                                        f"Codex CLI 可用（{version}）；ChatGPT 登录有效，额度窗口可用（App Server）",
+                                        details)
+        except Exception as exc:  # fall through to exec login status
+            details["app_server_error"] = redact(str(exc))[:200]
         code, out = await self._run_simple([self._binary(), "login", "status"])
         if code == 0:
             return ConnectionResult(True, "available",
                                     f"Codex CLI 可用（{version}）；ChatGPT 登录状态有效（订阅额度）",
-                                    {"auth_mode": "chatgpt_login", "version": version, "login_status": out.strip()[:300]})
+                                    {**details, "login_status": out.strip()[:300]})
         if code is None and out == "timeout":
             return ConnectionResult(False, "unknown", f"Codex CLI 已安装（{version}），但登录状态检查超时")
         low = out.lower()
@@ -138,8 +169,111 @@ class CodexAdapter(ProviderAdapter):
         return ConnectionResult(False, "unknown",
                                 f"Codex CLI 已安装（{version}），但无法确认登录状态：{out.strip()[:300]}")
 
+    async def discover_models(self) -> list:
+        if not codex_available(self._binary()):
+            raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value, "未找到 codex CLI，无法发现模型")
+        try:
+            host = get_host(self.provider, self.account)
+            raw = await asyncio.wait_for(host.list_models(), timeout=30)
+        except Exception as exc:
+            raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value,
+                                        f"无法从 Codex App Server 获取模型列表：{redact(str(exc))[:200]}") from exc
+        out: list[ModelInfo] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            model_key = str(item.get("model") or item.get("id") or "").strip()
+            if not model_key:
+                continue
+            efforts = [str(e.get("reasoningEffort")) for e in (item.get("supportedReasoningEfforts") or [])
+                       if isinstance(e, dict) and e.get("reasoningEffort")]
+            out.append(ModelInfo(
+                model_key=model_key,
+                display_name=str(item.get("displayName") or model_key),
+                context_window=None,
+                reasoning_levels=efforts or ["low", "medium", "high"],
+                supports_tools=True,
+                capabilities=["chat", "code_execution", "repo_edit"],
+                available=not bool(item.get("hidden")),
+                source="discovered",
+            ))
+        if not out:
+            raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value, "App Server 未返回任何模型")
+        return out
+
+    # -- real quota -------------------------------------------------------------
+    async def quota_slot_id(self) -> str | None:
+        """Pooled app-server slot (index) that serves this account's rate limits.
+
+        The quota service attaches one push listener per slot, so a pushed
+        ``account/rateLimits/updated`` is persisted only for the account bound
+        to that process. None when the App Server is unavailable.
+        """
+        if not codex_available(self._binary()):
+            return None
+        try:
+            host = get_host(self.provider, self.account)
+            _result, slot_id = await asyncio.wait_for(host.read_rate_limits_with_id(), timeout=25)
+            return slot_id
+        except Exception:
+            return None
+
+    async def get_usage(self, since: Any = None) -> dict:
+        """Read the account's real rate-limit windows from the App Server."""
+        if not codex_available(self._binary()):
+            raise CapabilityUnavailable(Capability.GET_USAGE.value,
+                                        "未找到 codex CLI，无法通过 App Server 读取额度")
+        try:
+            host = get_host(self.provider, self.account)
+            result = await asyncio.wait_for(host.read_rate_limits(), timeout=25)
+        except Exception as exc:
+            raise CapabilityUnavailable(Capability.GET_USAGE.value,
+                                        f"Codex App Server 额度读取失败：{redact(str(exc))[:200]}") from exc
+        normalized = normalize_rate_limits(result)
+        windows = normalized.get("windows") or []
+        if not normalized.get("available") or not windows:
+            raise CapabilityUnavailable(Capability.GET_USAGE.value,
+                                        "Codex App Server 未返回任何额度窗口（登录状态或订阅可能不可用）")
+        # The tightest remaining percentage drives exhaustion / low-quota alerts.
+        remaining_values = [w["remaining_percent"] for w in windows
+                            if w.get("remaining_percent") is not None and w.get("kind") in ("primary", "secondary")]
+        remaining_percent = min(remaining_values) if remaining_values else None
+        exhausted = remaining_percent is not None and remaining_percent <= 0
+        details: dict[str, Any] = {
+            "windows": windows,
+            "plan_type": normalized.get("plan_type"),
+            "credits": normalized.get("credits"),
+            "reset_credits_available": normalized.get("reset_credits_available"),
+            "reset_credits": normalized.get("reset_credits") or [],
+            "ordinary_usage_allowed": normalized.get("ordinary_usage_allowed"),
+            "reached": normalized.get("reached"),
+            "spend_control_reached": normalized.get("spend_control_reached"),
+            "source": "provider_reported",
+            "api_key_mode": bool(self.account is not None and getattr(self.account, "auth_mode", "") == "api_key"),
+        }
+        return {
+            "kind": "windows",
+            "unit": "percent",
+            "remaining_percent": remaining_percent,
+            "exhausted": exhausted,
+            "details": details,
+        }
+
+    # -- task lifecycle -----------------------------------------------------------
     async def cancel_task(self, session_id: str) -> bool:
-        return await cancel_registered(session_id)
+        if await cancel_registered(session_id):
+            return True
+        # app-server streams interrupt their turn via turn/interrupt
+        entry = _ACTIVE_RUNS.get(session_id)
+        if entry is not None:
+            entry.cancel_requested = True
+            try:
+                await entry.request("turn/interrupt", {"threadId": entry.thread_id, "turnId": entry.turn_id},
+                                    timeout=10)
+                return True
+            except Exception:
+                return False
+        return False
 
     def start_task(self, request: TaskRequest) -> AsyncIterator[ProviderEvent]:
         return self._run(request, resume=False)
@@ -147,6 +281,216 @@ class CodexAdapter(ProviderAdapter):
     def resume_task(self, request: TaskRequest) -> AsyncIterator[ProviderEvent]:
         return self._run(request, resume=True)
 
+    async def _run(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
+        if not codex_available(self._binary()):
+            yield ProviderEvent("error", "未找到 codex CLI，无法执行任务", data={"code": "unavailable"})
+            return
+        if req.mode == "execute" and not req.worktree_path:
+            yield ProviderEvent("error", "缺少隔离工作目录（worktree）", data={"code": "config_error"})
+            return
+        if self.account is not None and getattr(self.account, "auth_mode", "") == "api_key":
+            if not self.secrets.get_secret(getattr(self.account, "credential_ref", None)):
+                yield ProviderEvent("error", "API Key 凭据缺失", data={"code": "auth_expired"})
+                return
+        try:
+            async for evt in self._run_appserver(req, resume):
+                yield evt
+            return
+        except _AppServerUnavailable as exc:
+            if str(exc) == "cancelled":
+                return
+            yield ProviderEvent("log", f"Codex App Server 不可用，回退到 codex exec：{exc}")
+        async for evt in self._run_exec(req, resume):
+            yield evt
+
+    # -- App Server run ------------------------------------------------------------
+    async def _run_appserver(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
+        cwd = req.worktree_path or req.project_path or str(Path.home())
+        timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
+        model = req.model_key or str(self.config.get("default_model") or "")
+        sandbox = str(self.config.get("sandbox_mode") or "workspace-write")
+        if sandbox not in ALLOWED_SANDBOX_MODES:
+            sandbox = "workspace-write"
+        host = get_host(self.provider, self.account)
+        token = f"r{req.run_id}"
+        try:
+            stream = await asyncio.wait_for(host.open_stream(token), timeout=40)
+        except Exception as exc:
+            raise _AppServerUnavailable(redact(str(exc))[:200])
+        thread_id: str | None = None
+        turn_id: str | None = None
+        session_id = req.session_id or f"codex-{req.run_id}"
+        try:
+            if resume and req.session_id:
+                try:
+                    thread = await stream.request("thread/resume", {
+                        "threadId": req.session_id,
+                        "cwd": cwd,
+                        "approvalPolicy": "on-request",
+                        "sandbox": sandbox,
+                    }, timeout=30) or {}
+                    thread_id = str((thread.get("thread") or {}).get("id") or req.session_id)
+                except Exception as exc:
+                    yield ProviderEvent("log", f"恢复 Codex 会话失败，将新建会话：{redact(str(exc))[:200]}")
+                    thread_id = None
+            if thread_id is None:
+                params: dict[str, Any] = {
+                    "cwd": cwd,
+                    "approvalPolicy": "on-request",
+                    "sandbox": sandbox,
+                }
+                if model:
+                    params["model"] = model
+                started = await stream.request("thread/start", params, timeout=40) or {}
+                thread_id = str((started.get("thread") or {}).get("id") or "")
+                if not thread_id:
+                    raise _AppServerUnavailable("thread/start 未返回线程 ID")
+            stream.thread_id = thread_id
+            session_id = thread_id
+            _ACTIVE_RUNS[session_id] = stream
+            yield ProviderEvent("session", message="Codex App Server 会话已建立",
+                                data={"session_id": thread_id, "mode": "appserver"})
+            turn_params: dict[str, Any] = {
+                "threadId": thread_id,
+                "input": [{"type": "text", "text": req.full_prompt() if req.mode == "execute" else req.task_card()}],
+                "cwd": cwd,
+            }
+            if model:
+                turn_params["model"] = model
+            if req.reasoning_level:
+                turn_params["effort"] = req.reasoning_level
+            started_turn = await stream.request("turn/start", turn_params, timeout=40) or {}
+            turn_id = str((started_turn.get("turn") or {}).get("id") or "")
+            stream.turn_id = turn_id
+            # stream events until turn/completed or timeout
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            last_message = ""
+            token_usage: dict | None = None
+            delta_buf: list[str] = []
+            error_seen = False
+            completed: dict | None = None
+
+            def _approval(approval: dict) -> str:
+                mode = str(self.config.get("approval_policy") or "decline")
+                if mode != "accept_in_workspace":
+                    return "decline"
+                root = req.worktree_path or req.project_path or ""
+                target = approval.get("cwd") if approval.get("kind") == "command" else None
+                if approval.get("kind") == "command" and target and req.worktree_path:
+                    try:
+                        from ._codex_core import is_inside
+
+                        if not is_inside(root, target):
+                            return "decline"
+                    except Exception:
+                        return "decline"
+                return "accept"
+
+            stream.approval_handler = _approval
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    yield ProviderEvent("error", f"Codex App Server 执行超时（{int(timeout)}s）",
+                                        data={"code": "timeout", "retryable": True})
+                    error_seen = True
+                    break
+                async for item in stream.events(timeout=min(remaining, 0.5)):
+                    if item.get("__timeout__"):
+                        if stream.cancel_requested:
+                            break
+                        continue
+                    method = item.get("method")
+                    params = item.get("params") or {}
+                    if method == "item/agentMessage/delta":
+                        delta_buf.append(str(params.get("delta") or ""))
+                    elif method == "item/completed":
+                        it = params.get("item") or {}
+                        itype = it.get("type")
+                        if itype == "agentMessage":
+                            text = str(it.get("text") or "")
+                            if text:
+                                last_message = text
+                                yield ProviderEvent("message", text[:4000], data={"text": text})
+                        elif itype == "commandExecution":
+                            yield ProviderEvent("tool", f"命令：{str(it.get('command') or '')[:500]}",
+                                                data={"tool": "commandExecution", "command": it.get("command"),
+                                                      "exit_code": it.get("exitCode"), "status": it.get("status")})
+                        elif itype == "fileChange":
+                            yield ProviderEvent("file_changed", "文件变更",
+                                                data={"changes": it.get("changes") or [], "status": it.get("status")})
+                        elif itype == "mcpToolCall":
+                            yield ProviderEvent("tool", f"MCP 工具：{it.get('tool') or it.get('server')}",
+                                                data={"tool": "mcpToolCall", "name": it.get("tool")})
+                        elif itype == "reasoning":
+                            yield ProviderEvent("thinking", str(it.get("summary", [{}])[0].get("text") if isinstance(
+                                it.get("summary"), list) and it.get("summary") else "")[:500])
+                    elif method == "thread/tokenUsage/updated":
+                        token_usage = params.get("tokenUsage") or token_usage
+                    elif method == "turn/diff/updated":
+                        yield ProviderEvent("log", "", data={"diff": str(params.get("diff") or "")[:20000]})
+                    elif method == "error":
+                        err = params.get("error") or {}
+                        msg = str(err.get("message") or "Codex 错误")
+                        code = classify_appserver_error(msg, err.get("codexErrorInfo"))
+                        if not params.get("willRetry"):
+                            error_seen = True
+                            yield ProviderEvent("error", f"Codex 执行失败: {msg}",
+                                                data={"code": code, "retryable": True})
+                    elif method == "turn/completed":
+                        completed = params.get("turn") or {}
+                        break
+                if completed is not None or error_seen:
+                    break
+                if stream.cancel_requested:
+                    break
+            if stream.cancel_requested and not error_seen:
+                yield ProviderEvent("log", "Codex 回合已中断（取消）", data={"cancelled": True})
+                return
+            if completed is not None:
+                status = str(completed.get("status") or "")
+                if status == "failed":
+                    err = completed.get("error") or {}
+                    msg = str(err.get("message") or "Codex 回合失败")
+                    code = classify_appserver_error(msg, err.get("codexErrorInfo"))
+                    error_seen = True
+                    yield ProviderEvent("error", f"Codex 执行失败: {msg}", data={"code": code, "retryable": True})
+                elif status == "interrupted" and not error_seen:
+                    yield ProviderEvent("log", "Codex 回合被中断", data={"cancelled": True})
+                    return
+            # usage from thread/tokenUsage/updated (last turn)
+            if token_usage:
+                breakdown = token_usage.get("last") or {}
+                t_in = int(breakdown.get("inputTokens") or 0)
+                t_out = int(breakdown.get("outputTokens") or 0)
+                cached = int(breakdown.get("cachedInputTokens") or 0)
+                price = self.config.get("pricing") or {}
+                is_api = getattr(self.account, "auth_mode", "") == "api_key"
+                cost = None
+                if is_api and (price.get("input_per_mtok") or price.get("output_per_mtok")):
+                    eff_in = max(t_in - cached, 0)
+                    cost = round(
+                        eff_in / 1_000_000 * float(price.get("input_per_mtok") or 0)
+                        + cached / 1_000_000 * float(price.get("cached_input_per_mtok") or price.get("input_per_mtok") or 0)
+                        + t_out / 1_000_000 * float(price.get("output_per_mtok") or 0),
+                        6,
+                    )
+                yield ProviderEvent("usage", "Codex 返回 token 用量", data={
+                    "tokens_in": t_in, "tokens_out": t_out, "cached_input_tokens": cached,
+                    "credits": 0.0, "cost_usd": cost, "unit": "usd" if cost is not None else "tokens",
+                    "source": "provider_reported", "is_estimated": False,
+                    "note": "订阅额度以 ChatGPT 账户窗口为准，这里记录 token 用量" if not is_api
+                    else "按 Provider 配置的 API 单价估算费用",
+                })
+            if not error_seen:
+                yield ProviderEvent("result", last_message[:500] if last_message else "Codex 执行结束",
+                                    data={"text": last_message, "session_id": session_id, "mode": "appserver"})
+        finally:
+            stream.approval_handler = None
+            stream.close()
+            _ACTIVE_RUNS.pop(session_id, None)
+
+    # -- codex exec fallback ---------------------------------------------------------
     def _build_argv(self, req: TaskRequest, resume: bool) -> list[str]:
         binary = self._binary()
         model = req.model_key or str(self.config.get("default_model") or "gpt-5-codex")
@@ -165,18 +509,7 @@ class CodexAdapter(ProviderAdapter):
                      "-c", f"model_reasoning_effort={effort}", prompt]
         return base
 
-    async def _run(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
-        binary = self._binary()
-        if shutil.which(binary) is None:
-            yield ProviderEvent("error", "未找到 codex CLI，无法执行任务", data={"code": "unavailable"})
-            return
-        if req.mode == "execute" and not req.worktree_path:
-            yield ProviderEvent("error", "缺少隔离工作目录（worktree）", data={"code": "config_error"})
-            return
-        if self.account is not None and getattr(self.account, "auth_mode", "") == "api_key":
-            if not self.secrets.get_secret(getattr(self.account, "credential_ref", None)):
-                yield ProviderEvent("error", "API Key 凭据缺失", data={"code": "auth_expired"})
-                return
+    async def _run_exec(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
         cwd = req.worktree_path or req.project_path or str(Path.home())
         argv = self._build_argv(req, resume)
         timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
@@ -273,7 +606,7 @@ class CodexAdapter(ProviderAdapter):
                                 "unit": "usd" if cost is not None else "tokens",
                                 "source": "provider_reported",
                                 "is_estimated": False,
-                                "note": "订阅额度以 ChatGPT 后台为准，这里只记录 token 用量" if not is_api
+                                "note": "订阅额度以 ChatGPT 账户窗口为准，这里只记录 token 用量" if not is_api
                                 else "按 Provider 配置的 API 单价估算费用",
                             },
                         )
@@ -300,8 +633,6 @@ class CodexAdapter(ProviderAdapter):
             yield ProviderEvent("error", f"codex CLI 执行超时（{int(timeout)}s）", data={"code": "timeout", "retryable": True})
             error_seen = True
         finally:
-            from .cli_common import kill_process_tree, unregister_process
-
             if proc.returncode is None:
                 await kill_process_tree(proc)
             unregister_process(provisional_sid, proc)
@@ -313,5 +644,10 @@ class CodexAdapter(ProviderAdapter):
             yield ProviderEvent(
                 "result",
                 last_message[:500] if last_message else "Codex 执行结束",
-                data={"text": last_message, "session_id": session_id},
+                data={"text": last_message, "session_id": session_id, "mode": "exec"},
             )
+
+
+class _AppServerUnavailable(RuntimeError):
+    """Internal signal: the App Server path could not be used; fall back to exec."""
+

@@ -15,6 +15,9 @@ const ROUTE_TITLE: Record<string, string> = {
   '/artifacts': '成果中心',
   '/usage': '用量与资源',
   '/settings': '设置',
+  '/quota': '统一额度中心',
+  '/extensions': '扩展中心',
+  '/delivery': '交付中心',
 }
 
 export function Topbar() {

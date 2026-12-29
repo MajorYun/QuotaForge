@@ -9,6 +9,7 @@ import { CommandPalette } from '../CommandPalette'
 import { GlobalDialogs } from '../dialogs/GlobalDialogs'
 import { Toaster } from '../ui/Toaster'
 import { OfflineBanner } from '../ui/primitives'
+import { QuotaStatusBar } from '../workbench/QuotaStatusBar'
 import { useAppState } from '../../lib/store'
 import { useHealth, useProjects } from '../../lib/queries'
 
@@ -71,6 +72,7 @@ export function AppShell() {
           {inspectorRoute && <Inspector />}
         </div>
       </div>
+      <QuotaStatusBar />
       <StatusBar />
       <CommandPalette />
       <GlobalDialogs />

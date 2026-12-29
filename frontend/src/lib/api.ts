@@ -2,7 +2,13 @@ import type {
   Account,
   AccountUsageResponse,
   Artifact,
+  CommandRunResult,
+  CommandValidateResult,
   DashboardData,
+  GitCommitDetail,
+  GitDiffData,
+  GitLogData,
+  GitStatusData,
   HealthInfo,
   ModelInfo,
   Plan,
@@ -10,6 +16,10 @@ import type {
   ProjectDetail,
   Provider,
   ProviderKindSpec,
+  QuotaCenterData,
+  QuotaDetailData,
+  QuotaSnapshot,
+  QuotaSyncResultItem,
   Role,
   RoleTemplate,
   RoleVersion,
@@ -19,6 +29,7 @@ import type {
   TaskEvent,
   TaskRun,
   Team,
+  TerminalInfo,
   UsageRecord,
   UsageSummary,
 } from './types'
@@ -227,7 +238,48 @@ export const api = {
   usageRecords: (limit = 500) => request<{ records: UsageRecord[] }>('GET', withQuery('/api/usage/records', { limit })),
   addManualUsage: (payload: Record<string, unknown>) => request<UsageRecord>('POST', '/api/usage/records', payload),
 
+  // ---- unified quota center ----
+  quotaCenter: () => request<QuotaCenterData>('GET', '/api/quota/center'),
+  quotaDetail: (query: Record<string, QueryValue> = {}) =>
+    request<QuotaDetailData>('GET', withQuery('/api/quota/detail', query), undefined, 30000),
+  quotaSnapshots: (query: { account_id?: number; block_key?: string; limit?: number } = {}) =>
+    request<{ items: QuotaSnapshot[]; count: number }>('GET', withQuery('/api/quota/snapshots', query)),
+  syncQuotas: (accountId?: number) =>
+    request<{ results: QuotaSyncResultItem[] }>('POST', withQuery('/api/quota/sync', { account_id: accountId }), {}, 90000),
+  updateQuotaBlocks: (accountId: number, payload: { blocks: Array<Record<string, unknown>>; source?: string; is_estimated?: boolean; mode?: 'replace' | 'merge' }) =>
+    request<{ ok: boolean; account?: Account; blocks?: unknown[] }>('PUT', `/api/accounts/${accountId}/quota/blocks`, payload),
+  syncAccountQuota: (accountId: number) =>
+    request<{ ok: boolean; reason?: string; message?: string; blocks?: unknown[]; account?: Account }>(
+      'POST',
+      `/api/accounts/${accountId}/quota/sync`,
+      {},
+      90000,
+    ),
+
+  // ---- git (read-only) ----
+  gitLog: (projectId: number, limit = 40) =>
+    request<GitLogData>('GET', withQuery(`/api/projects/${projectId}/git/log`, { limit }), undefined, 30000),
+  gitCommit: (projectId: number, rev: string) =>
+    request<GitCommitDetail>('GET', `/api/projects/${projectId}/git/commit/${encodeURIComponent(rev)}`, undefined, 30000),
+  gitStatus: (projectId: number) => request<GitStatusData>('GET', `/api/projects/${projectId}/git/status`, undefined, 30000),
+  gitDiff: (projectId: number, params: { path?: string; staged?: boolean } = {}) =>
+    request<GitDiffData>('GET', withQuery(`/api/projects/${projectId}/git/diff`, params), undefined, 30000),
+
+  // ---- guarded commands & terminal ----
+  validateCommand: (projectId: number, command: string) =>
+    request<CommandValidateResult>('POST', `/api/projects/${projectId}/commands/validate`, { command }, 8000),
+  runCommand: (projectId: number, payload: { command: string; cwd?: string | null; timeout?: number }) =>
+    request<CommandRunResult>('POST', `/api/projects/${projectId}/commands/run`, payload, 190000),
+  terminalInfo: () => request<TerminalInfo>('GET', '/api/terminal/info'),
+
   // ---- settings ----
   settings: () => request<SettingsResponse>('GET', '/api/settings'),
   updateSettings: (payload: Record<string, unknown>) => request<SettingsResponse>('PATCH', '/api/settings', payload),
+}
+
+/** WebSocket URL for the PTY terminal bridge of one project. */
+export function terminalWsUrl(projectId: number): string {
+  const base = wsUrl()
+  const sep = base.includes('?') ? '&' : '?'
+  return `${base.replace(/\/api\/ws$/, '/api/ws/terminal')}${sep}project_id=${encodeURIComponent(String(projectId))}`
 }

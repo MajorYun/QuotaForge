@@ -3,13 +3,23 @@
 Uses the official ``codebuddy`` CLI in print mode with structured streaming
 output:
 ``codebuddy -p --output-format stream-json --append-system-prompt ... --permission-mode auto``
-and ``codebuddy -p -r <session-id>`` to resume. Authentication reuses the CLI's
-own official login; QuotaForge never copies or stores that token. The CLI does
-not expose a real-time credit balance or a model list command, so
-``get_usage`` / ``discover_models`` are reported as unavailable; token usage is
-read from the ``result`` event. Credits consumed are recorded as unknown (0
-credits + token counts, flagged non-estimated) and can be supplemented with
-manual usage entries from the official dashboard.
+and ``codebuddy -p -r <session-id>`` (or ``--session-id``) to resume.
+Authentication reuses the CLI's own official login; QuotaForge never copies or
+stores that token.
+
+Quota facts reported by the CLI (provider_reported, never simulated):
+
+* ``system`` / ``usage_update`` events with ``_meta.codebuddy.ai/sessionCost.total``
+  carry ``credits`` and ``hasCredits`` (cumulative credits for the session) plus
+  ``turnUsage.total.creditStatus``; the result event carries token usage,
+  ``modelUsage``, ``total_cost_usd`` and ``session_id``.
+* A live credit *balance*, expiry, credit packs / free-model quotas or a model
+  list command are NOT exposed by the CLI. ``get_usage`` / ``discover_models``
+  stay ``unavailable``; the balance is recorded as unknown and can be entered
+  manually (``PUT /api/accounts/{id}/quota/blocks``) from the official console.
+* Task credits are recorded as ``credits`` from the CLI-reported session cost
+  when available; when the CLI omits them, they stay unknown (0 + token counts,
+  flagged non-estimated) — never fabricated.
 """
 from __future__ import annotations
 
@@ -21,6 +31,7 @@ from typing import Any, AsyncIterator
 
 from ..command_guard import scrubbed_env
 from ..config import get_settings
+from ..secrets_store import redact
 from .base import (
     CAP_AVAILABLE,
     CAP_UNAVAILABLE,
@@ -41,6 +52,107 @@ from .cli_common import (
 )
 
 ALLOWED_PERMISSION_MODES = {"default", "acceptEdits", "auto", "dontAsk", "plan"}
+
+# _meta keys used by the WorkBuddy CLI stream-json protocol was observed emitting.
+_META_KEY_CANDIDATES = ("codebuddy.ai/sessionCost", "sessionCost")
+
+
+def _extract_session_cost(evt: dict) -> dict | None:
+    """Return the ``sessionCost`` block if the event carries one (shape tolerant)."""
+    meta = evt.get("_meta")
+    if not isinstance(meta, dict):
+        meta = evt.get("meta") if isinstance(evt.get("meta"), dict) else {}
+    if not isinstance(meta, dict):
+        return None
+    for key in _META_KEY_CANDIDATES:
+        block = meta.get(key)
+        if isinstance(block, dict):
+            return block
+    # nested "_meta" inside an event payload
+    nested = evt.get("metadata") or {}
+    if isinstance(nested, dict):
+        for key in _META_KEY_CANDIDATES:
+            block = nested.get(key)
+            if isinstance(block, dict):
+                return block
+    return None
+
+
+def _num(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_session_cost(evt: dict) -> dict | None:
+    """Extract credits / hasCredits / creditStatus from a stream-json system usage event."""
+    block = _extract_session_cost(evt)
+    if block is None:
+        return None
+    total = block.get("total") if isinstance(block.get("total"), dict) else {}
+    credits = _num(total.get("credits"))
+    has_credits = total.get("hasCredits")
+    if credits is None and has_credits is None:
+        return None
+    out: dict[str, Any] = {"credits": credits}
+    if isinstance(has_credits, bool):
+        out["has_credits"] = has_credits
+    turn = block.get("turnUsage")
+    if isinstance(turn, dict):
+        t_total = turn.get("total") if isinstance(turn.get("total"), dict) else {}
+        status = t_total.get("creditStatus")
+        if status:
+            out["credit_status"] = str(status)
+        t_credits = _num(t_total.get("credits"))
+        if t_credits is not None:
+            out["turn_credits"] = t_credits
+    return out
+
+
+def parse_result_event(evt: dict) -> dict:
+    """Extract the official result payload (usage, cost, model usage, errors, session)."""
+    raw_usage = evt.get("usage") if isinstance(evt.get("usage"), dict) else {}
+    t_in = int(_num(raw_usage.get("input_tokens")) or 0)
+    t_out = int(_num(raw_usage.get("output_tokens")) or 0)
+    cache_read = int(_num(raw_usage.get("cache_read_input_tokens")) or 0)
+    cache_write = int(_num(raw_usage.get("cache_creation_input_tokens")) or 0)
+    out: dict[str, Any] = {
+        "tokens_in": t_in,
+        "tokens_out": t_out,
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+        "cost_usd": _num(evt.get("total_cost_usd")),
+        "model_usage": evt.get("modelUsage") if isinstance(evt.get("modelUsage"), dict) else {},
+        "is_error": bool(evt.get("is_error")),
+        "errors": [str(e)[:500] for e in (evt.get("errors") or []) if e is not None],
+        "subtype": evt.get("subtype"),
+        "session_id": evt.get("session_id"),
+    }
+    return out
+
+
+def classify_workbuddy_error(text: str, is_error: bool = False) -> str:
+    """Map CLI failures onto QuotaForge error codes (auth / quota / rate limit / generic)."""
+    low = (text or "").lower()
+    auth_markers = (
+        "authentication required", "please use /login", "not logged in", "login required",
+        "unauthorized", "invalid api key", "api key not", "401", "login status",
+    )
+    if any(m in low for m in auth_markers):
+        return "auth_expired"
+    quota_markers = ("insufficient credits", "credit balance", "积分不足", "余额不足", "quota exceeded",
+                     "usage limit", "额度已用尽", "limit exceeded")
+    if any(m in low for m in quota_markers):
+        return "quota_exceeded"
+    rate_markers = ("rate limit", "too many requests", "429", "频率限制", "please retry later")
+    if any(m in low for m in rate_markers):
+        return "rate_limited"
+    return "provider_error"
 
 
 class WorkBuddyAdapter(ProviderAdapter):
@@ -94,18 +206,54 @@ class WorkBuddyAdapter(ProviderAdapter):
         return proc.returncode, "\n".join(lines)[:1500]
 
     async def check_connection(self) -> ConnectionResult:
-        if shutil.which(self._binary()) is None:
+        binary = self._binary()
+        if shutil.which(binary) is None and not Path(binary).exists():
             return ConnectionResult(False, "unavailable",
                                     "未找到 codebuddy CLI。请安装官方 CLI（npm install -g @tencent-ai/codebuddy-code）并完成登录")
-        code, out = await self._run_simple([self._binary(), "--version"])
+        code, out = await self._run_simple([binary, "--version"])
         if code is None or code != 0:
             return ConnectionResult(False, "unavailable", f"无法启动 codebuddy CLI: {out.strip()[:300]}")
         version = out.strip().splitlines()[-1] if out.strip() else "unknown"
+        details: dict[str, Any] = {"version": version, "login_verified": False,
+                                   "balance_query_supported": False,
+                                   "note": "codebuddy CLI 不提供积分余额查询；余额请从官方控制台查看并手动补录额度块"}
+        # Minimal official probe: `codebuddy -p` without a session resolves login state.
+        # It may consume quota on a successful run, so keep it short and non-interactive.
+        probe_timeout = float(self.config.get("probe_timeout_seconds") or 25)
+        try:
+            pcode, pout = await self._run_simple(
+                [binary, "-p", "--output-format", "json", "--permission-mode", "default", "ping"],
+                timeout=probe_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - probe must never crash the check
+            pcode, pout = None, str(exc)
+        probe_text = (pout or "").strip()
+        if pcode is None and probe_text == "timeout":
+            details["probe"] = "timeout"
+            return ConnectionResult(True, "unknown",
+                                    f"codebuddy CLI 已安装（{version}）；登录探测超时，未验证登录状态。"
+                                    "余额与积分请在官方控制台查看后手动补录",
+                                    details)
+        if pcode is not None and pcode == 0:
+            details["login_verified"] = True
+            return ConnectionResult(
+                True, "available",
+                f"codebuddy CLI 已安装（{version}）且官方登录可用；积分余额请从官方控制台查看并手动补录",
+                details,
+            )
+        err_code = classify_workbuddy_error(probe_text)
+        if err_code == "auth_expired":
+            details["probe_detail"] = redact(probe_text)[:300]
+            return ConnectionResult(
+                False, "auth_expired",
+                "codebuddy CLI 未登录（官方要求先执行 /login）；请先在本机终端运行 codebuddy 并执行 /login 完成授权",
+                details,
+            )
+        details["probe_detail"] = redact(probe_text)[:300]
         return ConnectionResult(
-            True, "unknown",
-            f"codebuddy CLI 已安装（{version}）；官方登录状态将在首次任务执行时验证，"
-            "余额与积分请在官方控制台查看后手动补录",
-            {"version": version},
+            False, "error",
+            f"codebuddy CLI 登录探测失败（退出码 {pcode}）：{redact(probe_text)[:200]}",
+            details,
         )
 
     async def cancel_task(self, session_id: str) -> bool:
@@ -128,15 +276,22 @@ class WorkBuddyAdapter(ProviderAdapter):
             argv += ["-r", req.session_id]
         if model:
             argv += ["--model", model]
+        # optional reasoning effort (CLI supports minimal/low/medium/high/xhigh/max)
+        effort = str(self.config.get("effort") or req.reasoning_level or "").strip().lower()
+        if effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            argv += ["--effort", effort]
         argv += ["--permission-mode", perm]
         if req.system_prompt and req.mode == "execute":
             argv += ["--append-system-prompt", req.system_prompt]
-        argv += [req.task_card() if req.mode == "execute" else req.task_card()]
+        for extra_dir in (self.config.get("add_dirs") or []):
+            if isinstance(extra_dir, str) and extra_dir.strip():
+                argv += ["--add-dir", extra_dir.strip()]
+        argv += [req.task_card()]
         return argv
 
     async def _run(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
         binary = self._binary()
-        if shutil.which(binary) is None:
+        if shutil.which(binary) is None and not Path(binary).exists():
             yield ProviderEvent("error", "未找到 codebuddy CLI，无法执行任务", data={"code": "unavailable"})
             return
         if req.mode == "execute" and not req.worktree_path:
@@ -159,6 +314,9 @@ class WorkBuddyAdapter(ProviderAdapter):
         usage_seen = False
         error_seen = False
         stderr_tail: list[str] = []
+        # credits reported by the CLI stream (provider_reported, cumulative for the session)
+        credit_cost: dict | None = None
+        result_usage: dict | None = None
         try:
             async with asyncio.timeout(timeout):
                 async for channel, line in stream_cli_lines(proc):
@@ -175,13 +333,29 @@ class WorkBuddyAdapter(ProviderAdapter):
                     except ValueError:
                         yield ProviderEvent("log", line[:2000], data={"channel": "stdout"})
                         continue
+                    if not isinstance(evt, dict):
+                        continue
                     etype = str(evt.get("type") or "")
                     if evt.get("session_id"):
                         session_id = str(evt["session_id"])
                         register_process(session_id, proc)
+                    # every event may carry provider-reported session cost in _meta
+                    cost_info = parse_session_cost(evt)
+                    if cost_info is not None:
+                        credit_cost = {**(credit_cost or {}), **cost_info, "session_id": session_id}
+                        yield ProviderEvent("quota_cost", "WorkBuddy 上报本会话积分消耗",
+                                            data={**credit_cost, "source": "provider_reported"})
                     if etype == "system":
-                        yield ProviderEvent("session", message="WorkBuddy 会话已建立",
-                                            data={"session_id": session_id, "subtype": evt.get("subtype")})
+                        if evt.get("subtype") == "usage_update":
+                            yield ProviderEvent(
+                                "quota_cost",
+                                "WorkBuddy 用量更新",
+                                data={"session_id": session_id, "source": "provider_reported",
+                                      **(credit_cost or {"credits": None, "has_credits": None})},
+                            )
+                        else:
+                            yield ProviderEvent("session", message="WorkBuddy 会话已建立",
+                                                data={"session_id": session_id, "subtype": evt.get("subtype")})
                     elif etype == "assistant":
                         content = (evt.get("message") or {}).get("content") or []
                         for block in content:
@@ -210,45 +384,71 @@ class WorkBuddyAdapter(ProviderAdapter):
                     elif etype == "result":
                         subtype = evt.get("subtype")
                         result_text = str(evt.get("result") or last_text or "")
-                        raw_usage = evt.get("usage") or {}
-                        t_in = int(raw_usage.get("input_tokens") or 0)
-                        t_out = int(raw_usage.get("output_tokens") or 0)
-                        cost = evt.get("total_cost_usd")
-                        if raw_usage or cost is not None:
+                        parsed = parse_result_event(evt)
+                        result_usage = parsed
+                        if parsed.get("session_id"):
+                            session_id = str(parsed["session_id"])
+                        credits_value = None
+                        credit_note = "WorkBuddy CLI 未上报积分消耗；积分余额以官方控制台为准，可在账号手动补录"
+                        if credit_cost and isinstance(credit_cost.get("credits"), (int, float)):
+                            credits_value = float(credit_cost["credits"])
+                            credit_note = (f"WorkBuddy CLI 上报的会话积分消耗（creditStatus="
+                                           f"{credit_cost.get('credit_status') or 'unknown'}，provider_reported，"
+                                           f"session {session_id}）")
+                        elif isinstance(parsed["model_usage"], dict) and parsed["model_usage"]:
+                            credit_note = "WorkBuddy 返回模型用量明细（modelUsage），未含积分消耗字段"
+                        has_usage_data = bool(
+                            parsed["tokens_in"] or parsed["tokens_out"] or parsed["cost_usd"] is not None
+                            or credits_value is not None or parsed["model_usage"]
+                        )
+                        if has_usage_data:
                             usage_seen = True
+                            unit = "credits" if credits_value is not None else (
+                                "usd" if parsed["cost_usd"] is not None else "tokens")
                             yield ProviderEvent(
                                 "usage",
                                 "WorkBuddy 返回用量",
                                 data={
-                                    "tokens_in": t_in,
-                                    "tokens_out": t_out,
-                                    "credits": 0.0,
-                                    "cost_usd": float(cost) if isinstance(cost, (int, float)) else None,
-                                    "unit": "usd" if isinstance(cost, (int, float)) else "tokens",
+                                    "tokens_in": parsed["tokens_in"],
+                                    "tokens_out": parsed["tokens_out"],
+                                    "cache_read_input_tokens": parsed["cache_read_input_tokens"],
+                                    "cache_creation_input_tokens": parsed["cache_creation_input_tokens"],
+                                    "credits": credits_value if credits_value is not None else 0.0,
+                                    "credits_reported": credits_value is not None,
+                                    "cost_usd": parsed["cost_usd"],
+                                    "unit": unit,
                                     "source": "provider_reported",
                                     "is_estimated": False,
-                                    "note": "积分余额以 WorkBuddy 官方控制台为准；此处仅记录 token 用量",
+                                    "model_usage": parsed["model_usage"],
+                                    "session_id": session_id,
+                                    "note": credit_note,
                                 },
                             )
-                        if subtype and subtype != "success":
+                        is_failure = bool(parsed["is_error"]) or (subtype and subtype != "success") or bool(parsed["errors"])
+                        if is_failure:
                             error_seen = True
+                            raw_err = str(evt.get("error") or " | ".join(parsed["errors"]) or result_text)[:600]
+                            code = classify_workbuddy_error(raw_err or result_text, is_error=True)
                             yield ProviderEvent(
                                 "error",
-                                f"WorkBuddy 执行失败（{subtype}）: {str(evt.get('error') or result_text)[:600]}",
-                                data={"code": classify_cli_error(result_text) if result_text else "provider_error",
-                                      "retryable": True},
+                                f"WorkBuddy 执行失败（{subtype or 'error'}）: {redact(raw_err)}",
+                                data={"code": code, "retryable": code in ("rate_limited", "provider_error", "timeout"),
+                                      "auth_required": code == "auth_expired"},
                             )
                         else:
                             yield ProviderEvent("result", result_text[:500] or "WorkBuddy 执行结束",
-                                                data={"text": result_text, "session_id": session_id})
+                                                data={"text": result_text, "session_id": session_id,
+                                                      "model_usage": parsed["model_usage"]})
                     else:
-                        yield ProviderEvent("log", f"WorkBuddy 事件：{etype}", data={"raw_type": etype})
+                        if cost_info is None:
+                            yield ProviderEvent("log", f"WorkBuddy 事件：{etype}", data={"raw_type": etype})
             if proc.returncode not in (0, None) and not error_seen:
                 tail = "\n".join(stderr_tail[-10:])
                 yield ProviderEvent(
                     "error",
-                    f"codebuddy CLI 退出码 {proc.returncode}: {tail[-800:]}",
-                    data={"code": classify_cli_error(tail), "retryable": True},
+                    f"codebuddy CLI 退出码 {proc.returncode}: {redact(tail)[-800:]}",
+                    data={"code": classify_workbuddy_error(tail) if tail else classify_cli_error(tail),
+                          "retryable": True},
                 )
                 error_seen = True
         except asyncio.TimeoutError:

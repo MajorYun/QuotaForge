@@ -70,6 +70,13 @@ export function formatCompact(value?: number | null): string {
   return new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
 }
 
+export function formatCost(value?: number | null, digits = 2): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+  const abs = Math.abs(value)
+  const d = abs > 0 && abs < 0.01 ? 4 : digits
+  return `$${value.toFixed(d)}`
+}
+
 export function unitLabel(unit?: string | null): string {
   const key = (unit || '').toLowerCase()
   if (key === 'usd') return '美元'

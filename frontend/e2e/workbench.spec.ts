@@ -184,7 +184,10 @@ test('全局命令、主题、看板/依赖图、平台账号、成果、用量�
   await expect(page.locator('dialog[open]')).toHaveCount(0)
   const codexAfter = page.locator('section').filter({ hasText: 'E2E ChatGPT 订阅' }).first()
   await expect(codexAfter).toContainText('未知')
-  await expect(codexAfter).toContainText('平台不支持实时查询')
+  // Codex now reads real windows through the official App Server login. A freshly created
+  // account has no synced numbers yet, so the UI must say so honestly (never invent 0%).
+  await expect(codexAfter).toContainText('额度未知，未设置为 0')
+  await expect(codexAfter).toContainText('尚无凭据')
 
   // artifacts: document markdown preview, SVG image preview and code preview
   await page.goto('/artifacts')
