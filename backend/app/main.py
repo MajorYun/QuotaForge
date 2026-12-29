@@ -1,0 +1,129 @@
+"""QuotaForge FastAPI application entry point (local-first, binds 127.0.0.1 by default)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .api import projects, providers, tasks, teams, usage, ws
+from .config import get_settings
+from .db import SessionLocal, dispose_engine
+from .events import bus
+from .services.engine import Engine, EngineError
+from .services.seed import seed_defaults
+
+
+def run_migrations() -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    cfg.attributes["sqlalchemy_url"] = get_settings().sync_database_url()
+    command.upgrade(cfg, "head")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    settings.ensure_dirs()
+    logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    await asyncio.to_thread(run_migrations)
+    async with SessionLocal() as db:
+        await seed_defaults(db)
+    engine = Engine(SessionLocal, settings, bus)
+    app.state.engine = engine
+    app.state.bus = bus
+    await engine.start()
+    try:
+        yield
+    finally:
+        await engine.stop()
+        await dispose_engine()
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(title="QuotaForge", version=settings.version,
+                  description="本地优先的多账号、多模型 AI 团队协作与开发调度平台",
+                  lifespan=lifespan)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(EngineError)
+    async def _engine_error_handler(_request: Request, exc: EngineError):
+        return JSONResponse(status_code=exc.http_status, content={"detail": str(exc), "code": exc.code})
+
+    app.include_router(providers.router)
+    app.include_router(teams.router)
+    app.include_router(projects.router)
+    app.include_router(tasks.router)
+    app.include_router(usage.router)
+    app.include_router(ws.router)
+
+    @app.get("/api/health")
+    async def health():
+        from sqlalchemy import func, select
+
+        from .models import Provider
+
+        async with SessionLocal() as db:
+            total = await db.scalar(select(func.count(Provider.id)))
+            mock = await db.scalar(select(func.count(Provider.id)).where(Provider.is_mock.is_(True)))
+        return {"status": "ok", "name": "QuotaForge", "version": settings.version,
+                "providers": int(total or 0), "mock_providers": int(mock or 0),
+                "bind": f"{settings.host}:{settings.port}"}
+
+    dist_dir = Path(settings.frontend_dist) if settings.frontend_dist else Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa_fallback(full_path: str):
+            if full_path.startswith("api/") or full_path == "api":
+                return JSONResponse(status_code=404, content={"detail": "接口不存在"})
+            candidate = (dist_dir / full_path).resolve()
+            try:
+                if full_path and dist_dir.resolve() in candidate.parents and candidate.is_file():
+                    return FileResponse(str(candidate))
+            except OSError:
+                pass
+            return FileResponse(str(dist_dir / "index.html"))
+
+    else:
+        @app.get("/", include_in_schema=False)
+        async def root_info():
+            return {"name": "QuotaForge", "version": settings.version,
+                    "message": "前端尚未构建。开发模式请访问 Vite 端口 5173，或运行 scripts/build.ps1 构建前端后重启。"}
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    import uvicorn
+
+    settings = get_settings()
+    uvicorn.run("app.main:app", host=settings.host, port=settings.port, reload=False, log_level=settings.log_level.lower())
+
+
+if __name__ == "__main__":
+    main()

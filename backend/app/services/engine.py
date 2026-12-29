@@ -1,0 +1,1318 @@
+"""QuotaForge orchestration engine: DAG scheduler, worktree runs, tests, audit, merge.
+
+The scheduler loop is a plain asyncio program (no LLM polling). Models are only
+invoked for task execution, audit and (optionally) planning.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import false, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from . import git_ops
+from ..command_guard import ALLOWED_BINARIES, run_verify_command
+from ..events import EventBus
+from ..models import (
+    Account,
+    Approval,
+    Artifact,
+    ModelRecord,
+    Plan,
+    Project,
+    Provider,
+    Role,
+    Task,
+    TaskEvent,
+    TaskRun,
+    UsageRecord,
+)
+from ..providers.base import CapabilityUnavailable, ProviderError, TaskRequest
+from ..providers.registry import build_adapter
+from ..secrets_store import redact, redact_obj
+from ..serializers import (
+    account_to_dict,
+    artifact_to_dict,
+    event_to_dict,
+    run_to_dict,
+    task_to_dict,
+    usage_to_dict,
+)
+from .usage_calc import aggregate_usage, compute_account_quota
+from .worktree import (
+    artifact_kind,
+    deliverables_satisfied,
+    find_violations,
+    paths_overlap,
+)
+from ..utils import clip, iso, utcnow
+
+logger = logging.getLogger("quotaforge.engine")
+
+
+class EngineError(RuntimeError):
+    def __init__(self, message: str, code: str = "engine_error", http_status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+
+
+def parse_audit_verdict(text: str | None) -> dict | None:
+    if not text:
+        return None
+    m = re.search(r"\{[\s\S]*\}", text)
+    if not m:
+        return None
+    import json
+
+    try:
+        data = json.loads(m.group(0))
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    verdict = str(data.get("verdict") or "").lower()
+    if verdict not in ("pass", "rework"):
+        return None
+    issues: list[dict] = []
+    for it in data.get("issues") or []:
+        if isinstance(it, dict):
+            sev = str(it.get("severity") or "minor").lower()
+            if sev not in ("critical", "major", "minor"):
+                sev = "minor"
+            issues.append({"severity": sev, "file": str(it.get("file") or ""),
+                           "message": str(it.get("message") or "")})
+        else:
+            issues.append({"severity": "minor", "file": "", "message": str(it)})
+    return {"verdict": verdict, "summary": str(data.get("summary") or ""), "issues": issues}
+
+
+def audit_feedback_items(verdict: dict) -> list[str]:
+    items = []
+    for issue in verdict.get("issues") or []:
+        if issue.get("severity") in ("critical", "major"):
+            items.append(f"[审计 {issue['severity']}] {issue.get('file') or ''}: {issue.get('message') or ''}".strip())
+    if not items and verdict.get("summary"):
+        items.append(f"[审计意见] {verdict['summary']}")
+    return items or ["[审计] 审计结论为需要返工"]
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+class Engine:
+    def __init__(self, session_factory, settings, bus: EventBus) -> None:
+        self.sf = session_factory
+        self.settings = settings
+        self.bus = bus
+        self._active: dict[int, asyncio.Task] = {}
+        self._control: dict[int, str] = {}
+        self._loop_task: asyncio.Task | None = None
+        self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
+        self._mutex = asyncio.Lock()
+        self._stopping = False
+
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
+    async def start(self) -> None:
+        await self.recover()
+        self._stop.clear()
+        self._stopping = False
+        self._loop_task = asyncio.create_task(self._loop(), name="qf-scheduler-loop")
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._stop.set()
+        self._wake.set()
+        for tid in list(self._active):
+            self._control[tid] = "shutdown"
+        for t in list(self._active.values()):
+            if not t.done():
+                t.cancel()
+        if self._active:
+            await asyncio.gather(*list(self._active.values()), return_exceptions=True)
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+            try:
+                await self._loop_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._loop_task = None
+
+    def notify(self) -> None:
+        self._wake.set()
+
+    def active_task_ids(self) -> list[int]:
+        return list(self._active.keys())
+
+    async def recover(self) -> None:
+        """Recover interrupted runs after an unexpected crash or app restart."""
+        async with self.sf() as db:
+            res = await db.execute(select(TaskRun).where(TaskRun.status == "running"))
+            for run in res.scalars().all():
+                run.status = "interrupted"
+                run.finished_at = utcnow()
+                run.error = "应用重启或异常退出，运行被中断"
+                task = await db.get(Task, run.task_id)
+                if task is not None and task.status in ("running", "auditing"):
+                    task.status = "pending"
+                    task.error_code = None
+                    task.resume_requested = bool(task.session_id)
+                    task.status_detail = "应用重启后恢复：已保留工作区、事件与成果，等待继续执行"
+                    db.add(TaskEvent(project_id=task.project_id, task_id=task.id, run_id=run.id, type="recovery",
+                                     message="检测到中断的运行，已保留状态与成果并排队恢复",
+                                     payload={"previous_run_id": run.id}))
+            res2 = await db.execute(select(Task).where(Task.status.in_(["running", "auditing"])))
+            for task in res2.scalars().all():
+                task.status = "pending"
+                task.error_code = None
+                task.resume_requested = bool(task.session_id)
+                task.status_detail = "应用重启后恢复：等待继续执行"
+                db.add(TaskEvent(project_id=task.project_id, task_id=task.id, type="recovery",
+                                 message="应用重启：任务已恢复为待执行"))
+            await db.commit()
+
+    # ------------------------------------------------------------------
+    # small helpers
+    # ------------------------------------------------------------------
+    async def _setting(self, db: AsyncSession, key: str, default: Any) -> Any:
+        from ..models import AppSetting
+
+        row = await db.get(AppSetting, key)
+        if row is None:
+            return default
+        value = row.value
+        if isinstance(value, dict) and "value" in value:
+            return value["value"]
+        return value
+
+    async def _quota(self, db: AsyncSession, account: Account) -> dict:
+        res = await db.execute(select(UsageRecord).where(UsageRecord.account_id == account.id))
+        return compute_account_quota(account, res.scalars().all())
+
+    async def _deps_done(self, db: AsyncSession, task: Task) -> tuple[bool, str]:
+        deps = list(task.depends_on or [])
+        if not deps:
+            return True, ""
+        res = await db.execute(select(Task).where(Task.id.in_(deps)))
+        dep_tasks = {t.id: t for t in res.scalars().all()}
+        if len(dep_tasks) != len(set(deps)):
+            return False, "dependency_missing"
+        # A dependency that passed its tests and audit (awaiting user merge) counts as
+        # satisfied so the rest of the DAG can flow; merges still require user approval.
+        if all(t.status in ("done", "awaiting_approval") for t in dep_tasks.values()):
+            return True, ""
+        if any(t.status in ("failed", "cancelled") for t in dep_tasks.values()):
+            return False, "dependency_blocked"
+        return False, "waiting"
+
+    async def _emit(self, db: AsyncSession, task: Task, run_id: int | None, etype: str, message: str,
+                    data: dict | None = None, level: str = "info", commit: bool = False) -> TaskEvent:
+        ev = TaskEvent(
+            project_id=task.project_id,
+            task_id=task.id,
+            run_id=run_id,
+            type=etype,
+            level=level if etype != "error" else "error",
+            message=clip(redact(message), 8000),
+            payload=redact_obj(data or {}),
+        )
+        db.add(ev)
+        await db.flush()
+        self.bus.publish("task_event", {"task_id": task.id, "project_id": task.project_id, "event": event_to_dict(ev)})
+        if commit:
+            await db.commit()
+        return ev
+
+    async def _set_status(self, db: AsyncSession, task: Task, status: str, detail: str = "",
+                          error_code: str | None = None, message: str | None = None) -> None:
+        previous = task.status
+        task.status = status
+        task.status_detail = detail
+        task.error_code = error_code
+        task.updated_at = utcnow()
+        if message is None:
+            message = f"状态变更：{previous} → {status}" + (f"（{detail}）" if detail else "")
+        await self._emit(db, task, None, "task_status", message,
+                         {"from": previous, "to": status, "detail": detail, "error_code": error_code})
+        self.bus.publish("task_status", {"task_id": task.id, "project_id": task.project_id,
+                                         "from": previous, "status": status, "detail": detail,
+                                         "error_code": error_code})
+
+    async def _bundle(self, db: AsyncSession, task: Task) -> dict:
+        role = await db.get(Role, task.role_id) if task.role_id else None
+        account = await db.get(Account, role.account_id) if role and role.account_id else None
+        model = await db.get(ModelRecord, role.model_id) if role and role.model_id else None
+        provider = await db.get(Provider, role.provider_id) if role and role.provider_id else None
+        if account is not None and provider is not None and account.provider_id != provider.id:
+            account = None
+        if model is not None and provider is not None and model.provider_id != provider.id:
+            model = None
+        return {"role": role, "account": account, "model": model, "provider": provider}
+
+    async def _running_tasks(self, db: AsyncSession) -> list[Task]:
+        ids = set(self._active.keys())
+        res = await db.execute(select(Task).where(or_(Task.status.in_(["running", "auditing"]),
+                                                      Task.id.in_(ids) if ids else false())))
+        return list(res.scalars().all())
+
+    # ------------------------------------------------------------------
+    # scheduler loop
+    # ------------------------------------------------------------------
+    async def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.schedule_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # keep the scheduler alive
+                logger.exception("scheduler tick failed")
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=0.4)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+
+    async def schedule_once(self) -> list[int]:
+        started: list[int] = []
+        async with self._mutex:
+            if self._stop.is_set():
+                return started
+            async with self.sf() as db:
+                max_parallel = int(await self._setting(db, "max_parallel", self.settings.max_parallel) or 1)
+                res = await db.execute(
+                    select(Task)
+                    .where(Task.status.in_(["pending", "rework", "blocked"]))
+                    .order_by(Task.priority.desc(), Task.order_index.asc(), Task.id.asc())
+                )
+                candidates = [t for t in res.scalars().all() if t.id not in self._active]
+                if not candidates:
+                    return started
+                running = await self._running_tasks(db)
+                running_ids = {t.id for t in running}
+                for task in candidates:
+                    if len(self._active) >= max_parallel:
+                        break
+                    if task.id in self._active:
+                        continue
+                    if task.status == "blocked":
+                        if task.error_code != "dependency_blocked":
+                            continue
+                        ok, reason = await self._deps_done(db, task)
+                        if not ok:
+                            continue
+                        await self._set_status(db, task, "pending", "前置任务已完成，恢复排队")
+                        task.error_code = None
+                        await db.commit()
+                    project = await db.get(Project, task.project_id)
+                    if project is None or project.status != "active":
+                        continue
+                    # Quota exhaustion applies to the whole account: park every task bound to it,
+                    # including tasks still waiting on dependencies, so the state is explicit.
+                    pre_bundle = await self._bundle(db, task)
+                    pre_account = pre_bundle["account"]
+                    if pre_account is not None:
+                        if pre_account.status == "auth_expired":
+                            await self._block(db, task, "auth_expired",
+                                              f"账号「{pre_account.label}」授权已过期，请重新登录或更新凭据后恢复任务")
+                            continue
+                        if pre_account.status in ("disabled", "unavailable"):
+                            await self._block(db, task, f"account_{pre_account.status}",
+                                              pre_account.status_detail or f"账号「{pre_account.label}」当前不可用")
+                            continue
+                        pre_quota = await self._quota(db, pre_account)
+                        pre_remaining = pre_quota["remaining"]
+                        pre_dead = (
+                            pre_account.status == "quota_exceeded"
+                            or (pre_quota["limit"] is not None and pre_remaining is not None and pre_remaining <= 0)
+                        )
+                        if pre_dead:
+                            if pre_account.status != "quota_exceeded":
+                                pre_account.status = "quota_exceeded"
+                                pre_account.status_detail = (
+                                    f"额度已用尽：剩余 {pre_remaining} {pre_quota['unit']}"
+                                    f"（上限 {pre_quota['limit']}，已用 {pre_quota['used']}）"
+                                )
+                                pre_account.quota_updated_at = utcnow()
+                                self.bus.publish("account_update", {"account_id": pre_account.id})
+                            await self._block(db, task, "quota_exceeded",
+                                              f"账号「{pre_account.label}」额度不足（已用尽或余额未知），任务已暂停等待恢复",
+                                              status="quota_exceeded")
+                            continue
+                    deps_ok, dep_reason = await self._deps_done(db, task)
+                    if not deps_ok:
+                        if dep_reason == "dependency_blocked":
+                            await self._set_status(db, task, "blocked", "存在失败或已取消的前置任务，等待重试或取消本任务",
+                                                   error_code="dependency_blocked")
+                            await db.commit()
+                        elif dep_reason == "dependency_missing":
+                            await self._set_status(db, task, "blocked", "依赖的任务不存在", error_code="dependency_missing")
+                            await db.commit()
+                        continue
+
+                    bundle = await self._bundle(db, task)
+                    role, account, model, provider = bundle["role"], bundle["account"], bundle["model"], bundle["provider"]
+                    if role is None:
+                        await self._precheck_fail(db, task, "role_unbound", "任务未绑定角色")
+                        continue
+                    if account is None or model is None or provider is None:
+                        await self._precheck_fail(db, task, "role_unbound",
+                                                 f"角色「{role.name}」尚未完整绑定平台、账号与模型")
+                        continue
+                    if not provider.enabled:
+                        await self._precheck_fail(db, task, "provider_disabled", f"平台「{provider.display_name}」已停用")
+                        continue
+                    if not model.available:
+                        await self._precheck_fail(db, task, "model_unavailable", f"模型「{model.model_key}」不可用")
+                        continue
+                    if account.status == "auth_expired":
+                        await self._block(db, task, "auth_expired",
+                                          f"账号「{account.label}」授权已过期，请重新登录或更新凭据后恢复任务")
+                        continue
+                    if account.status == "disabled":
+                        await self._block(db, task, "account_disabled", f"账号「{account.label}」已停用")
+                        continue
+                    if account.status == "unavailable":
+                        await self._block(db, task, "account_unavailable",
+                                          account.status_detail or f"账号「{account.label}」当前不可用")
+                        continue
+                    quota = await self._quota(db, account)
+                    if account.status == "quota_exceeded":
+                        await self._block(db, task, "quota_exceeded",
+                                          f"账号「{account.label}」额度不足（已用尽或余额未知），任务已暂停等待恢复",
+                                          status="quota_exceeded")
+                        continue
+                    if quota["limit"] is not None and quota["remaining"] is not None and quota["remaining"] <= 0:
+                        if account.status != "quota_exceeded":
+                            account.status = "quota_exceeded"
+                            account.status_detail = (f"额度已用尽：剩余 {quota['remaining']} {quota['unit']}"
+                                                     f"（上限 {quota['limit']}，已用 {quota['used']}）")
+                            account.quota_updated_at = utcnow()
+                        await self._block(db, task, "quota_exceeded",
+                                          f"账号「{account.label}」额度不足（剩余 0 {quota['unit']}），任务已暂停等待恢复",
+                                          status="quota_exceeded")
+                        self.bus.publish("account_update", {"account_id": account.id})
+                        continue
+                    if task.budget_limit is not None:
+                        spent = await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
+                                                .where(UsageRecord.task_id == task.id))
+                        if float(spent or 0.0) >= float(task.budget_limit):
+                            await self._block(db, task, "budget_exhausted",
+                                              f"任务预算已用尽（已消耗 {float(spent):.2f} / 上限 {task.budget_limit}），"
+                                              "请调整任务预算或分工",
+                                              status="quota_exceeded")
+                            continue
+
+                    running_now = [t for t in running if (t.id in self._active or t.id in running_ids) and t.id != task.id]
+                    acc_running = sum(1 for t in running_now if t.assigned_account_id == account.id)
+                    if acc_running >= max(1, int(account.max_concurrency or 1)):
+                        continue
+                    role_running = sum(1 for t in running_now if t.role_id == role.id)
+                    if role_running >= max(1, int(role.max_concurrency or 1)):
+                        continue
+                    if any(paths_overlap(task.allowed_paths or [], rt.allowed_paths or []) for rt in running_now):
+                        continue
+
+                    self._control.pop(task.id, None)
+                    runner = asyncio.create_task(self._run_task(task.id), name=f"qf-task-{task.id}")
+                    self._active[task.id] = runner
+                    started.append(task.id)
+                    task.assigned_account_id = account.id
+                    running.append(task)
+                    running_ids.add(task.id)
+                await db.commit()
+        return started
+
+    async def _precheck_fail(self, db: AsyncSession, task: Task, code: str, detail: str) -> None:
+        task.finished_at = utcnow()
+        await self._set_status(db, task, "failed", detail, error_code=code)
+        await db.commit()
+
+    async def _block(self, db: AsyncSession, task: Task, code: str, detail: str, status: str = "blocked") -> None:
+        if task.status == status and task.error_code == code:
+            return
+        await self._set_status(db, task, status, detail, error_code=code)
+        await db.commit()
+
+    # ------------------------------------------------------------------
+    # task runner
+    # ------------------------------------------------------------------
+    async def _run_task(self, task_id: int) -> None:
+        try:
+            await self._execute(task_id)
+        except asyncio.CancelledError:
+            await self._handle_cancel(task_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("task %s crashed", task_id)
+            await self._unexpected_failure(task_id, exc)
+        finally:
+            self._active.pop(task_id, None)
+            self.notify()
+
+    async def _unexpected_failure(self, task_id: int, exc: Exception) -> None:
+        try:
+            async with self.sf() as db:
+                task = await db.get(Task, task_id)
+                if task is None or task.status in ("done", "cancelled"):
+                    return
+                runs = await db.execute(select(TaskRun).where(TaskRun.task_id == task_id, TaskRun.status == "running"))
+                for run in runs.scalars().all():
+                    run.status = "failed"
+                    run.finished_at = utcnow()
+                    run.error = clip(str(exc), 1000)
+                    run.error_code = "internal_error"
+                task.finished_at = utcnow()
+                await self._set_status(db, task, "failed", f"内部错误：{clip(str(exc), 300)}", error_code="internal_error")
+                await db.commit()
+        except Exception:  # pragma: no cover
+            logger.exception("failed to persist unexpected failure for task %s", task_id)
+
+    def _request_of(self, task: Task, project: Project, role: Role, account: Account, model: ModelRecord,
+                    run_id: int, mode: str, attempt: int, worktree: str | None, base_commit: str,
+                    context: dict, session_id: str | None, scenario_hint: str | None = None) -> TaskRequest:
+        return TaskRequest(
+            run_id=run_id,
+            task_id=task.id,
+            project_id=project.id,
+            mode=mode,
+            title=task.title,
+            description=task.description,
+            goal=task.goal,
+            acceptance_criteria=list(task.acceptance_criteria or []),
+            allowed_paths=list(task.allowed_paths or []),
+            deliverables=list(task.deliverables or []),
+            verify_commands=list(task.verify_commands or []),
+            role_name=role.name,
+            role_title=role.title,
+            template_key=role.template_key,
+            system_prompt=role.system_prompt,
+            reasoning_level=role.reasoning_level,
+            model_key=model.model_key,
+            account_label=account.label,
+            attempt=attempt,
+            max_retries=task.max_retries,
+            worktree_path=worktree or "",
+            project_path=project.path,
+            branch=task.branch or "",
+            base_commit=base_commit,
+            context=context,
+            session_id=session_id,
+            scenario=scenario_hint or "normal",
+            resume=bool(session_id),
+            role_permissions=dict(role.permissions or {}),
+            role_allowed_tools=list(role.allowed_tools or []),
+            budget_limit=task.budget_limit,
+        )
+
+    async def _dependency_summary(self, db: AsyncSession, task: Task) -> str:
+        deps = list(task.depends_on or [])
+        if not deps:
+            return ""
+        res = await db.execute(select(Task).where(Task.id.in_(deps)))
+        lines = []
+        for dep in sorted(res.scalars().all(), key=lambda t: t.id):
+            lines.append(f"- #{dep.id} {dep.title}（{dep.status}）：{clip(dep.summary or '已完成', 200)}"
+                         f"；交付物：{', '.join(dep.deliverables or [])}")
+        return "\n".join(lines)
+
+    async def _handle_event(self, db: AsyncSession, task: Task, run: TaskRun, ev: Any, acc: dict,
+                            role: Role, account: Account, model: ModelRecord, provider: Provider) -> None:
+        etype = ev.type
+        data = dict(ev.data or {})
+        message = redact(ev.message or "")
+        if etype == "session" and data.get("session_id"):
+            run.session_id = str(data["session_id"])
+            task.session_id = run.session_id
+            acc["session_id"] = run.session_id
+        elif etype == "usage":
+            await self._record_usage(db, task, run, data, role, account, model, provider)
+        elif etype == "result":
+            text = data.get("text")
+            if text:
+                acc["result_text"] = str(text)
+            elif message:
+                acc.setdefault("result_text", message)
+        elif etype == "test_result":
+            acc["test_result"] = data
+        elif etype == "error":
+            code = str(data.get("code") or "provider_error")
+            retryable = data.get("retryable")
+            if retryable is None:
+                retryable = code in ("provider_error", "timeout", "rate_limited", "provider_crashed",
+                                     "cli_error", "connection_error", "empty_response")
+            acc["error"] = {"code": code, "message": message or code, "retryable": bool(retryable)}
+        await self._emit(db, task, run.id, etype, message, data, level=ev.level)
+        await db.commit()
+
+    async def _record_usage(self, db: AsyncSession, task: Task, run: TaskRun, data: dict,
+                            role: Role, account: Account, model: ModelRecord, provider: Provider) -> None:
+        try:
+            rec = UsageRecord(
+                project_id=task.project_id,
+                task_id=task.id,
+                run_id=run.id,
+                provider_id=provider.id,
+                account_id=account.id,
+                model_id=model.id,
+                role_id=role.id,
+                tokens_in=int(data.get("tokens_in") or 0),
+                tokens_out=int(data.get("tokens_out") or 0),
+                credits=float(data.get("credits") or 0.0),
+                cost_usd=(float(data["cost_usd"]) if data.get("cost_usd") is not None else None),
+                unit=str(data.get("unit") or "credits"),
+                source=str(data.get("source") or "provider_reported"),
+                is_estimated=bool(data.get("is_estimated", False)),
+                note=clip(redact(str(data.get("note") or "")), 380),
+            )
+        except (TypeError, ValueError):
+            return
+        db.add(rec)
+        await db.flush()
+        agg = dict(run.usage or {})
+        agg["tokens_in"] = int(agg.get("tokens_in", 0)) + rec.tokens_in
+        agg["tokens_out"] = int(agg.get("tokens_out", 0)) + rec.tokens_out
+        agg["credits"] = round(float(agg.get("credits", 0.0)) + rec.credits, 6)
+        if rec.cost_usd is not None:
+            agg["cost_usd"] = round(float(agg.get("cost_usd", 0.0)) + rec.cost_usd, 6)
+        agg["unit"] = rec.unit
+        agg["is_estimated"] = bool(agg.get("is_estimated", False) or rec.is_estimated)
+        run.usage = agg
+        self.bus.publish("usage", {"record": usage_to_dict(rec), "account_id": account.id,
+                                   "project_id": task.project_id})
+
+    async def _execute(self, task_id: int) -> None:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None or task.status not in ("pending", "rework"):
+                return
+            project = await db.get(Project, task.project_id)
+            if project is None or project.status != "active":
+                await self._precheck_fail(db, task, "project_inactive", "项目不可用或已归档")
+                return
+            bundle = await self._bundle(db, task)
+            role, account, model, provider = bundle["role"], bundle["account"], bundle["model"], bundle["provider"]
+            if role is None or account is None or model is None or provider is None:
+                await self._precheck_fail(db, task, "role_unbound", "角色未完整绑定平台、账号与模型")
+                return
+
+            base_commit = task.base_commit or project.base_commit
+            if not base_commit:
+                try:
+                    base_commit = await git_ops.rev_parse(project.path, project.base_branch)
+                except git_ops.GitError as exc:
+                    await self._precheck_fail(db, task, "git_error", f"无法解析基准提交：{exc}")
+                    return
+                task.base_commit = base_commit
+            branch = task.branch or git_ops.branch_name_for(task.id)
+            wt_path = task.worktree_path or str(
+                (Path(project.path) / ".quotaforge" / "worktrees" / f"task-{task.id}").resolve()
+            )
+            try:
+                await git_ops.worktree_add(project.path, wt_path, branch, base_commit)
+            except git_ops.GitError as exc:
+                await self._precheck_fail(db, task, "worktree_error", f"无法创建隔离工作区：{exc}")
+                return
+            task.branch = branch
+            task.worktree_path = wt_path
+            task.base_commit = base_commit
+
+            deps_summary = await self._dependency_summary(db, task)
+            feedback = list(task.feedback or [])
+            attempt = task.retry_count + 1
+            use_resume = bool(task.resume_requested and task.session_id)
+            resume_sid = task.session_id if use_resume else None
+            task.resume_requested = False
+            if not use_resume:
+                task.session_id = None
+
+            run = TaskRun(
+                task_id=task.id, attempt=attempt, phase="execute", status="running",
+                role_id=role.id, account_id=account.id, model_id=model.id,
+                session_id=resume_sid, worktree_path=wt_path, branch=branch, base_commit=base_commit,
+            )
+            db.add(run)
+            await db.flush()
+            if task.started_at is None:
+                task.started_at = utcnow()
+            task.assigned_account_id = account.id
+            task.assigned_model_id = model.id
+            await self._set_status(
+                db, task, "running",
+                detail=f"执行中：{role.name} / {model.model_key}（第 {attempt} 次尝试）",
+                error_code=None,
+                message=f"开始执行：{role.name} 使用 {model.model_key}（第 {attempt} 次尝试，账号 {account.label}）",
+            )
+            await db.commit()
+
+            context = {
+                "feedback": feedback,
+                "dependency_summary": deps_summary,
+                "attempt": attempt,
+                "audit_round": int((task.audit_report or {}).get("round") or 0),
+            }
+            req = self._request_of(task, project, role, account, model, run.id, "execute", attempt,
+                                   wt_path, base_commit, context, resume_sid)
+            adapter = build_adapter(provider, account)
+            acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None, "session_id": resume_sid}
+            error_info: dict | None = None
+            try:
+                stream = None
+                if use_resume:
+                    caps = await adapter.get_capabilities()
+                    if caps.get("resume_task") == "available":
+                        stream = adapter.resume_task(req)
+                    else:
+                        task.session_id = None
+                        req.session_id = None
+                        req.resume = False
+                if stream is None:
+                    stream = adapter.start_task(req)
+                async for ev in stream:
+                    await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
+            except CapabilityUnavailable:
+                acc["error"] = {"code": "capability_unavailable", "message": "平台不支持所需能力", "retryable": False}
+            except ProviderError as exc:
+                acc["error"] = {"code": exc.code, "message": redact(str(exc)), "retryable": exc.retryable}
+                await self._emit(db, task, run.id, "error", redact(str(exc)), {"code": exc.code}, level="error")
+            except Exception as exc:  # noqa: BLE001
+                acc["error"] = {"code": "provider_error", "message": redact(f"执行异常: {exc}"), "retryable": True}
+                await self._emit(db, task, run.id, "error", redact(f"执行异常: {exc}"), {"code": "provider_error"}, level="error")
+            if acc.get("error"):
+                error_info = acc["error"]
+
+            if error_info is not None:
+                await self._apply_error(db, task, run, error_info, feedback, acc)
+                await db.commit()
+                return
+
+            # ---- commit worktree changes -------------------------------------
+            try:
+                await git_ops.commit_all(wt_path, f"qf: {task.title} (#{task.id}, attempt {attempt})")
+            except git_ops.GitError as exc:
+                await self._apply_error(db, task, run, {"code": "git_error", "message": str(exc), "retryable": False},
+                                        feedback, acc)
+                await db.commit()
+                return
+
+            changed = await git_ops.changed_files(wt_path, base_commit)
+            violations = find_violations(changed, task.allowed_paths or [])
+            if violations:
+                try:
+                    await git_ops.revert_paths(wt_path, base_commit, violations)
+                except git_ops.GitError as exc:
+                    await self._apply_error(db, task, run, {"code": "scope_violation", "message": str(exc), "retryable": False},
+                                            feedback, acc)
+                    await db.commit()
+                    return
+                await self._emit(db, task, run.id, "scope_violation",
+                                 f"检测到越权修改并已回退：{', '.join(violations)}",
+                                 {"paths": violations, "allowed_paths": task.allowed_paths}, level="warning")
+                changed = await git_ops.changed_files(wt_path, base_commit)
+
+            diff = await git_ops.diff_text(wt_path, base_commit)
+            stat = await git_ops.diff_stat(wt_path, base_commit)
+            run.diff = diff
+            task.diff_stat = stat
+            run.summary = clip(acc.get("result_text") or "", 4000)
+            task.summary = run.summary
+
+            expected = list(task.deliverables or [])
+            if expected:
+                deliverables_ok, missing = deliverables_satisfied(wt_path, expected)
+            else:
+                deliverables_ok = bool(changed)
+                missing = [] if deliverables_ok else ["未声明交付物且未产生任何文件变更"]
+
+            verify_timeout = int(await self._setting(db, "verify_timeout_seconds", self.settings.verify_timeout_seconds) or 120)
+            extra_forbidden = list(task_config_forbidden(provider.config))
+            cmd_results: list[dict] = []
+            for cmd in (task.verify_commands or []):
+                res = await run_verify_command(cmd, cwd=wt_path, timeout=verify_timeout,
+                                               allowed=set(ALLOWED_BINARIES), extra_forbidden=extra_forbidden)
+                cmd_results.append(res.to_dict())
+            cmds_ok = all(r["passed"] for r in cmd_results) if cmd_results else True
+            adapter_check = acc.get("test_result")
+            adapter_ok = True if not adapter_check else bool(adapter_check.get("passed", True))
+            passed = bool(deliverables_ok and cmds_ok and adapter_ok)
+            test_report = {
+                "passed": passed,
+                "commands": cmd_results,
+                "deliverables": {"expected": expected, "missing": missing, "ok": deliverables_ok},
+                "adapter_selfcheck": adapter_check,
+                "verified_real_commands": bool(cmd_results),
+                "checked_at": iso(utcnow()),
+            }
+            task.test_report = test_report
+            run.tests = test_report
+            run.status = "succeeded" if passed else "failed"
+            run.finished_at = utcnow()
+            if not passed:
+                run.error_code = "tests_failed"
+                run.error = "自动测试或交付物检查未通过"
+                await self._emit(db, task, run.id, "test_result",
+                                 "验证未通过：" + summarize_test_failures(test_report),
+                                 test_report, level="warning")
+                await self._handle_test_failure(db, task, run, test_report, feedback)
+                await db.commit()
+                return
+
+            await self._emit(db, task, run.id, "test_result", "验证通过", test_report)
+            for rel in changed[:80]:
+                full = Path(wt_path) / rel
+                if full.is_file():
+                    await self._record_artifact(db, task, run.id, rel, full, wt_path)
+            await db.commit()
+
+            await self._audit_phase(db, task, project, role, wt_path, base_commit, diff, test_report, run)
+            await db.commit()
+
+    async def _record_artifact(self, db: AsyncSession, task: Task, run_id: int | None, rel: str,
+                               full_path: Path, wt_path: str) -> None:
+        try:
+            digest, size = sha256_file(full_path)
+        except OSError:
+            return
+        prev = await db.scalar(select(func.count(Artifact.id)).where(Artifact.task_id == task.id, Artifact.path == rel))
+        art = Artifact(
+            project_id=task.project_id, task_id=task.id, run_id=run_id,
+            kind=artifact_kind(rel), path=rel, sha256=digest, size=size, version=int(prev or 0) + 1,
+            meta={"branch": task.branch, "worktree": wt_path},
+        )
+        db.add(art)
+        await db.flush()
+        self.bus.publish("artifact", {"artifact": artifact_to_dict(art)})
+
+    async def _apply_error(self, db: AsyncSession, task: Task, run: TaskRun, error_info: dict,
+                           feedback: list, acc: dict) -> None:
+        code = str(error_info.get("code") or "provider_error")
+        msg = clip(redact(str(error_info.get("message") or code)), 600)
+        run.status = "failed"
+        run.error_code = code
+        run.error = msg
+        run.finished_at = utcnow()
+        run.summary = clip(acc.get("result_text") or run.summary or "", 4000)
+        project = await db.get(Project, task.project_id)
+        account = await db.get(Account, run.account_id) if run.account_id else None
+
+        if code == "quota_exceeded":
+            task.error_code = "quota_exceeded"
+            await self._set_status(db, task, "quota_exceeded", f"额度不足：{msg}；任务已暂停等待恢复，未完成任何提交",
+                                   error_code="quota_exceeded")
+            if account is not None:
+                account.status = "quota_exceeded"
+                account.status_detail = f"额度不足：{msg}"
+                account.quota_updated_at = utcnow()
+                self.bus.publish("account_update", {"account_id": account.id})
+            return
+        if code == "auth_expired":
+            task.error_code = "auth_expired"
+            await self._set_status(db, task, "blocked", f"授权过期：{msg}；请重新登录或更新凭据后恢复任务",
+                                   error_code="auth_expired")
+            if account is not None:
+                account.status = "auth_expired"
+                account.status_detail = f"授权过期：{msg}"
+                self.bus.publish("account_update", {"account_id": account.id})
+            return
+        if code == "cancelled":
+            task.finished_at = utcnow()
+            await self._set_status(db, task, "cancelled", "执行方确认任务已取消", error_code="cancelled")
+            return
+        retryable = bool(error_info.get("retryable"))
+        if retryable and task.retry_count < task.max_retries:
+            task.retry_count += 1
+            task.feedback = [*feedback, f"第 {run.attempt} 次执行失败（{code}）：{msg}"][:12]
+            task.resume_requested = bool(task.session_id) and code in (
+                "provider_crashed", "timeout", "rate_limited", "provider_error", "cli_error", "connection_error")
+            task.finished_at = None
+            await self._set_status(db, task, "rework",
+                                   f"执行失败（{code}），自动重试第 {task.retry_count}/{task.max_retries} 次",
+                                   error_code=code)
+            await self._emit(db, task, run.id, "retry", f"执行失败（{code}），将自动重试（{task.retry_count}/{task.max_retries}）",
+                             {"code": code, "retry_count": task.retry_count})
+            return
+        task.finished_at = utcnow()
+        await self._set_status(db, task, "failed", f"执行失败（{code}）：{msg}；重试次数 {task.retry_count}/{task.max_retries}",
+                               error_code=code)
+
+    async def _handle_test_failure(self, db: AsyncSession, task: Task, run: TaskRun, report: dict,
+                                   feedback: list) -> None:
+        summary = summarize_test_failures(report)
+        if task.retry_count < task.max_retries:
+            task.retry_count += 1
+            task.feedback = [*feedback, f"自动测试未通过：{summary}"][:12]
+            task.resume_requested = False
+            task.finished_at = None
+            await self._set_status(db, task, "rework",
+                                   f"验证未通过，自动返工（第 {task.retry_count}/{task.max_retries} 次重试）：{summary}",
+                                   error_code="tests_failed")
+            await self._emit(db, task, run.id, "retry",
+                             f"验证未通过，触发返工（{task.retry_count}/{task.max_retries}）：{summary}",
+                             {"retry_count": task.retry_count, "reason": summary})
+            return
+        task.finished_at = utcnow()
+        await self._set_status(db, task, "failed",
+                               f"验证未通过且重试次数已用尽（{task.retry_count}/{task.max_retries}）：{summary}",
+                               error_code="tests_failed")
+
+    # ------------------------------------------------------------------
+    # audit phase
+    # ------------------------------------------------------------------
+    async def _audit_phase(self, db: AsyncSession, task: Task, project: Project, executor_role: Role,
+                           wt_path: str, base_commit: str, diff: str, test_report: dict, exec_run: TaskRun) -> None:
+        reviewer = None
+        if task.team_id:
+            reviewer = await db.scalar(
+                select(Role).where(Role.team_id == task.team_id, Role.template_key == "reviewer").limit(1)
+            )
+            if reviewer is not None and reviewer.id == executor_role.id:
+                reviewer = None
+        if reviewer is None:
+            await self._set_status(db, task, "awaiting_approval", "团队未配置审计角色，跳过自动审计，等待用户验收",
+                                   error_code=None)
+            await db.commit()
+            await self._maybe_auto_merge(db, task)
+            return
+        account = await db.get(Account, reviewer.account_id) if reviewer.account_id else None
+        model = await db.get(ModelRecord, reviewer.model_id) if reviewer.model_id else None
+        provider = await db.get(Provider, reviewer.provider_id) if reviewer.provider_id else None
+        if account is None or model is None or provider is None or not provider.enabled:
+            await self._set_status(db, task, "awaiting_approval",
+                                   "审计角色绑定不完整或平台已停用，转人工验收", error_code=None)
+            await db.commit()
+            await self._maybe_auto_merge(db, task)
+            return
+        if account.status == "auth_expired":
+            await self._set_status(db, task, "blocked",
+                                   f"审计账号「{account.label}」授权已过期，请恢复后继续审计",
+                                   error_code="auth_expired")
+            await self._emit(db, task, exec_run.id, "audit_error", "审计账号授权过期", {"code": "auth_expired"}, level="warning")
+            return
+        if account.status == "disabled":
+            await self._set_status(db, task, "blocked", f"审计账号「{account.label}」已停用", error_code="account_disabled")
+            return
+        quota = await self._quota(db, account)
+        if account.status == "quota_exceeded" or (
+                quota["limit"] is not None and quota["remaining"] is not None and quota["remaining"] <= 0):
+            if account.status != "quota_exceeded":
+                account.status = "quota_exceeded"
+                account.status_detail = "额度已用尽"
+                account.quota_updated_at = utcnow()
+            await self._set_status(db, task, "quota_exceeded",
+                                   f"审计账号「{account.label}」额度不足（剩余 0 {quota['unit']}），等待恢复后继续审计",
+                                   error_code="quota_exceeded")
+            self.bus.publish("account_update", {"account_id": account.id})
+            return
+
+        audit_round = int((task.audit_report or {}).get("round") or 0) + 1
+        run = TaskRun(
+            task_id=task.id, attempt=task.retry_count + 1, phase="audit", status="running",
+            role_id=reviewer.id, account_id=account.id, model_id=model.id,
+            worktree_path=wt_path, branch=task.branch, base_commit=base_commit,
+        )
+        db.add(run)
+        await db.flush()
+        await self._set_status(db, task, "auditing",
+                               f"待审计：{reviewer.name} / {model.model_key}（第 {audit_round} 轮）",
+                               error_code=None)
+        await db.commit()
+
+        context = {
+            "diff": clip(diff, 14000),
+            "test_report": compact_test_report(test_report),
+            "audit_round": audit_round,
+            "feedback": list(task.feedback or []),
+        }
+        req = self._request_of(task, project, reviewer, account, model, run.id, "audit", run.attempt,
+                               wt_path, base_commit, context, None)
+        adapter = build_adapter(provider, account)
+        acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None}
+        try:
+            async for ev in adapter.start_task(req):
+                await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
+        except CapabilityUnavailable:
+            acc["error"] = {"code": "capability_unavailable", "message": "平台不支持审计调用", "retryable": False}
+        except ProviderError as exc:
+            acc["error"] = {"code": exc.code, "message": redact(str(exc)), "retryable": exc.retryable}
+        except Exception as exc:  # noqa: BLE001
+            acc["error"] = {"code": "provider_error", "message": redact(str(exc)), "retryable": True}
+        error_info = acc.get("error")
+
+        if error_info:
+            code = str(error_info.get("code") or "provider_error")
+            msg = clip(redact(str(error_info.get("message") or code)), 500)
+            run.status = "failed"
+            run.error_code = code
+            run.error = msg
+            run.finished_at = utcnow()
+            task.audit_report = {"round": audit_round, "verdict": "unavailable", "summary": f"审计执行失败：{msg}",
+                                 "issues": [], "audited_at": iso(utcnow()), "error_code": code}
+            if code == "quota_exceeded":
+                account.status = "quota_exceeded"
+                account.status_detail = f"审计调用额度不足：{msg}"
+                account.quota_updated_at = utcnow()
+                await self._set_status(db, task, "quota_exceeded",
+                                       f"审计阶段额度不足：{msg}；等待恢复后继续", error_code="quota_exceeded")
+                self.bus.publish("account_update", {"account_id": account.id})
+            elif code == "auth_expired":
+                account.status = "auth_expired"
+                account.status_detail = f"审计调用授权过期：{msg}"
+                await self._set_status(db, task, "blocked",
+                                       f"审计阶段授权过期：{msg}", error_code="auth_expired")
+                self.bus.publish("account_update", {"account_id": account.id})
+            else:
+                await self._emit(db, task, run.id, "audit_error", f"审计执行失败（{code}）：{msg}",
+                                 {"code": code, "audit_round": audit_round}, level="warning")
+                await self._set_status(db, task, "awaiting_approval",
+                                       f"审计执行失败（{code}），转人工验收", error_code=None)
+                await db.commit()
+                await self._maybe_auto_merge(db, task)
+            return
+
+        text = str(acc.get("result_text") or "")
+        verdict = parse_audit_verdict(text)
+        run.summary = clip(text, 4000)
+        run.status = "succeeded" if verdict is not None else "failed"
+        if verdict is None:
+            run.error_code = "audit_unparsable"
+            run.error = "审计输出无法解析为 JSON"
+        run.finished_at = utcnow()
+        if verdict is None:
+            task.audit_report = {"round": audit_round, "verdict": "unknown",
+                                 "summary": "审计输出无法解析为约定的 JSON，转人工验收",
+                                 "issues": [], "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
+                                 "model_key": model.model_key, "reviewer_role_id": reviewer.id}
+            await self._emit(db, task, run.id, "audit",
+                             "审计输出无法解析为 JSON，转人工验收", task.audit_report, level="warning")
+            await self._set_status(db, task, "awaiting_approval", "审计输出无法解析，等待用户验收", error_code=None)
+            await db.commit()
+            await self._maybe_auto_merge(db, task)
+            return
+
+        run.audit = verdict
+        task.audit_report = {
+            "round": audit_round, "verdict": verdict["verdict"], "summary": verdict["summary"],
+            "issues": verdict["issues"], "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
+            "model_key": model.model_key, "reviewer_role_id": reviewer.id, "reviewer_name": reviewer.name,
+        }
+        await self._emit(db, task, run.id, "audit",
+                         f"审计结论：{'通过' if verdict['verdict'] == 'pass' else '需要返工'} — {verdict['summary']}",
+                         task.audit_report, level="info" if verdict["verdict"] == "pass" else "warning")
+
+        if verdict["verdict"] == "rework":
+            if task.retry_count < task.max_retries:
+                task.retry_count += 1
+                task.feedback = [*list(task.feedback or []), *audit_feedback_items(verdict)][:12]
+                task.resume_requested = False
+                task.finished_at = None
+                await self._set_status(db, task, "rework",
+                                       f"审计要求返工（第 {task.retry_count}/{task.max_retries} 次重试）：{verdict['summary']}",
+                                       error_code="audit_rework")
+            else:
+                task.finished_at = utcnow()
+                await self._set_status(db, task, "failed",
+                                       f"审计未通过且重试次数已用尽（{task.retry_count}/{task.max_retries}）：{verdict['summary']}",
+                                       error_code="audit_rejected")
+            return
+
+        await self._set_status(db, task, "awaiting_approval", "审计通过，等待用户验收后合并", error_code=None)
+        await db.commit()
+        await self._maybe_auto_merge(db, task)
+
+    async def _maybe_auto_merge(self, db: AsyncSession, task: Task) -> None:
+        require = await self._setting(db, "require_merge_approval", self.settings.require_merge_approval)
+        if require:
+            return
+        try:
+            await self.merge_task(task.id, actor="auto", note="设置已关闭人工审批，自动合并")
+        except EngineError as exc:
+            logger.warning("auto merge failed for task %s: %s", task.id, exc)
+
+    # ------------------------------------------------------------------
+    # user operations
+    # ------------------------------------------------------------------
+    async def _cancel_adapter(self, task_id: int) -> None:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None or not task.session_id:
+                return
+            bundle = await self._bundle(db, task)
+            if not bundle["provider"] or not bundle["account"]:
+                return
+            try:
+                adapter = build_adapter(bundle["provider"], bundle["account"])
+                await adapter.cancel_task(task.session_id)
+            except (CapabilityUnavailable, Exception):
+                pass
+
+    async def _interrupt_active(self, task_id: int, reason: str) -> None:
+        self._control[task_id] = reason
+        await self._cancel_adapter(task_id)
+        runner = self._active.get(task_id)
+        if runner is not None and not runner.done():
+            runner.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(runner), timeout=8)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+    async def _cleanup_worktree(self, db: AsyncSession, task: Task) -> None:
+        project = await db.get(Project, task.project_id)
+        if project is not None and task.worktree_path:
+            await git_ops.worktree_remove(project.path, task.worktree_path, task.branch)
+        task.worktree_path = None
+        task.branch = None
+
+    async def pause_task(self, task_id: int) -> Task:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            if task_id in self._active:
+                pass
+            elif task.status in ("pending", "rework"):
+                await self._set_status(db, task, "paused", "用户暂停（尚未开始执行）")
+                await db.commit()
+                return task
+            else:
+                raise EngineError(f"当前状态（{task.status}）不能暂停", "invalid_state", 409)
+        await self._interrupt_active(task_id, "pause")
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is not None and task.status in ("running", "auditing"):
+                # Runner may not have processed cancellation yet; force state.
+                await self._set_status(db, task, "paused", "用户暂停，保留会话与工作区")
+                await db.commit()
+            return task
+
+    async def cancel_task(self, task_id: int) -> Task:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            if task.status in ("done", "cancelled"):
+                raise EngineError(f"任务已处于终态（{task.status}），不能取消", "invalid_state", 409)
+            active = task_id in self._active
+            if not active:
+                if task.status == "failed" and task.error_code != "merge_conflict":
+                    raise EngineError("失败任务无需取消，可重试或删除", "invalid_state", 409)
+                await self._set_status(db, task, "cancelled",
+                                       "用户取消" if task.status != "failed" else "用户放弃合并冲突的任务，已清理隔离工作区")
+                task.finished_at = utcnow()
+                await self._cleanup_worktree(db, task)
+                await db.commit()
+                return task
+        await self._interrupt_active(task_id, "cancel")
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is not None and task.status not in ("cancelled", "done", "failed"):
+                await self._set_status(db, task, "cancelled", "用户取消")
+                task.finished_at = utcnow()
+                await self._cleanup_worktree(db, task)
+                await db.commit()
+            return task
+
+    async def resume_task(self, task_id: int) -> Task:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            if task.status not in ("paused", "quota_exceeded", "blocked"):
+                raise EngineError(f"当前状态（{task.status}）不能恢复；失败任务请使用重试", "invalid_state", 409)
+            if task.error_code == "dependency_blocked":
+                ok, _ = await self._deps_done(db, task)
+                if not ok:
+                    raise EngineError("前置任务尚未全部完成，暂时无法恢复", "deps_pending", 409)
+            else:
+                bundle = await self._bundle(db, task)
+                account = bundle["account"]
+                if account is not None:
+                    if account.status == "auth_expired":
+                        raise EngineError("账号仍处于授权过期状态，请先在「平台与账号」更新凭据并检查连接", "auth_expired", 409)
+                    if account.status == "disabled":
+                        raise EngineError("账号已停用，请先启用账号", "account_disabled", 409)
+                    quota = await self._quota(db, account)
+                    if account.status == "quota_exceeded":
+                        raise EngineError(
+                            "账号仍处于额度不足状态，请补充额度或调整角色绑定后再恢复任务",
+                            "quota_exceeded", 409)
+                    if quota["limit"] is not None and quota["remaining"] is not None and quota["remaining"] <= 0:
+                        raise EngineError(
+                            f"账号额度仍然不足（剩余 {quota['remaining']} {quota['unit']}），请补充额度或调整角色绑定",
+                            "quota_exceeded", 409)
+            task.resume_requested = bool(task.session_id)
+            await self._set_status(db, task, "pending", "用户恢复，等待调度继续执行", error_code=None)
+            await db.commit()
+            self.notify()
+            return task
+
+    async def retry_task(self, task_id: int) -> Task:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            if task.status not in ("failed",):
+                raise EngineError(f"当前状态（{task.status}）不能重试；请使用恢复或返工", "invalid_state", 409)
+            if task.error_code == "merge_conflict":
+                raise EngineError("合并冲突请先解决冲突，再使用「重试合并」", "merge_conflict", 409)
+            task.max_retries = max(task.max_retries, task.retry_count) + 1
+            task.resume_requested = False
+            task.session_id = None
+            task.finished_at = None
+            task.feedback = [*list(task.feedback or []), "用户手动重试"][:12]
+            await self._set_status(db, task, "rework",
+                                   f"用户手动重试（允许重试上限调整为 {task.max_retries}）", error_code=None)
+            await db.commit()
+            self.notify()
+            return task
+
+    async def reject_task(self, task_id: int, note: str = "", actor: str = "user") -> Task:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            if task.status != "awaiting_approval":
+                raise EngineError("仅待审批任务可以被驳回", "invalid_state", 409)
+            db.add(Approval(task_id=task.id, action="reject", actor=actor, note=clip(note, 1000)))
+            if task.retry_count < task.max_retries:
+                task.retry_count += 1
+                task.feedback = [*list(task.feedback or []), f"用户验收驳回：{note or '未填写原因'}"][:12]
+                task.resume_requested = False
+                task.finished_at = None
+                await self._set_status(db, task, "rework",
+                                       f"用户驳回，返工（第 {task.retry_count}/{task.max_retries} 次重试）：{note or '未填写原因'}",
+                                       error_code="user_rejected")
+            else:
+                task.finished_at = utcnow()
+                await self._set_status(db, task, "cancelled",
+                                       f"用户驳回且重试次数已用尽：{note or '未填写原因'}", error_code="user_rejected")
+                await self._cleanup_worktree(db, task)
+            await db.commit()
+            self.notify()
+            return task
+
+    async def merge_task(self, task_id: int, actor: str = "user", note: str = "") -> Task:
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                raise EngineError("任务不存在", "not_found", 404)
+            allowed = task.status == "awaiting_approval" or (
+                task.status == "failed" and task.error_code == "merge_conflict")
+            if not allowed:
+                raise EngineError(f"当前状态（{task.status}）不能审批合并", "invalid_state", 409)
+            if not task.branch or not task.worktree_path:
+                raise EngineError("任务缺少分支或工作区信息，无法合并", "invalid_state", 409)
+            project = await db.get(Project, task.project_id)
+            if project is None:
+                raise EngineError("项目不存在", "not_found", 404)
+            message = f"qf: merge {task.title} (#{task.id})"
+            try:
+                sha = await git_ops.merge_branch(project.path, project.base_branch, task.branch, message)
+            except git_ops.DirtyWorktreeError as exc:
+                raise EngineError(str(exc), "dirty_worktree", 409) from exc
+            except git_ops.MergeConflictError as exc:
+                task.status = "failed"
+                task.error_code = "merge_conflict"
+                task.status_detail = f"合并冲突：{exc}；工作区与分支已保留，可手动解决后重试合并"
+                task.merged_at = None
+                await self._emit(db, task, None, "merge_conflict", str(exc), {"branch": task.branch}, level="error")
+                self.bus.publish("task_status", {"task_id": task.id, "project_id": task.project_id,
+                                                 "status": "failed", "error_code": "merge_conflict"})
+                await db.commit()
+                raise EngineError(str(exc), "merge_conflict", 409) from exc
+            except git_ops.GitError as exc:
+                raise EngineError(str(exc), "git_error", 500) from exc
+
+            now = utcnow()
+            task.status = "done"
+            task.merged_at = now
+            task.merge_commit = sha
+            task.approved_at = task.approved_at or now
+            task.finished_at = now
+            task.error_code = None
+            task.status_detail = f"已合并到 {project.base_branch}（{sha[:8]}）；未推送到远程"
+            project.base_commit = sha
+            db.add(Approval(task_id=task.id, action="approve", actor=actor, note=clip(note, 1000)))
+            await self._emit(db, task, None, "merge",
+                             f"已合并分支 {task.branch} 到 {project.base_branch}（提交 {sha[:8]}），未推送远程",
+                             {"merge_commit": sha, "base_branch": project.base_branch, "actor": actor})
+            await git_ops.worktree_remove(project.path, task.worktree_path, task.branch)
+            self.bus.publish("task_status", {"task_id": task.id, "project_id": task.project_id,
+                                             "status": "done", "detail": task.status_detail})
+            self.bus.publish("project_update", {"project_id": project.id})
+            await db.commit()
+            return task
+
+    async def _handle_cancel(self, task_id: int) -> None:
+        reason = self._control.pop(task_id, None) or ("shutdown" if self._stopping else "cancel")
+        async with self.sf() as db:
+            task = await db.get(Task, task_id)
+            if task is None:
+                return
+            runs = await db.execute(select(TaskRun).where(TaskRun.task_id == task_id, TaskRun.status == "running"))
+            reason_text = {"pause": "用户暂停", "cancel": "用户取消", "shutdown": "应用关闭"}.get(reason, reason)
+            for run in runs.scalars().all():
+                run.status = "cancelled" if reason == "cancel" else "interrupted"
+                run.finished_at = utcnow()
+                run.error = reason_text
+            if reason == "pause":
+                await self._set_status(db, task, "paused", "用户暂停，保留会话与工作区；恢复后继续")
+            elif reason == "cancel":
+                task.finished_at = utcnow()
+                await self._set_status(db, task, "cancelled", "用户取消，已清理隔离工作区")
+                await self._cleanup_worktree(db, task)
+            else:
+                task.resume_requested = bool(task.session_id)
+                task.finished_at = None
+                await self._set_status(db, task, "pending", "应用关闭，状态与成果已保存，重启后自动恢复")
+            await db.commit()
+            self.bus.publish("task_status", {"task_id": task_id, "project_id": task.project_id, "status": task.status})
+
+
+def summarize_test_failures(report: dict) -> str:
+    parts: list[str] = []
+    for cmd in report.get("commands") or []:
+        if not cmd.get("passed"):
+            out = (cmd.get("output") or "").strip().splitlines()
+            tail = " | ".join(out[-3:]) if out else f"exit={cmd.get('exit_code')}"
+            parts.append(f"命令 `{cmd.get('command')}` 未通过（exit={cmd.get('exit_code')}）：{clip(tail, 240)}")
+    missing = (report.get("deliverables") or {}).get("missing") or []
+    if missing:
+        parts.append(f"缺少交付物：{', '.join(missing)}")
+    adapter = report.get("adapter_selfcheck") or {}
+    if adapter and not adapter.get("passed", True):
+        fails = adapter.get("failures") or []
+        parts.append("执行方自检未通过" + (f"：{'；'.join(str(x) for x in fails)}" if fails else ""))
+    return "；".join(parts) or "验证未通过"
+
+
+def compact_test_report(report: dict) -> dict:
+    return {
+        "passed": report.get("passed"),
+        "commands": [{"command": c.get("command"), "passed": c.get("passed"),
+                      "exit_code": c.get("exit_code"), "output": clip(c.get("output") or "", 1500)}
+                     for c in (report.get("commands") or [])],
+        "deliverables": report.get("deliverables"),
+    }
+
+
+def task_config_forbidden(provider_config: dict) -> list[str]:
+    """Extra substrings to reject in commands from provider config (defensive, optional)."""
+    raw = provider_config.get("forbidden_command_tokens") if isinstance(provider_config, dict) else None
+    if isinstance(raw, list):
+        return [str(x) for x in raw if x]
+    return []

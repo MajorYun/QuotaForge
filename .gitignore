@@ -1,0 +1,31 @@
+# Local runtime and tooling
+.venv/
+.tmp/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/test-results/
+frontend/playwright-report/
+frontend/.vite/
+
+# Desktop build outputs
+frontend/src-tauri/target/
+frontend/src-tauri/gen/
+frontend/release/
+backend/build/
+backend/dist/
+*.spec
+
+# Local env & editor
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
