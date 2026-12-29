@@ -1,0 +1,162 @@
+# AGENTS.md — QuotaForge 协作指南
+
+> 面向在本仓库工作的 AI 编码代理（Codex / Claude Code / Cursor / WorkBuddy 等）。
+> 仓库：`MajorYun/QuotaForge`，本地优先的桌面 AI 开发工作台：FastAPI + SQLite + 本地 Git 编排后端，React + Vite + Tauri 2 前端。
+> **本文件只描述流程与约束；准确的接口/命令/状态以当前代码与 `docs/API.md` 为准，改动后请同步更新本文件与文档。**
+
+---
+
+## 1. 分工边界（先读）
+
+| 路径 | 负责人 | 代理可以做什么 |
+| --- | --- | --- |
+| `backend/` | 后端工作流 | 自由修改；改 API/模型/引擎时补充对应测试 |
+| `frontend/`（含 `src-tauri/`、`e2e/`） | **独立前端工作流** | **不要主动修改**，除非用户明确要求前端改动；联调优先改后端接口 |
+| `docs/` | 共享 | `docs/API.md` 是前后端契约，与后端一起改；`docs/FRONTEND-DESKTOP.md` 归前端 |
+| `README.md`、`ARCHITECTURE.md`、`ROADMAP.md`、`AGENTS.md` | 共享 | 随后端/里程碑变化更新 |
+| `scripts/` | 共享 | 启动/冒烟/桌面验收脚本 |
+| `.tmp/`、`.workbuddy/`、`frontend/node_modules/`、`frontend/dist/`、`frontend/release/` | 本地产物 | 不入库（见 `.gitignore`），不要删除 `.workbuddy/` |
+
+**前端工作流负责**：前端页面、组件、TypeScript 客户端、Tauri 壳、Playwright E2E。
+**后端工作流负责**：Provider 适配器、额度模型、调度引擎、REST/WS、迁移、后端测试与文档。
+
+---
+
+## 2. 仓库结构
+
+```
+backend/
+  app/
+    main.py            # FastAPI 入口、lifespan（迁移 → 种子 → 引擎 → 额度 bootstrap → 静态托管）
+    config.py          # QF_* 环境变量（pydantic-settings）
+    models.py          # SQLAlchemy 2 ORM
+    schemas.py         # Pydantic 请求体
+    serializers.py     # 对外序列化（凭据永不外泄）
+    command_guard.py   # 验证命令白名单 / 脱敏环境 / 进程树清理
+    secrets_store.py   # keyring / Fernet vault
+    events.py          # 进程内事件总线（WebSocket）
+    api/               # providers, teams, projects, tasks, usage, quota, git_ext, terminal, ws
+    providers/         # base.py、registry.py、mock.py、codex.py、codex_appserver.py、workbuddy.py、openai_compatible.py、_codex_core.py
+    services/          # engine、quota_service、quota_model、worktree、git_ops、planner、prompts、usage_calc、seed、terminal
+  alembic/             # 迁移（当前 2 个版本：初始 schema + quota_blocks_and_snapshots）
+  tests/               # pytest 104 项（收集数，含参数化）
+frontend/              # 独立前端工作流维护（React 18 + TS + Vite + Tailwind + Tauri 2）
+docs/                  # API.md / DEPLOYMENT.md / FRONTEND-DESKTOP.md / screenshots/
+scripts/               # start.ps1|sh、dev.ps1|sh、e2e_smoke.py、seed-demo.mjs、build-sidecar.mjs、desktop-acceptance.py、desktop-dialog-helper.py
+```
+
+---
+
+## 3. 常用命令
+
+> 虚拟环境在仓库根：Windows `..\.venv\Scripts\python.exe`（bash 写 `.venv/Scripts/python.exe`），POSIX `../.venv/bin/python`。CI 使用 Python 3.12，本机 3.13.14。
+
+```bash
+# 后端测试（在 backend/ 下）
+cd backend && ../.venv/Scripts/python.exe -m pytest -q
+
+# 单文件 / 单用例
+cd backend && ../.venv/Scripts/python.exe -m pytest tests/test_quota_service.py -q
+cd backend && ../.venv/Scripts/python.exe -m pytest tests/test_e2e_flow.py -q
+
+# 模块导入与语法自检
+cd backend && ../.venv/Scripts/python.exe -m py_compile app/main.py app/services/engine.py app/services/quota_service.py app/providers/codex_appserver.py
+
+# 真实 uvicorn + WebSocket 端到端冒烟（临时目录，不污染本机数据）
+python scripts/e2e_smoke.py
+
+# 启动（在仓库根）
+powershell -ExecutionPolicy Bypass -File scripts\start.ps1          # Windows
+bash scripts/start.sh                                               # Linux/macOS
+# 启动后：API http://127.0.0.1:8765/api，Swagger http://127.0.0.1:8765/docs
+
+# 前端（仅前端工作流或用户要求时；目录 frontend/）
+npm ci && npm run build        # tsc --noEmit + vite build
+npm test                       # vitest
+npx playwright test            # 2 条 E2E，自启隔离后端
+```
+
+---
+
+## 4. 工程约定
+
+### 4.1 诚实性（最高优先级）
+- 不伪造模型列表、额度、余额、用量、执行结果；平台不支持 → 能力标记为 `unavailable`。
+- 未知余额必须为 `null`，**绝不显示为 0**；Mock 数据显式 `source="simulated"`、`is_estimated=true`。
+- 不承诺固定节省比例；不复制/暴露令牌；不逆向私有接口；不做账号共享、自动注册、账号轮换规避限额。
+- 未完成/未验证的事项在 `README.md`/`ROADMAP.md` 中如实标注。
+
+### 4.2 代码风格与架构约定
+- 后端：`from __future__ import annotations`；异步 SQLAlchemy（`AsyncSession`）；API 层只做参数校验与调度，不直接执行外部进程。
+- `ProviderAdapter` 统一接口见 `app/providers/base.py`；新增平台 = 适配器子类 + 在 `registry.ADAPTERS`/`PROVIDER_KINDS` 注册 + 在 `providers.py` 的 `AUTH_MODES_BY_KIND` 加认证方式。
+- 事件先落库再经 `EventBus` 广播；WebSocket 只是变更信号，REST 拉取权威状态。
+- 外部命令一律参数数组、无 shell；验证命令必须通过 `command_guard`。
+- 凭据只写 keyring/vault，DB 只存 `credential_ref`；日志、事件、错误统一脱敏。
+- 不自动 `git push`；合并前检查脏工作区；冲突时中止并保留 worktree。
+- 数据库变更：改 `app/models.py` → `alembic revision --autogenerate -m "..."`；不要手改已提交迁移。
+- 测试：`conftest.py` 设置 `QF_DATA_DIR=\.tmp\pytest-data\data`、`QF_SECRET_BACKEND=vault`、`QF_MOCK_STEP_DELAY=0.01`；E2E 用 Mock 账号场景注入。
+- 注释/文档/错误信息以中文为主；提交信息采用 conventional commits（见 §5）。
+
+### 4.3 不要做的事
+- 不修改 `frontend/`（除非用户明确要求）；不要提交 `node_modules/`、`dist/`、`.venv/`、`.tmp/`、`.workbuddy/`。
+- 不提交真实密钥/令牌到 `.env`、示例或测试；不修改已发布迁移。
+- 不伪造测试通过：改完必须实际运行对应测试并贴出结果。
+- 不把 `docs/screenshots/*.miora` 或根目录 `查看项目配额信息.miora` 这类未跟踪物料当代码提交（当前未跟踪）。
+
+---
+
+## 5. Git 与 PR 流程
+
+- 分支：`main`（基线 `587bb78`）；工作分支 `feat/desktop-workbench`（当前，已跟踪 `origin/feat/desktop-workbench`）。
+- 提交前：`git status` 检查只包含预期文件；不提交 `.tmp`、`.workbuddy`、`.miora`、本地产物。
+- 提交格式：`fix(backend): …` / `feat(backend): …` / `test(workbench): …` / `chore: …` / `docs: …`。
+- 推送前确认用户意图；**不执行 `git push --force`**。远端 `origin` = `https://github.com/MajorYun/QuotaForge.git`。
+- PR：分支 → `main`，正文写清变更摘要、验证命令与结果、已知限制（如真实 CLI 未验证）。
+- 注意：GitHub 仓库对象格式不可更改；若远端是 SHA-256 仓库无法推送本地 SHA-1 历史，只能新建 SHA-1 仓库（已处理：用户新建了 SHA-1 仓库）。
+
+---
+
+## 6. 验证清单（交付前）
+
+1. `cd backend && python -m pytest -q` → 全绿（当前基线 **104 collected / 103 passed**，以实际运行结果为准）。
+2. 改动涉及引擎/额度/适配器时，跑 `test_quota_service.py`、`test_quota_model.py`、`test_e2e_flow.py`、`test_failure_scenarios.py`、`test_workbench_ext.py` 中相关项。
+3. 修改端点/序列化/WS 后：同步更新 `docs/API.md`（端点表、枚举、对象字段、WS type）。
+4. 修改启动/环境变量/依赖：同步 `.env.example`、`README.md`、`docs/DEPLOYMENT.md`、`backend/requirements.txt`。
+5. 交付说明：列出变更文件、命令结果、已知限制。
+
+---
+
+## 7. 关键业务规则（改动前必看）
+
+### 7.1 额度与预算
+- 统一额度模型：`QuotaBlock` / `QuotaSnapshot`（`services/quota_model.py`）；`quota_source` 仅允许 `provider_reported`、`manual`、`estimated`、`simulated`。
+- Codex：官方 App Server JSON-RPC（`codex app-server`）→ `initialize`、`initialized`、`account/read`、`account/rateLimits/read`，监听 `account/rateLimits/updated`（稀疏推送用 `_deep_merge` 合并）；5h/周窗口由官方返回，不硬编码套餐；审批默认 `decline`（`config.approval_policy` 可调，fail-closed 不自动放行）。
+- WorkBuddy：`codebuddy -p --output-format stream-json`，`_meta.codebuddy.ai/sessionCost` 解析真实积分；没有官方余额查询接口 → 余额未知/手动补录，绝不编造。
+- Mock 平台不参与官方同步；账号级预算/额度耗尽暂停（`quota_exceeded`），用户批准后 `POST /tasks/{id}/budget-overrun` 才可继续。
+- **禁止跨平台绕过限额**；耗尽后只能在同一平台内做合法重新分配：`GET /tasks/{id}/reassign-candidates` → `POST /tasks/{id}/reassign`。
+- 调度前按 `account_priority` 评分；同步触发点：启动（lifespan `quota_service.bootstrap`）、任务结束（`sync_after_run`）、App Server 推送（`persist_rate_limits_push`）、手动刷新（`POST /accounts/{id}/quota/sync`）。不做高频轮询。
+- 新增端点（已实现，详见 `docs/API.md` 需同步）：`GET /api/quota/center|filters|detail|snapshots`、`GET/PUT /api/accounts/{id}/quota[/blocks]`、`POST /api/accounts/{id}/quota/sync`、`POST /api/tasks/{id}/reassign`、`GET /api/tasks/{id}/reassign-candidates`、`POST /api/tasks/{id}/budget-overrun`；WS 事件 `quota_update`、`quota_alert`。
+
+### 7.2 引擎与 Git
+- 任务状态：`draft/pending/running/auditing/awaiting_approval/rework/quota_exceeded/blocked/paused/done/failed/cancelled`。
+- 每个可写任务使用独立 worktree（`<project>/.quotaforge/worktrees/task-<id>`）与分支 `qf/task-<id>`；路径越权回退；审批后 `--no-ff` 合并；冲突/脏工作区返回 409 并保留现场。
+- 重启恢复：`running/auditing` → `pending` 并写 `recovery` 事件，优先 `resume_task`（Mock 检查点 / Codex `turn/resume` / WorkBuddy `-r`）。
+- 审计：`reviewer` 角色独立调用，要求 JSON 结论；解析失败转人工验收，不臆断。
+- 未知/未验证能力：本机未登录 WorkBuddy 时返回 `auth_expired`；Codex 真实验证依赖本机登录与 `codex` CLI。
+
+### 7.3 当前已知限制
+- 真实 Codex/WorkBuddy 调用需在装有 CLI 且已登录的机器上验证；WorkBuddy 无官方余额 API。
+- NSIS 安装包未产出（便携版可用，见 `docs/FRONTEND-DESKTOP.md`）。
+- 本地单用户、无鉴权，仅监听 `127.0.0.1`；不可暴露公网。
+- `README.md`/`ARCHITECTURE.md`/`docs/API.md` 可能滞后于最新额度中心与 App Server 实现，改动相关代码时一并补齐。
+
+---
+
+## 8. 重要文档索引
+
+- `README.md` — 项目概览、快速开始、真实平台接入、测试
+- `ARCHITECTURE.md` — 架构、数据模型、状态机
+- `docs/API.md` — REST/WS 契约（前端对接以它为准）
+- `docs/DEPLOYMENT.md` — 中文部署、环境变量、真实平台接入与排错
+- `docs/FRONTEND-DESKTOP.md` — 前端与 Tauri 桌面端说明
+- `ROADMAP.md`、`SECURITY.md`、`.env.example`、`examples/`
