@@ -178,7 +178,7 @@ async def test_git_history_commit_and_status(client, tmp_path):
     assert bad.status_code == 400
 
     status = (await client.get(f"/api/projects/{pid}/git/status")).json()
-    assert "wip.txt" in status["untracked"] and status["clean"] is False
+    assert any(item.get("path") == "wip.txt" for item in status["untracked"]) and status["clean"] is False
     diff = (await client.get(f"/api/projects/{pid}/git/diff", params={"path": "README.md"})).json()
     assert "diff" in diff
     trav = await client.get(f"/api/projects/{pid}/git/diff", params={"path": "../evil"})
