@@ -1,0 +1,16 @@
+{
+  "_comment": "示例：为平台创建账号（POST /api/accounts）。credential 为一次性提交的明文密钥，服务端只保存到系统安全存储/加密 vault，绝不会在任何响应中返回；此处仅为占位符，请勿提交真实密钥。",
+  "provider_id": 2,
+  "label": "Codex 订阅账号（工作）",
+  "auth_mode": "chatgpt_login",
+  "external_id": "work-account",
+  "quota_type": "subscription_credits",
+  "quota_unit": "credits",
+  "quota_limit": 500,
+  "quota_used_manual": 0,
+  "max_concurrency": 1,
+  "config": {
+    "codex_home": "C:/Users/your-name/.codex-work",
+    "scenario": "normal"
+  }
+}

@@ -110,7 +110,7 @@ def create_app() -> FastAPI:
         @app.get("/", include_in_schema=False)
         async def root_info():
             return {"name": "QuotaForge", "version": settings.version,
-                    "message": "前端尚未构建。开发模式请访问 Vite 端口 5173，或运行 scripts/build.ps1 构建前端后重启。"}
+                    "message": "前端尚未构建。开发模式请访问 Vite 端口 5173，或在 frontend 目录运行 npm run build 后重启后端；API 文档位于 /docs。"}
 
     return app
 

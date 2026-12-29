@@ -1,0 +1,80 @@
+# QuotaForge 开发路线图与真实验证记录
+
+更新时间：2026-12-29
+
+## 里程碑状态
+
+### M0 工程框架、数据库、本地启动与 Mock Provider — ✅ 完成
+
+- [x] 模块化单体 FastAPI 后端、`QF_*` 环境变量配置、默认仅监听 `127.0.0.1:8765`
+- [x] SQLite + SQLAlchemy 2.0 异步 ORM + Alembic 初始迁移（应用启动自动 `upgrade head`）
+- [x] 统一响应/错误模型、中文错误信息、CORS 限制本地来源
+- [x] Mock Provider（6 个模拟模型、模拟额度账号、明确「模拟」标识、场景注入）
+- [x] WebSocket 事件总线 + REST 事件查询
+- [x] 真实服务端到端冒烟脚本 `scripts/e2e_smoke.py`
+- 验证：`pytest` 冒烟测试通过；`scripts/e2e_smoke.py` 启动真实 uvicorn 与真实 WebSocket 客户端跑通完整流程
+
+### M1 平台、账号、模型、角色管理及内置提示词 — ✅ 完成
+
+- [x] Provider / Account / Model 三层模型与 CRUD；多账号隔离绑定
+- [x] 凭据仅存 keyring / 加密 vault；API 永不回显
+- [x] 6 个内置角色模板（技术总监、美术总监、开发、测试、审计、文档与发布），真实系统提示词
+- [x] 角色绑定（平台+账号+模型 三者齐全校验）、预算、并发、工具与权限字段
+- [x] 角色编辑 / 复制 / 版本历史 / 版本恢复 / 自定义角色
+- [x] 团队创建时按模型能力自动绑定
+- 验证：`tests/test_security_api.py`（版本化、复制、恢复、绑定校验）、`tests/test_smoke.py`
+
+### M2 Codex 与 WorkBuddy 官方接入、事件流、任务取消及真实用量记录 — ✅ 代码完成 / ⚠️ 真实账号未验证
+
+- [x] `ProviderAdapter` 8 个统一方法与能力矩阵
+- [x] Codex 适配器：`codex exec --json --sandbox workspace-write`、`codex exec resume <session>`、`login status`、ChatGPT 登录与 API Key 两种认证分离、token 用量来自 `turn.completed`、会话恢复、取消（进程树终止）
+- [x] WorkBuddy / CodeBuddy 适配器：`codebuddy -p --output-format stream-json --permission-mode auto`、`-r <session-id>` 恢复、result 事件用量
+- [x] OpenAI-compatible 适配器：`/models` 发现、连接检查、SSE 流式 `/chat/completions`、401/429/5xx 映射、费用估算
+- [x] 取消/暂停通过进程注册表与 asyncio 取消；Mock 取消标记与恢复检查点
+- [x] 用量记录表（来源、是否估算、unit、credits、cost_usd、tokens）
+- ⚠️ **真实接入验证状态**：当前开发环境未安装 `codex` / `codebuddy` CLI，也未配置真实第三方 API Key。两个 CLI 适配器依据官方文档实现，连接检查在 CLI 缺失时如实返回 `unavailable`；OpenAI-compatible 已对本地真实 HTTP stub 完整验证（流式、用量、鉴权失败）。**首次真实使用前必须在目标机器上完成连接检查与一次小任务验证。**
+- 验证：`tests/test_integrations.py`（stub HTTP 真实调用 + CLI 诚实降级）
+
+### M3 DAG 调度、任务持久化、人工审批、Git Worktree 隔离 — ✅ 完成
+
+- [x] 自然语言需求 → 规则 DAG 计划 / LLM 规划（带严格校验与回退）
+- [x] 计划草案任务编辑、追加、删除、确认、驳回
+- [x] 12 个任务状态、条件边、依赖、有限重试、预算、优先级
+- [x] 普通程序 asyncio 调度器（无 LLM 轮询）、全局/账号/角色并发、路径冲突串行化
+- [x] 任务级 Git Worktree + `qf/task-<id>` 分支 + 基准提交；`.git/info/exclude` 隔离
+- [x] 审批后 `--no-ff` 合并；脏工作区拒绝；冲突中止并保留现场；无远程推送
+- [x] 暂停/恢复/取消/重试/驳回/重新合并
+- [x] 进程内崩溃与重启恢复（`recovery` 事件、会话恢复、工作区与事件保留）
+- 验证：`tests/test_e2e_flow.py`、`tests/test_engine_control.py`、`tests/test_failure_scenarios.py`
+
+### M4 美术及代码成果交付、自动测试、审计返工及用量统计 — ✅ 完成
+
+- [x] 允许路径校验与越权回退、交付物存在性检查、真实验证命令执行（`py_compile` 等）
+- [x] 独立审计（reviewer 角色、独立提示词、JSON 结论）、按严重程度返工、重试上限
+- [x] 成果记录（路径、sha256、大小、版本、类型）与内容读取（SVG/文本/代码预览、安全响应头）
+- [x] 用量按平台/账号/角色/项目/模型聚合；手动补录；未知余额不显示 0
+- [x] 额度不足/预算耗尽暂停；授权过期阻塞；账号状态检查
+- 验证：`tests/test_e2e_flow.py`（SVG/代码/文档真实落盘 + 合并）、`test_failure_scenarios.py`（测试失败返工、审计驳回返工、额度不足恢复、授权过期恢复、预算拦截）、`test_usage_*` 单元测试
+
+### M5 完整 UI 优化、安全加固、自动化测试与发布文档 — 后端 ✅ / 前端由独立工作流负责
+
+- [x] 安全加固（凭据、命令守卫、路径穿越、脱敏、安全合并、CSP sandbox、nosniff）
+- [x] 57 项 pytest（单元 + 集成 + 端到端）全部通过
+- [x] 真实 uvicorn + WebSocket 端到端冒烟通过
+- [x] README / ARCHITECTURE / SECURITY / ROADMAP / 中文部署说明 / API 契约 / 示例配置 / MIT LICENSE
+- [x] GitHub Actions CI（后端测试矩阵 + 前端构建/测试）
+- [ ] 前端工作台（React + TypeScript + Vite + Tailwind 的九大页面、深浅主题、中英文）— **由独立前端工作流实现**；后端已提供完整 REST/WS 契约与 `frontend/dist` 静态托管
+- [ ] 真实 Codex / WorkBuddy 账号实测（待具备 CLI 与授权账号的环境）
+- [ ] 远程 GitHub 推送（由用户确认后执行）
+
+## 后续计划（M6+ 候选）
+
+| 方向 | 说明 |
+| --- | --- |
+| 真实平台验证 | 在安装了 `@openai/codex` / `@tencent-ai/codebuddy-code` 的环境完成登录、连接检查、单任务、取消、恢复全流程并记录结果 |
+| 验证命令 OS 级沙箱 | Windows Job Object / Linux cgroup 或容器化 runner 的可选适配 |
+| 图像生成工具 | 美术总监在配置了图像生成能力的平台上调用正式工具产出位图资源并登记版本 |
+| 多用户与鉴权 | 如需局域网共享，增加访问令牌、RBAC 与审计日志（当前仅本地单用户） |
+| 更多适配器 | 其他提供官方 CLI/SDK 的平台按同一 `ProviderAdapter` 接入，能力如实声明 |
+| 计划与审计增强 | 架构师模型规划的结构化输出校验细化、审计问题行级定位、自动修复建议跟踪 |
+| 发布候选 | 打包脚本、版本迁移说明、桌面壳（由前端/桌面工作流推进） |

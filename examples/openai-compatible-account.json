@@ -1,0 +1,13 @@
+{
+  "_comment": "示例：OpenAI-compatible API Key 账号（POST /api/accounts）。credential 为占位符，请使用你自己的密钥；quota_limit 留空表示余额未知（界面显示未知，不按 0 处理）。",
+  "provider_id": 5,
+  "label": "兼容接口团队 Key",
+  "auth_mode": "api_key",
+  "credential": "sk-REPLACE-WITH-YOUR-OWN-KEY",
+  "quota_type": "api_billing",
+  "quota_unit": "usd",
+  "quota_limit": null,
+  "quota_used_manual": null,
+  "max_concurrency": 2,
+  "config": {}
+}

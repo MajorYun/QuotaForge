@@ -1,0 +1,17 @@
+{
+  "_comment": "示例：通过 POST /api/providers 创建 OpenAI-compatible 平台（kind=openai_compatible）。密钥不要写在这里，创建账号时通过 credential 字段提交一次，由 keyring / 加密 vault 保存。",
+  "kind": "openai_compatible",
+  "name": "my-openai-compatible",
+  "display_name": "我的兼容接口",
+  "enabled": true,
+  "config": {
+    "base_url": "https://api.example.com/v1",
+    "default_model": "example-model",
+    "include_usage": true,
+    "timeout_seconds": 600,
+    "pricing": {
+      "input_per_mtok": 0.5,
+      "output_per_mtok": 1.5
+    }
+  }
+}
