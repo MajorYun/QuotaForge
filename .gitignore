@@ -16,7 +16,13 @@ frontend/.vite/
 # Desktop build outputs
 frontend/src-tauri/target/
 frontend/src-tauri/gen/
+frontend/src-tauri/binaries/*.exe
+frontend/src-tauri/binaries/*.dll
+frontend/src-tauri/binaries/*.so
+frontend/src-tauri/binaries/*.dylib
 frontend/release/
+release/
+frontend/desktop/build/
 backend/build/
 backend/dist/
 *.spec

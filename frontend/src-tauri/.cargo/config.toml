@@ -1,0 +1,4 @@
+[resolver]
+# The bundled toolchain is Rust 1.88 (GNU target). Prefer dependency versions whose MSRV fits
+# instead of failing the whole build on the newest transitive release.
+incompatible-rust-versions = "fallback"

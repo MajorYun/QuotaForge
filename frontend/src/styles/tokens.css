@@ -1,0 +1,86 @@
+/* QuotaForge design tokens — "Graphite Forge"
+   Deep theme: graphite surfaces, low-saturation periwinkle accent.
+   Light theme: neutral paper greys with clear border hierarchy. */
+
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --bg-elev: #15181e;
+  --bg-elev2: #1b1f27;
+  --bg-hover: #20242e;
+  --bg-active: #252b3a;
+  --border: #272c36;
+  --border-strong: #3a4250;
+  --text: #e7e9ee;
+  --text-muted: #9aa3b2;
+  --text-faint: #6b7585;
+  --accent: #8c93e8;
+  --accent-strong: #a7adf5;
+  --accent-soft: rgba(140, 147, 232, 0.13);
+  --accent-ink: #10121d;
+  --success: #66b992;
+  --success-soft: rgba(102, 185, 146, 0.12);
+  --danger: #e28181;
+  --danger-soft: rgba(226, 129, 129, 0.12);
+  --warn: #d7ad68;
+  --warn-soft: rgba(215, 173, 104, 0.12);
+  --info: #77acd9;
+  --info-soft: rgba(119, 172, 217, 0.12);
+  --violet: #b49adf;
+  --violet-soft: rgba(180, 154, 223, 0.12);
+  --mock: #d7ad68;
+  --mock-soft: rgba(215, 173, 104, 0.12);
+  --hairline: rgba(255, 255, 255, 0.045);
+  --shadow-color: rgba(0, 0, 0, 0.52);
+  --overlay: rgba(5, 7, 10, 0.66);
+  --scrollbar: #333a47;
+  --scrollbar-hover: #485162;
+  --code-bg: #0c0e12;
+  --inser-bg: rgba(102, 185, 146, 0.1);
+  --inser-fg: #8fd3b1;
+  --delete-bg: rgba(226, 129, 129, 0.1);
+  --delete-fg: #f0a1a1;
+  --sel: rgba(140, 147, 232, 0.28);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f1f0ec;
+  --bg-elev: #faf9f6;
+  --bg-elev2: #ffffff;
+  --bg-hover: #eae8e2;
+  --bg-active: #e4e5f2;
+  --border: #dcd9d1;
+  --border-strong: #beb9ae;
+  --text: #1e2128;
+  --text-muted: #5d6470;
+  --text-faint: #888e99;
+  --accent: #545cba;
+  --accent-strong: #3f47a6;
+  --accent-soft: rgba(84, 92, 186, 0.1);
+  --accent-ink: #ffffff;
+  --success: #2e7c5a;
+  --success-soft: rgba(46, 124, 90, 0.1);
+  --danger: #b64949;
+  --danger-soft: rgba(182, 73, 73, 0.09);
+  --warn: #91651f;
+  --warn-soft: rgba(145, 101, 31, 0.1);
+  --info: #346e9f;
+  --info-soft: rgba(52, 110, 159, 0.1);
+  --violet: #7354a2;
+  --violet-soft: rgba(115, 84, 162, 0.1);
+  --mock: #91651f;
+  --mock-soft: rgba(145, 101, 31, 0.1);
+  --hairline: rgba(255, 255, 255, 0.7);
+  --shadow-color: rgba(38, 36, 28, 0.18);
+  --overlay: rgba(35, 34, 30, 0.36);
+  --scrollbar: #c8c4ba;
+  --scrollbar-hover: #aaa59a;
+  --code-bg: #f4f2ed;
+  --inser-bg: rgba(46, 124, 90, 0.09);
+  --inser-fg: #27684c;
+  --delete-bg: rgba(182, 73, 73, 0.08);
+  --delete-fg: #9e3d3d;
+  --sel: rgba(84, 92, 186, 0.2);
+}

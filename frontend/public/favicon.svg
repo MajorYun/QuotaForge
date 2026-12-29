@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="QuotaForge">
+  <defs>
+    <linearGradient id="qf-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#242938"/>
+      <stop offset="0.55" stop-color="#171a24"/>
+      <stop offset="1" stop-color="#101219"/>
+    </linearGradient>
+    <linearGradient id="qf-ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f4f5fb"/>
+      <stop offset="1" stop-color="#b9bfd9"/>
+    </linearGradient>
+    <linearGradient id="qf-tail" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#aab0ff"/>
+      <stop offset="1" stop-color="#7278d6"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="110" fill="url(#qf-bg)"/>
+  <rect x="5" y="5" width="502" height="502" rx="105" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
+  <path d="M120 150 H392" stroke="#ffffff" stroke-opacity="0.045" stroke-width="2"/>
+  <path d="M120 362 H392" stroke="#ffffff" stroke-opacity="0.045" stroke-width="2"/>
+  <path d="M286.3 365.9 A124 124 0 1 1 365.9 286.3" fill="none" stroke="url(#qf-ring)" stroke-width="46" stroke-linecap="round"/>
+  <path d="M339 339 L398 398" stroke="url(#qf-tail)" stroke-width="46" stroke-linecap="round"/>
+  <circle cx="386" cy="128" r="13" fill="#8c93e8"/>
+</svg>
