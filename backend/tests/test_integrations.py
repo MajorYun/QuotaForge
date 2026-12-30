@@ -236,13 +236,13 @@ async def test_cli_providers_do_not_fabricate_capabilities_or_results(client, mo
     for kind in ("codex", "workbuddy"):
         p = providers[kind]
         assert p["is_mock"] is False
-    # WorkBuddy CLI still exposes no official quota/model APIs
+    # ACP discovery requires a working CLI. Balance remains unknown.
     wb = providers["workbuddy"]
     assert wb["capabilities"]["get_usage"] == "unavailable"
-    assert wb["capabilities"]["discover_models"] == "unavailable"
+    assert wb["capabilities"]["discover_models"] == "available"
     r = await client.post(f"/api/providers/{wb['id']}/discover-models")
     assert r.status_code == 400
-    assert "不支持" in r.json()["detail"] or "没有官方" in r.json()["detail"]
+    assert "ACP" in r.json()["detail"]
     r = await client.post(f"/api/providers/{wb['id']}/check")
     assert r.status_code == 200
     body = r.json()

@@ -13,10 +13,8 @@ Quota facts reported by the CLI (provider_reported, never simulated):
   carry ``credits`` and ``hasCredits`` (cumulative credits for the session) plus
   ``turnUsage.total.creditStatus``; the result event carries token usage,
   ``modelUsage``, ``total_cost_usd`` and ``session_id``.
-* A live credit *balance*, expiry, credit packs / free-model quotas or a model
-  list command are NOT exposed by the CLI. ``get_usage`` / ``discover_models``
-  stay ``unavailable``; the balance is recorded as unknown and can be entered
-  manually (``PUT /api/accounts/{id}/quota/blocks``) from the official console.
+* Local ACP describes supported model IDs, not account entitlements.
+  Live balance is unknown and may be recorded manually.
 * Task credits are recorded as ``credits`` from the CLI-reported session cost
   when available; when the CLI omits them, they stay unknown (0 + token counts,
   flagged non-estimated) — never fabricated.
@@ -25,7 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -38,6 +38,7 @@ from .base import (
     Capability,
     CapabilityUnavailable,
     ConnectionResult,
+    ModelInfo,
     ProviderAdapter,
     ProviderEvent,
     TaskRequest,
@@ -163,7 +164,7 @@ class WorkBuddyAdapter(ProviderAdapter):
 
     async def get_capabilities(self) -> dict[str, str]:
         return {
-            "discover_models": CAP_UNAVAILABLE,
+            "discover_models": CAP_AVAILABLE,
             "check_connection": CAP_AVAILABLE,
             "start_task": CAP_AVAILABLE,
             "stream_events": CAP_AVAILABLE,
@@ -176,9 +177,59 @@ class WorkBuddyAdapter(ProviderAdapter):
             "chat": CAP_AVAILABLE,
         }
 
-    async def discover_models(self) -> list:
-        raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value,
-                                    "WorkBuddy CLI 没有官方模型列表命令；请手动添加模型标识")
+    async def _acp_models(self) -> list[ModelInfo]:
+        # Empty, transient stdio session. No prompt, network listener, or client tools.
+        with tempfile.TemporaryDirectory(prefix="qf-acp-") as cwd:
+            argv = [*self._command(), "--acp", "--acp-transport", "stdio",
+                    "--strict-mcp-config", "--no-session-persistence", "--tools", ""]
+            proc = await spawn_cli(argv, cwd=cwd, env=self._env(), rpc=True)
+            async def drain_stderr():
+                while await proc.stderr.read(8192):
+                    pass
+
+            drain = asyncio.create_task(drain_stderr())
+            try:
+                async with asyncio.timeout(25):
+                    for rid, method, params in (
+                        (1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}}),
+                        (2, "session/new", {"cwd": cwd, "mcpServers": []}),
+                    ):
+                        packet = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+                        proc.stdin.write((json.dumps(packet) + "\n").encode())
+                        await proc.stdin.drain()
+                        while True:
+                            line = await proc.stdout.readline()
+                            if not line:
+                                raise ValueError("ACP closed")
+                            reply = json.loads(line)
+                            if "method" in reply:
+                                if "id" in reply:
+                                    raise ValueError("unexpected ACP request")
+                                continue
+                            if reply.get("id") == rid:
+                                break
+                        if reply.get("error"):
+                            if classify_workbuddy_error(str(reply["error"])) == "auth_expired":
+                                raise PermissionError("auth_expired")
+                            raise ValueError("ACP error")
+                        result = reply["result"]
+                    ids = dict.fromkeys(m["modelId"] for m in result["models"]["availableModels"])
+                    if not ids or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", k) for k in ids):
+                        raise ValueError("invalid model list")
+                    return [ModelInfo(model_key=k, display_name=f"{k} · 本机 ACP", source="cli_acp",
+                                      reasoning_levels=[], supports_tools=True,
+                                      capabilities=["repo_edit", "code_execution", "chat"]) for k in ids]
+            finally:
+                drain.cancel()
+                await asyncio.gather(drain, return_exceptions=True)
+                await kill_process_tree(proc)
+
+    async def discover_models(self) -> list[ModelInfo]:
+        try:
+            return await self._acp_models()
+        except (OSError, ValueError, KeyError, TypeError, TimeoutError) as exc:
+            raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value,
+                                        "无法读取本机 ACP 模型，请检查登录或用 /model list 核实并手动添加") from exc
 
     async def get_usage(self, since: Any = None) -> dict:
         raise CapabilityUnavailable(Capability.GET_USAGE.value,
@@ -239,50 +290,15 @@ class WorkBuddyAdapter(ProviderAdapter):
         details: dict[str, Any] = {"version": version, "login_verified": False,
                                    "balance_query_supported": False,
                                    "note": "codebuddy CLI 不提供积分余额查询；余额请从官方控制台查看并手动补录额度块"}
-        # Minimal official probe: `codebuddy -p` without a session resolves login state.
-        # It may consume quota on a successful run, so keep it short and non-interactive.
-        probe_timeout = float(self.config.get("probe_timeout_seconds") or 25)
         try:
-            pcode, pout = await self._run_simple(
-                [*self._command(), "-p", "--tools", "", "--strict-mcp-config", "--output-format", "json", "--permission-mode", "default", "ping"],
-                timeout=probe_timeout,
-            )
-        except Exception as exc:  # noqa: BLE001 - probe must never crash the check
-            pcode, pout = None, str(exc)
-        probe_text = (pout or "").strip()
-        if pcode is None and probe_text == "timeout":
-            details["probe"] = "timeout"
-            return ConnectionResult(False, "unknown",
-                                    f"codebuddy CLI 已安装（{version}）；登录探测超时，未验证登录状态。"
-                                    "余额与积分请在官方控制台查看后手动补录",
-                                    details)
-        err_code = classify_workbuddy_error(probe_text)
-        try:
-            result = json.loads(probe_text)
-        except ValueError:
-            result = None
-        if isinstance(result, list):
-            result = next((item for item in reversed(result)
-                           if isinstance(item, dict) and item.get("type") == "result"), None)
-        if (pcode == 0 and isinstance(result, dict) and not result.get("is_error")
-                and result.get("result") and not result.get("errors")):
-            details["login_verified"] = True
-            return ConnectionResult(
-                True, "available",
-                f"codebuddy CLI 已安装（{version}）且官方登录可用；积分余额请从官方控制台查看并手动补录",
-                details,
-            )
-        if err_code == "auth_expired":
-            return ConnectionResult(
-                False, "auth_expired",
-                "codebuddy CLI 未登录（官方要求先执行 /login）；请先在本机终端运行 codebuddy 并执行 /login 完成授权",
-                details,
-            )
-        return ConnectionResult(
-            False, "error",
-            f"codebuddy CLI 未返回成功结果（退出码 {pcode}，{err_code}）",
-            details,
-        )
+            models = await self._acp_models()
+        except PermissionError:
+            return ConnectionResult(False, "auth_expired", "请在本机 CodeBuddy 执行 /login", details)
+        except (OSError, ValueError, KeyError, TypeError, TimeoutError):
+            return ConnectionResult(False, "unknown", "CLI 已安装，无法读取本机 ACP 会话", details)
+        details["model_count"] = len(models)
+        return ConnectionResult(True, "available",
+                                f"本机 ACP 可连接（{len(models)} 个模型）；未验证云端调用权限，余额未知", details)
 
     async def cancel_task(self, session_id: str) -> bool:
         return await cancel_registered(session_id)
@@ -299,7 +315,8 @@ class WorkBuddyAdapter(ProviderAdapter):
         if perm not in ALLOWED_PERMISSION_MODES:
             perm = "auto"
         tools = ["Read", "Glob", "Grep"] if "read_files" in req.role_allowed_tools else []
-        if req.mode == "execute" and req.role_permissions.get("edit_files") is True:
+        if (req.mode == "execute" and req.role_permissions.get("edit_files") is True
+                and {"write_files", "write_docs", "write_tests", "write_assets"}.intersection(req.role_allowed_tools)):
             tools.extend(["Edit", "Write"])
         if req.mode == "execute" and req.role_permissions.get("run_commands") is True and "run_commands" in req.role_allowed_tools:
             tools.append("Bash")

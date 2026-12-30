@@ -141,18 +141,48 @@ def test_signature():
 
 
 @pytest.mark.asyncio
-async def test_workbuddy_auth_error_even_with_exit_zero(monkeypatch):
+async def test_workbuddy_auth_error_and_tool_intersection(monkeypatch):
     adapter = WorkBuddyAdapter(SimpleNamespace(config={"cli_path": sys.executable}))
 
     async def probe(argv, **kwargs):
         return 0, "version" if "--version" in argv else '{"is_error":true,"result":"Authentication required"}'
 
     monkeypatch.setattr(adapter, "_run_simple", probe)
+    async def denied():
+        raise PermissionError("auth_expired")
+
+    monkeypatch.setattr(adapter, "_acp_models", denied)
     assert (await adapter.check_connection()).status == "auth_expired"
     req = TaskRequest(1, 2, 3, mode="audit", role_allowed_tools=["read_files", "run_commands"],
                       role_permissions={"edit_files": True, "run_commands": True})
     argv = adapter._build_argv(req, False)
     assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep"
+    req.mode = "execute"
+    req.role_allowed_tools = ["read_files"]
+    argv = adapter._build_argv(req, False)
+    assert argv[argv.index("--tools") + 1] == "Read,Glob,Grep"
+
+
+@pytest.mark.asyncio
+async def test_workbuddy_acp_discovery_does_not_prompt(tmp_path, monkeypatch):
+    from app.providers import workbuddy
+    script = tmp_path / "acp.py"
+    script.write_text("""import json, sys
+assert '--no-session-persistence' in sys.argv and '-p' not in sys.argv
+assert '--strict-mcp-config' in sys.argv and sys.argv[sys.argv.index('--tools')+1] == ''
+for method in ['initialize', 'session/new']:
+    msg = json.loads(input())
+    assert msg['method'] == method
+    if method == 'session/new':
+        assert msg['params']['mcpServers'] == []
+    models = [{'modelId': 'test-v1'}, {'modelId': 'test-v1'}]
+    print(json.dumps({'id':msg['id'], 'result': {'models':{'availableModels':models}}}), flush=True)
+""", encoding="utf8")
+    adapter = WorkBuddyAdapter(SimpleNamespace(config={}))
+    monkeypatch.setattr(adapter, "_command", lambda: [sys.executable, str(script)])
+    models = await adapter.discover_models()
+    assert [(m.model_key, m.source) for m in models] == [("test-v1", "cli_acp")]
+
 
 async def live_echo(req, engine, role, project_id):
     """Opt-in only. Use synthetic inputs in an empty directory on both official CLIs."""

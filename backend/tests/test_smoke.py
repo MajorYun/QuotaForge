@@ -24,7 +24,7 @@ async def test_health_and_seed(client):
     assert providers["codex"]["capabilities"]["get_usage"] == "available"
     # WorkBuddy CLI exposes no official balance/credit query; honesty is preserved.
     assert providers["workbuddy"]["capabilities"]["get_usage"] == "unavailable"
-    assert providers["workbuddy"]["capabilities"]["discover_models"] == "unavailable"
+    assert providers["workbuddy"]["capabilities"]["discover_models"] == "available"
 
     r = await client.get("/api/accounts")
     accounts = r.json()["accounts"]

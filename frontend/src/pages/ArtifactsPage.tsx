@@ -202,7 +202,7 @@ export function ArtifactsPage() {
 
   const [selectedId, setSelectedId] = useState<number | null>(() => Number(searchParams.get('artifact')) || null)
   const [kindFilter, setKindFilter] = useState('all')
-  const [projectFilter, setProjectFilter] = useState<string>('all')
+  const [projectFilter, setProjectFilter] = useState<string>(() => selectedProjectId && !searchParams.has('artifact') ? String(selectedProjectId) : 'all')
   const [search, setSearch] = useState('')
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [previewMode, setPreviewMode] = useState<PreviewMode>('preview')

@@ -76,8 +76,8 @@ export function App() {
           <Route path="security" element={<SecurityPage />} />
           <Route path="delivery" element={<DeliveryPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="/workbench" element={<WorkbenchShell />} />
         </Route>
-        <Route path="/workbench" element={<WorkbenchShell />} />
       </Routes>
     </AppErrorBoundary>
   )

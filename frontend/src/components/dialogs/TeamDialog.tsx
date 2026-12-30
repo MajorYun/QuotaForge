@@ -5,12 +5,22 @@ import { Modal } from '../ui/Modal'
 import { ErrorState } from '../ui/primitives'
 import { api, errorMessage } from '../../lib/api'
 import { useAppState } from '../../lib/store'
-import { useAccounts, useTemplates } from '../../lib/queries'
+import { useAccounts, useProviders, useTemplates } from '../../lib/queries'
 
 export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { toast } = useAppState()
   const { data: accounts = [] } = useAccounts()
   const { data: templates = [] } = useTemplates()
+  const { data: providers = [] } = useProviders()
+  const [choices, setChoices] = useState<Record<string, string>>({})
+  const options = accounts.flatMap(a => {
+    const provider = providers.find(p => p.id === a.provider_id)
+    return (provider?.models ?? []).map(m => ({
+      id: a.id + '/' + m.id, account_id: a.id, model_id: m.id,
+      disabled: !provider?.enabled || !m.available || a.status !== 'active',
+      label: [a.label, m.display_name, m.supports_tools ? '工具' : '文本', a.status].join(' · '),
+    }))
+  })
   const queryClient = useQueryClient()
   const navigate = useNavigate()
 
@@ -22,9 +32,10 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
 
   useEffect(() => {
     if (!open) return
+    setChoices({})
     setName('')
     setDescription('')
-    const preferred = accounts.find((a) => a.is_mock) ?? accounts.find((a) => a.status === 'active') ?? accounts[0]
+    const preferred = accounts.find(a => !a.is_mock && a.status === 'active') ?? accounts.find(a => a.is_mock)
     setAccountId(preferred?.id ?? '')
     setSaving(false)
     setError(null)
@@ -43,7 +54,12 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
         name: name.trim(),
         description: description.trim(),
         account_id: accountId || null,
-        bindings: [],
+        bindings: Object.entries(choices).filter(([, value]) => value).map(([template_key, value]) => {
+          if (value === 'none') return { template_key }
+          const selected = options.find(o => o.id === value)
+          if (!selected || selected.disabled) throw new Error('所选绑定已不可用，请重新选择')
+          return { template_key, account_id: selected.account_id, model_id: selected.model_id }
+        }),
       })
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['teams'] }),
@@ -106,14 +122,19 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
           <p className="hint">绑定后，后端会按角色能力为每个模板挑选同平台下最合适的可用模型。模拟账号适合离线验证完整流程。</p>
         </div>
         <div className="rounded-[6px] border border-border bg-bg px-3 py-2.5">
-          <div className="eyebrow mb-2">将创建的模板</div>
-          <div className="flex flex-wrap gap-1.5">
-            {templates.map((tpl) => (
-              <span key={tpl.template_key} className="badge bg-bg-elev2 text-text-muted">
-                {tpl.name}
-              </span>
-            ))}
-          </div>
+          <div className="eyebrow mb-2">逐角色绑定 · 同一团队可混用多个平台</div>
+          {templates.map(t => (
+            <label key={t.template_key} className="mb-1 flex items-center gap-2">
+              <span className="w-24 shrink-0">{t.name}</span>
+              <select aria-label={t.name + '模型'} className="select min-w-0 flex-1" value={choices[t.template_key] ?? ''}
+                onChange={e => setChoices({ ...choices, [t.template_key]: e.target.value })}>
+                <option value="">{accountId ? '沿用默认账号自动匹配' : '未绑定'}</option>
+                <option value="none">保持未绑定</option>
+                {options.map(o => <option key={o.id} value={o.id} disabled={o.disabled}>{o.label}{o.disabled && ' · 不可用'}</option>)}
+              </select>
+            </label>
+          ))}
+          <p className="hint">CLI 列表仅表示本机支持，具体权限以账号为准。没有模型时请先到平台与账号刷新。</p>
         </div>
       </div>
     </Modal>
