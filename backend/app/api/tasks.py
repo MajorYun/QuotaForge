@@ -149,6 +149,7 @@ class ReassignBody(BaseModel):
 class OverrunBody(BaseModel):
     approved: bool = True
     note: str = ""
+    scope: str = "task"  # task | account：账号范围才会解除账号预算开关
 
 
 @router.get("/tasks/{task_id}/reassign-candidates")
@@ -173,5 +174,6 @@ async def reassign_task(task_id: int, payload: ReassignBody, db: AsyncSession = 
 async def budget_overrun(task_id: int, payload: OverrunBody, db: AsyncSession = Depends(get_db),
                          engine=Depends(get_engine)):
     await _get_task(db, task_id)
-    task = await engine.approve_overrun(task_id, approved=payload.approved, actor="user", note=payload.note)
+    task = await engine.approve_overrun(task_id, approved=payload.approved, actor="user", note=payload.note,
+                                        scope=payload.scope)
     return await task_payload(db, task)

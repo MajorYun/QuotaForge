@@ -237,3 +237,181 @@ async def git_worktree_diff(
         return {"diff": out[:MAX_DIFF_CHARS], "truncated": len(out) > MAX_DIFF_CHARS, "path": path, "staged": staged}
     except GitError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Guarded Git write operations: stage / commit / push / PR
+# Every write requires explicit ``confirm=true`` from the caller (the UI shows a
+# confirmation dialog) and appends a redacted security audit event.
+# ---------------------------------------------------------------------------
+import shutil as _shutil  # noqa: E402
+
+from pydantic import BaseModel, Field  # noqa: E402
+
+from ..utils import utcnow  # noqa: E402
+from ..models import SecurityAuditEvent  # noqa: E402
+from ..secrets_store import redact  # noqa: E402
+
+
+class GitStageIn(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=200)
+
+
+class GitCommitIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    paths: list[str] = Field(default_factory=list, max_length=200)
+    confirm: bool = False
+
+
+class GitPushIn(BaseModel):
+    remote: str = Field(default="origin", max_length=80)
+    branch: str | None = Field(default=None, max_length=200)
+    confirm: bool = False
+
+
+class GitPrIn(BaseModel):
+    title: str = Field(min_length=1, max_length=240)
+    body: str = Field(default="", max_length=8000)
+    base: str | None = Field(default=None, max_length=200)
+    head: str | None = Field(default=None, max_length=200)
+    confirm: bool = False
+
+
+def _git_audit(db: AsyncSession, project: Project, action: str, detail: str, outcome: str = "ok", severity: str = "info") -> None:
+    db.add(
+        SecurityAuditEvent(
+            kind="permission",
+            severity=severity,
+            actor="user",
+            subject=f"project:{project.id}",
+            action=action,
+            detail=redact(detail)[:2000],
+            scope="project",
+            outcome=outcome,
+        )
+    )
+
+
+def _safe_rel(paths: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in paths:
+        p = (raw or "").replace("\\", "/").strip()
+        if not p or p.startswith("/") or ":" in p or "\x00" in p:
+            raise HTTPException(status_code=400, detail=f"文件路径不合法：{raw}")
+        if any(seg in ("..", ".") for seg in p.split("/")):
+            raise HTTPException(status_code=400, detail=f"文件路径不合法：{raw}")
+        if p not in out:
+            out.append(p)
+    if not out:
+        raise HTTPException(status_code=400, detail="至少需要一个项目内相对路径")
+    return out
+
+
+def _require_confirm(flag: bool, what: str) -> None:
+    if not flag:
+        raise HTTPException(status_code=400, detail=f"{what}需要显式确认（confirm=true）；前端应弹出确认对话框后再提交")
+
+
+@router.post("/projects/{project_id}/git/stage")
+async def git_stage(project_id: int, payload: GitStageIn, db: AsyncSession = Depends(get_db)):
+    """Stage explicit project-relative paths (``git add -- <paths>``)."""
+    project = await _project(db, project_id)
+    paths = _safe_rel(payload.paths)
+    if not await git_ops.is_git_repo(project.path):
+        raise HTTPException(status_code=400, detail="项目目录不是 Git 仓库")
+    code, out, err = await git_ops.run_git(["add", "--", *paths], cwd=project.path, check=False)
+    if code != 0:
+        _git_audit(db, project, "git.stage", f"暂存失败：{err or out}", outcome="failed", severity="warn")
+        await db.commit()
+        raise HTTPException(status_code=400, detail=(err or out or "暂存失败").strip()[:400])
+    _git_audit(db, project, "git.stage", f"暂存 {len(paths)} 个文件：{', '.join(paths[:20])}")
+    await db.commit()
+    return {"staged": True, "paths": paths}
+
+
+@router.post("/projects/{project_id}/git/commit")
+async def git_commit(project_id: int, payload: GitCommitIn, db: AsyncSession = Depends(get_db)):
+    """Commit staged changes (optionally staging ``paths`` first). Requires confirm=true."""
+    project = await _project(db, project_id)
+    _require_confirm(payload.confirm, "提交（git commit）")
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="提交说明不能为空")
+    if not await git_ops.is_git_repo(project.path):
+        raise HTTPException(status_code=400, detail="项目目录不是 Git 仓库")
+    if payload.paths:
+        paths = _safe_rel(payload.paths)
+        code, out, err = await git_ops.run_git(["add", "--", *paths], cwd=project.path, check=False)
+        if code != 0:
+            raise HTTPException(status_code=400, detail=(err or out or "暂存失败").strip()[:400])
+    code, out, err = await git_ops.run_git(["diff", "--cached", "--quiet"], cwd=project.path, check=False)
+    if code == 0:
+        raise HTTPException(status_code=400, detail="没有已暂存的更改，请先暂存文件")
+    code, out, err = await git_ops.run_git(["commit", "-m", message], cwd=project.path, check=False, timeout=120.0)
+    if code != 0:
+        _git_audit(db, project, "git.commit", f"提交失败：{err or out}", outcome="failed", severity="warn")
+        await db.commit()
+        raise HTTPException(status_code=400, detail=(err or out or "提交失败").strip()[:400])
+    _, sha, _ = await git_ops.run_git(["rev-parse", "--short", "HEAD"], cwd=project.path, check=False)
+    _git_audit(db, project, "git.commit", f"提交 {sha.strip()}：{message[:200]}")
+    await db.commit()
+    return {"committed": True, "sha": sha.strip(), "message": message, "output": out.strip()[:2000]}
+
+
+@router.post("/projects/{project_id}/git/push")
+async def git_push(project_id: int, payload: GitPushIn, db: AsyncSession = Depends(get_db)):
+    """Push the current branch to a remote (``git push``). Requires confirm=true."""
+    project = await _project(db, project_id)
+    _require_confirm(payload.confirm, "推送（git push）")
+    if not await git_ops.is_git_repo(project.path):
+        raise HTTPException(status_code=400, detail="项目目录不是 Git 仓库")
+    remote = payload.remote.strip() or "origin"
+    branch = (payload.branch or "").strip()
+    if not branch:
+        branch = await _head_branch(project.path)
+        if not branch or branch.startswith("("):
+            raise HTTPException(status_code=400, detail="当前处于分离头指针状态，请指定分支名")
+    code, out, err = await git_ops.run_git(["push", remote, branch], cwd=project.path, check=False, timeout=180.0)
+    if code != 0:
+        _git_audit(db, project, "git.push", f"推送到 {remote}/{branch} 失败：{err or out}", outcome="failed", severity="warn")
+        await db.commit()
+        raise HTTPException(status_code=400, detail=(err or out or "推送失败").strip()[:400])
+    _git_audit(db, project, "git.push", f"推送到 {remote}/{branch}")
+    await db.commit()
+    return {"pushed": True, "remote": remote, "branch": branch, "output": (err or out).strip()[:2000]}
+
+
+@router.post("/projects/{project_id}/git/pr")
+async def git_create_pr(project_id: int, payload: GitPrIn, db: AsyncSession = Depends(get_db)):
+    """Create a pull request with the GitHub CLI (``gh pr create``). Requires confirm=true and ``gh``."""
+    project = await _project(db, project_id)
+    _require_confirm(payload.confirm, "创建 Pull Request")
+    gh = _shutil.which("gh")
+    if gh is None:
+        raise HTTPException(
+            status_code=400,
+            detail="本机未安装 GitHub CLI（gh），无法创建 Pull Request；请安装 gh 并完成登录，或在本机 Git 工具中操作",
+        )
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="PR 标题不能为空")
+    args = [gh, "pr", "create", "--title", title, "--body", payload.body or ""]
+    if payload.base:
+        args += ["--base", payload.base]
+    if payload.head:
+        args += ["--head", payload.head]
+    import asyncio
+    import subprocess
+
+    try:
+        proc = await asyncio.to_thread(subprocess.run, args, cwd=project.path, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=400, detail="创建 PR 超时（gh pr create 120 秒无结果）") from None
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if proc.returncode != 0:
+        _git_audit(db, project, "git.pr", f"创建 PR 失败：{combined}", outcome="failed", severity="warn")
+        await db.commit()
+        raise HTTPException(status_code=400, detail=(combined[-400:] if combined else "gh pr create 失败"))
+    _git_audit(db, project, "git.pr", f"创建 PR：{title} · {combined[-200:]}")
+    await db.commit()
+    return {"created": True, "title": title, "output": combined[:2000]}

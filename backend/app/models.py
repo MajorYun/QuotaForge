@@ -107,6 +107,7 @@ class Role(TimestampMixin, Base):
     budget_limit: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     is_builtin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    favorite: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
@@ -336,6 +337,32 @@ class QuotaSnapshot(Base):
     data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
+class MCPServer(TimestampMixin, Base):
+    """Model Context Protocol server registry entry (stdio only; no fake connections)."""
+
+    __tablename__ = "mcp_servers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    transport: Mapped[str] = mapped_column(String(20), default="stdio", nullable=False)
+    command: Mapped[list] = mapped_column(JSON, default=list, nullable=False)  # argv array, never a shell string
+    args: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    cwd: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)  # {"env": {KEY: value|secret-ref}}
+    allowed_tools: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="unknown", nullable=False)  # unknown|connected|error|unsupported
+    status_detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    protocol_version: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    server_info: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    tools: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    source_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)  # optional TrustedSource link
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
 class AppSetting(Base):
     __tablename__ = "app_settings"
 
@@ -352,3 +379,184 @@ class EventCursor(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     consumer: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
     last_event_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
+class TrustedSource(TimestampMixin, Base):
+    """Security governance record for an extension source (repository, skill pack, connector).
+
+    ``signature_state`` is honest: when no signing pipeline exists it stays
+    ``unknown`` and the UI shows "未核验" rather than a green check.
+    """
+
+    __tablename__ = "trusted_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(40), default="extension", nullable=False)
+    url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    publisher: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    version: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    commit: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    checksum: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    signature: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    signature_state: Mapped[str] = mapped_column(String(20), default="unknown", nullable=False)
+    review_state: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    dependencies: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    permissions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    pinned_version: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    scan_state: Mapped[str] = mapped_column(String(20), default="not_run", nullable=False)
+    scan_detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class SecurityAuditEvent(Base):
+    """Append-only security audit log (sensitive values are redacted)."""
+
+    __tablename__ = "security_audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(40), default="permission", nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(20), default="info", nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(60), default="user", nullable=False)
+    subject: Mapped[str] = mapped_column(String(160), default="", nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(80), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    scope: Mapped[str] = mapped_column(String(80), default="global", nullable=False)
+    outcome: Mapped[str] = mapped_column(String(20), default="ok", nullable=False)
+    extra: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class SecurityApproval(TimestampMixin, Base):
+    """Operation approval grant: the backend checks it before enabling risky targets.
+
+    ``state`` is one of ``pending`` / ``approved`` / ``rejected`` / ``expired``.
+    Only ``approved`` grants that match the exact action, target and scope are
+    honoured (see ``services.policy.approval_matches``).
+    """
+
+    __tablename__ = "security_approvals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    target: Mapped[str] = mapped_column(String(160), default="", nullable=False, index=True)
+    scope: Mapped[str] = mapped_column(String(80), default="global", nullable=False)
+    risk: Mapped[str] = mapped_column(String(20), default="medium", nullable=False)
+    requested_permission: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    state: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
+    decided_by: Mapped[str] = mapped_column(String(60), default="", nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 extension: managed skills, scopes, version snapshots, connectors
+# ---------------------------------------------------------------------------
+class SkillRecord(TimestampMixin, Base):
+    """A managed (installed / imported) skill pack stored under ``<data_dir>/skills/<key>``."""
+
+    __tablename__ = "skill_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), default="development", nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    scenarios: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    example: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source: Mapped[str] = mapped_column(String(40), default="managed", nullable=False)
+    source_ref: Mapped[str] = mapped_column(String(400), default="", nullable=False)
+    source_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    license: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    dependencies: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    permissions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    platforms: Mapped[list] = mapped_column(JSON, default=lambda: ["windows", "macos", "linux"], nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class SkillVersionRecord(Base):
+    """Version snapshot of a managed skill (files are copied under ``<data_dir>/skill_history``)."""
+
+    __tablename__ = "skill_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    skill_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    snapshot_dir: Mapped[str] = mapped_column(String(500), nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class SkillScope(TimestampMixin, Base):
+    """Per-skill enable scope: experts (roles) and projects allowed to use the skill."""
+
+    __tablename__ = "skill_scopes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    skill_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    expert_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    project_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+
+class McpVersion(Base):
+    """Snapshot of an MCP server configuration (never contains secrets, only env key names)."""
+
+    __tablename__ = "mcp_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    server_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class TrustedSourceVersion(Base):
+    """Snapshot of a trusted source's metadata for diff / rollback."""
+
+    __tablename__ = "trusted_source_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class ConnectorRecord(TimestampMixin, Base):
+    """External connector state (credential reference lives in SecretStore, never in DB)."""
+
+    __tablename__ = "connectors"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="unauthorized", nullable=False)
+    auth_mode: Mapped[str] = mapped_column(String(20), default="token", nullable=False)
+    credential_ref: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class ExtensionInstallRecord(TimestampMixin, Base):
+    """Installed extension record from the trusted-source catalog."""
+
+    __tablename__ = "extension_installs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    source_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_name: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    version: Mapped[str] = mapped_column(String(60), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="installed", nullable=False)
+    local_dir: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    files: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)

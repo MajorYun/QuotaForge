@@ -304,6 +304,24 @@ class CodexAdapter(ProviderAdapter):
             yield evt
 
     # -- App Server run ------------------------------------------------------------
+    @staticmethod
+    def _mcp_overrides(req: TaskRequest) -> dict[str, Any]:
+        """Nested ``-c`` style config for official Codex ``mcp_servers`` entries (empty when none)."""
+        raw = req.context.get("mcp_config") or {}
+        out: dict[str, Any] = {}
+        if not isinstance(raw, dict):
+            return out
+        for name, cfg in raw.items():
+            if not isinstance(cfg, dict) or not cfg.get("command"):
+                continue
+            entry: dict[str, Any] = {"command": cfg["command"], "args": [str(a) for a in (cfg.get("args") or [])]}
+            if cfg.get("cwd"):
+                entry["cwd"] = str(cfg["cwd"])
+            if cfg.get("env"):
+                entry["env"] = {str(k): str(v) for k, v in dict(cfg["env"]).items()}
+            out[str(name)] = entry
+        return out
+
     async def _run_appserver(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
         cwd = req.worktree_path or req.project_path or str(Path.home())
         timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
@@ -321,26 +339,34 @@ class CodexAdapter(ProviderAdapter):
         turn_id: str | None = None
         session_id = req.session_id or f"codex-{req.run_id}"
         try:
+            mcp_names = [str(n) for n in (req.context.get("mcp_names") or []) if n]
             if resume and req.session_id:
                 try:
-                    thread = await stream.request("thread/resume", {
+                    params = {
                         "threadId": req.session_id,
                         "cwd": cwd,
                         "approvalPolicy": "on-request",
                         "sandbox": sandbox,
-                    }, timeout=30) or {}
+                    }
+                    if mcp_names:
+                        params["config"] = self._mcp_overrides(req)
+                    thread = await stream.request("thread/resume", params, timeout=30) or {}
                     thread_id = str((thread.get("thread") or {}).get("id") or req.session_id)
                 except Exception as exc:
                     yield ProviderEvent("log", f"恢复 Codex 会话失败，将新建会话：{redact(str(exc))[:200]}")
                     thread_id = None
             if thread_id is None:
-                params: dict[str, Any] = {
+                params = {
                     "cwd": cwd,
                     "approvalPolicy": "on-request",
                     "sandbox": sandbox,
                 }
                 if model:
                     params["model"] = model
+                if mcp_names:
+                    # official Codex config overrides: only for checked, role-bound MCP servers
+                    params["config"] = self._mcp_overrides(req)
+                    yield ProviderEvent("log", f"已向 Codex 注入 MCP 服务器：{', '.join(mcp_names)}")
                 started = await stream.request("thread/start", params, timeout=40) or {}
                 thread_id = str((started.get("thread") or {}).get("id") or "")
                 if not thread_id:
@@ -355,6 +381,8 @@ class CodexAdapter(ProviderAdapter):
                 "input": [{"type": "text", "text": req.full_prompt() if req.mode == "execute" else req.task_card()}],
                 "cwd": cwd,
             }
+            if mcp_names:
+                turn_params["config"] = self._mcp_overrides(req)
             if model:
                 turn_params["model"] = model
             if req.reasoning_level:

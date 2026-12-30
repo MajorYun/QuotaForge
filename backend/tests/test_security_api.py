@@ -110,19 +110,21 @@ async def test_credentials_never_leak_to_db_git_events_or_api(client, tmp_path):
             assert secret not in resp.text, f"密钥出现在接口 {url}"
 
         # 5) rotating the credential removes the old secret from the store
+        store = SecretStore()
+        async with SessionLocal() as db:
+            old_ref = (await db.get(Account, account["id"])).credential_ref
         new_secret = "sk-rotated-secret-0987654321fedcba"
         r = await client.post(f"/api/accounts/{account['id']}/credential", json={"credential": new_secret})
         assert r.status_code == 200 and r.json()["has_credential"] is True
         assert new_secret not in r.text and old_secret_not_in(r.text, secret)
-        store = SecretStore()
         async with SessionLocal() as db:
             acct_row = await db.get(Account, account["id"])
             new_ref = acct_row.credential_ref
-            assert new_ref != account.get("credential_ref")
+            assert new_ref != old_ref
         assert store.get_secret(new_ref) == new_secret  # rotated secret is stored (encrypted vault/keyring)
-        # a previous ref no longer resolves once rotated (old secret was removed)
-        old_refs = [v for v in store._vault_read().keys() if v != new_ref.split(":", 1)[1]]
-        assert all(store.get_secret(f"vault:{v}") != secret for v in old_refs)
+        # the rotated-away ref no longer resolves to the old secret (other tests may keep
+        # their own entries in the shared run vault, so only this account's old ref is checked)
+        assert old_ref and store.get_secret(old_ref) != secret
         # removing the credential clears it completely
         r = await client.delete(f"/api/accounts/{account['id']}/credential")
         assert r.status_code == 200 and r.json()["has_credential"] is False
