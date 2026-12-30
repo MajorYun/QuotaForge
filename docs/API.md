@@ -33,11 +33,15 @@
 **平台能力 `capabilities`**：`discover_models`、`check_connection`、`start_task`、`stream_events`、`resume_task`、`cancel_task`、`get_usage`、`get_capabilities`（另附加 `repo_edit`、`code_execution`、`chat`）。取值仅 `available` / `unavailable`。
 **账号状态 `account.status`**：`active`、`unknown`、`auth_expired`、`quota_exceeded`、`unavailable`、`disabled`。
 **用量来源 `usage.source`**：`provider_reported`（平台返回）、`simulated`（Mock 模拟）、`manual`（手动补录）、`estimated`（估算）。`is_estimated` 为布尔值。
+**额度块类型 `block.kind`**：`percent_window`（百分比窗口，如 Codex 5 小时/周窗口）、`credits`（积分/点数余额）、`tokens`（token 额度）、`money`（金额预算，如美元）。
+**额度块来源 `block.source`**：仅允许 `provider_reported`（适配器从官方接口/App Server/CLI 读取）、`manual`（用户补录）、`estimated`（估算）、`simulated`（仅 Mock 平台）。手动接口只能写入 `manual` 或 `estimated`；不能伪造官方来源。
+**额度状态 `source_state`**（额度中心派生）：`official`（官方或手动补录）、`estimated`、`simulated`、`unknown`、`unsupported`（平台不提供余额接口）。
+**任务错误码 `task.error_code`**（节选）：`auth_expired`、`quota_exceeded`、`budget_exhausted`、`account_budget_exhausted`、`merge_conflict`、`dependency_blocked`、`role_unbound`。
 **成果类型 `artifact.kind`**：`code`、`doc`、`art`。
 **质量/事件级别 `level`**：`info`、`warning`、`error`。
 
 **任务事件类型 `event.type`**（WebSocket 与 `/tasks/{id}/events` 相同）：
-`session`、`thinking`、`log`、`message`、`tool`、`file_changed`、`test_result`、`usage`、`audit`、`audit_error`、`result`、`error`、`retry`、`recovery`、`scope_violation`、`merge`、`merge_conflict`、`task_status`、`task_update`。
+`session`、`thinking`、`log`、`message`、`tool`、`file_changed`、`test_result`、`usage`、`audit`、`audit_error`、`result`、`error`、`retry`、`recovery`、`scope_violation`、`merge`、`merge_conflict`、`task_status`、`task_update`。第二阶段新增：`reassign`（同平台账号重新分配，payload `{from_account_id, to_account_id, actor, note}`）、`budget_overrun`（超预算审批，payload `{approved, actor, note}`）。
 
 ---
 
@@ -54,6 +58,8 @@
 | `task_event` | `{task_id, project_id, event: TaskEvent}` —— 单个 Agent 事件（日志/工具/测试/审计等） |
 | `task_status` | `{task_id, project_id, from?, status, detail?, error_code?}` |
 | `usage` | `{record: UsageRecord, account_id, project_id}` |
+| `quota_update` | `{account_id, source?, reason?}` —— 官方额度同步（`POST /api/quota/sync`、`POST /api/accounts/{id}/quota/sync`、启动/任务结束后的 `sync_after_run`、Codex App Server `account/rateLimits/updated` 推送）或手动额度块写入后发布；`source` 为 `provider_reported` / `manual` / `estimated`，`reason="after_run"` 表示任务结束后的自动刷新 |
+| `quota_alert` | 低额度/即将到期告警（同一状态只发布一次）：`{level:"warning", kind:"low_quota", account_id, label, message, quota:{blocks, remaining, unit, next_reset_at}}` 或 `{level:"warning", kind:"expiring", account_id, label, message, blocks:[block_key], next_expiry_at}` |
 | `account_update` | `{account_id, deleted?}` |
 | `provider_update` | `{provider_id, deleted?}` |
 | `team_update` | `{team_id, deleted?}` |
@@ -91,6 +97,9 @@
 | `POST /api/accounts/{id}/credential` | `{credential}` 新增/轮换凭据（仅写安全存储） |
 | `DELETE /api/accounts/{id}/credential` | 移除凭据 |
 | `POST /api/accounts/{id}/check` | `{ok, status, message, details, account}`；更新账号/平台状态 |
+| `POST /api/accounts/{id}/quota/sync` | 手动刷新该账号的官方额度：`{ok, reason, message, blocks, account}`；模拟平台返回 400；真实平台按平台能力读取（Codex 走 App Server `account/rateLimits/read`，WorkBuddy 无余额接口返回 `unavailable`） |
+| `GET /api/accounts/{id}/quota` | 统一额度块视图与快照历史：`{account, quota, snapshots}` |
+| `PUT /api/accounts/{id}/quota/blocks` | 手动补录/覆盖额度块（如 WorkBuddy 积分余额与到期时间）：`{blocks:[{block_key, kind, label?, unit?, limit?, used?, remaining?, remaining_percent?, window_minutes?, resets_at?, expires_at?, source?, is_estimated?, meta?}], source:"manual"\|"estimated", is_estimated?, mode:"replace"\|"merge"}` → `{account, quota, blocks[]}`。`mode:"merge"` 仅更新本次提交的块并保留其他（如官方）块；`source` 仅允许 `manual`/`estimated`；模拟平台返回 400；若账号原为 `quota_exceeded` 且更新后不再耗尽，自动恢复 `active` |
 | `POST /api/accounts/{id}/status` | `{status, detail?}` 手动标记账号状态（用于演示/应急） |
 | `GET /api/accounts/{id}/usage` | `{account, records[]}`（最近 200 条） |
 
@@ -121,13 +130,23 @@
   "quota_type": "simulated",
   "quota": {"limit": 1000.0, "used": 0.0, "remaining": 1000.0, "unit": "credits",
             "source": "simulated", "is_estimated": true, "updated_at": "2026-12-29T04:00:00Z",
-            "exhausted": false, "unknown": false},
+            "exhausted": false, "unknown": false,
+            "blocks": [{"block_key": "codex:primary", "kind": "percent_window", "label": "5小时窗口",
+                        "unit": "percent", "limit": 100.0, "used": 30.0, "remaining": 70.0,
+                        "remaining_percent": 70.0, "window_minutes": 300,
+                        "resets_at": "2026-12-29T09:00:00Z", "expires_at": null,
+                        "reset_credits_available": 2, "source": "provider_reported",
+                        "is_estimated": false, "is_simulated": false, "meta": {"kind": "primary"}}],
+            "low": false, "expiring": false, "expiring_blocks": [],
+            "next_reset_at": "2026-12-29T09:00:00Z", "next_expiry_at": null},
   "max_concurrency": 2, "config": {"scenario": "normal"},
   "created_at": "…", "updated_at": "…"
 }
 ```
 > `quota.limit` 为 `null` 时 `quota.remaining` 必为 `null`、`quota.unknown=true`。UI 必须显示「未知」，**不得显示 0**。
+> `quota.blocks` 仅在存在额度块或调用额度中心/账号额度接口时出现；`low/expiring/expiring_blocks/next_reset_at/next_expiry_at` 由统一额度视图派生（≤15% 视为低额度；14 天内到期视为即将到期，仅针对带 `expires_at` 的块）。
 > Mock 账号 `config.scenario` 支持：`normal`、`slow`、`test_fail_once`、`audit_fail_once`、`quota_exhausted`、`auth_expired`、`crash_once`。
+> Codex 账号 `config` 可含 `cli_path`、`sandbox_mode`（`workspace-write`/`read-only`）、`approval_policy`（默认 `decline`；`accept_in_workspace` 仅自动批准工作区内命令）、`codex_home`（多账号隔离的官方登录目录）；WorkBuddy 账号 `config` 可含 `cli_path`、`permission_mode`、`effort`、`probe_timeout_seconds`。平台级默认配置见 `GET /api/providers/kinds`。
 
 ---
 
@@ -234,6 +253,9 @@
 | `POST /api/tasks/{id}/approve` | `{note?}` 仅 `awaiting_approval`（或 `failed+merge_conflict` 重试合并走 `/merge`）：合并分支到基准分支，任务 → `done`；脏主工作区返回 409 `dirty_worktree`；冲突返回 409 `merge_conflict` 且任务转 `failed`（worktree 保留） |
 | `POST /api/tasks/{id}/merge` | 冲突处理后重试合并 |
 | `POST /api/tasks/{id}/reject` | `{note}` 用户验收驳回：还有重试次数 → `rework`（反馈写入任务），否则 `cancelled` 并清理工作区 |
+| `GET /api/tasks/{id}/reassign-candidates` | 合法重新分配候选：`{task_id, task_status, error_code, candidates:[{account_id, label, status, remaining, unit, quota_source, next_reset_at, expiring, used_before, score, reason, status_detail}], note}`。**仅列出同一平台下其他 `active/unknown` 且未耗尽的账号**，按 `account_priority` 评分排序；不会跨平台，也不会绕过平台额度限制 |
+| `POST /api/tasks/{id}/reassign` | `{account_id, note?}` 用户批准的同平台重新分配：仅当任务处于 `quota_exceeded/blocked/pending/paused` 时可调用；目标账号必须在同一平台、状态可用且未耗尽，否则 409（跨平台返回 409 `invalid_account`）；成功后角色账号切换、写入 `Approval(action="reassign")` 与 `reassign` 任务事件并重新排队 → `Task` |
+| `POST /api/tasks/{id}/budget-overrun` | `{approved: bool, note?}` 用户对超预算继续执行的审批：记录 `Approval(action="overrun_approve"\|"overrun_reject")`，把决定写入 `task.audit_report.budget_overrun_approved` 与账号 `config.budget_overrun_approved`；`approved=true` 且任务因 `budget_exhausted`/`account_budget_exhausted` 暂停时恢复为 `pending`，并写入 `budget_overrun` 任务事件 → `Task` |
 
 **Task 对象（核心字段）**
 ```json
@@ -297,6 +319,39 @@
 **UsageRecord**：`{id, project_id, task_id, run_id, provider_id, account_id, model_id, role_id, tokens_in, tokens_out, credits, cost_usd, unit, source, is_estimated, note, recorded_at}`。
 
 **`cost_usd`/`credits` 口径**：额度单位 `credits` 的账号按 `credits` 汇总；`usd` 账号按 `cost_usd` 汇总；`tokens` 账号按 tokens 汇总。Mock 用量为模拟估算；OpenAI-compatible 仅在配置了 `pricing` 时按单价估算 `cost_usd`（否则为 `null`，不编造费用）。
+
+---
+
+## 6.1 统一额度中心（第二阶段）
+
+统一额度模型：每个账号的额度由若干 **额度块 `QuotaBlock`** 组成（百分比窗口 / 积分 / tokens / 金额），每次同步/写入同时记录一条 **`QuotaSnapshot`** 快照。账号级 `quota` 对象保留旧字段（`limit/used/remaining/unit/source/is_estimated/updated_at/exhausted/unknown`）并新增：
+
+- `blocks[]`：额度块列表（`block_key, kind, label, unit, limit, used, remaining, remaining_percent, window_minutes, resets_at, expires_at, reset_credits_available, source, is_estimated, is_simulated, updated_at, meta`）；
+- `low`（存在 ≤15% 的窗口或剩余 ≤15）、`expiring`、`expiring_blocks[]`、`next_reset_at`、`next_expiry_at`。
+
+**未知即 `null`**：没有官方数据且未手动补录时 `remaining=null`、`unknown=true`，前端必须显示「未知/未接入」而不得显示 0。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/quota/center` | 额度中心总览：`{generated_at, accounts[], platforms[], trend[], alerts[], totals, record_count, record_with_estimates, note}`。`accounts[]` 含 `account_id, label, provider_id, provider_name, provider_kind, is_mock, status, status_detail, quota_type, auth_mode, limit, used, remaining, unit, source, is_estimated, exhausted, unknown, updated_at, last_sync_at, last_sync_error, source_state, source_detail, low, expiring, expiring_blocks, next_reset_at, next_expiry_at, get_usage_supported, blocks[], windows[], models[], recent_records`；`platforms[]` 含 `id, kind, name, display_name, is_mock, enabled, status, status_detail, capabilities, get_usage_supported, account_count, windows[], feature_status{windows, credit_balance, reset_rights, credit_packs, credit_expiry, free_model_quota, subscription_tier: supported\|unsupported\|simulated}, feature_note, plan_type, last_sync_at, records_total, total_recent_records`；`trend[]` 为近 30 天按日聚合 `{date, records, credits, cost_usd, tokens_total, simulated, estimated}`；`alerts[]` 为 `{level: danger\|warn\|info, account_id, title, detail}` |
+| `GET /api/quota/filters` | 筛选元数据：`{platforms[], accounts[], models[], agents[], projects[]}` |
+| `GET /api/quota/detail?limit=300&platform=&account=&model=&role=&project=&agent=&from=&to=` | 用量明细（最多 2000 行扫描）：`{records[], total_matched, truncated, filters{platforms, accounts, models, roles, projects}}`；`platform` 可传平台 id 或 `kind`，`agent` 为角色 `template_key`，`from/to` 为 ISO 日期或时间 |
+| `GET /api/quota/snapshots?account_id=&block_key=&limit=120` | 额度块历史快照（按 `captured_at` 升序）：`{items:[{id, account_id, provider_id, block_key, captured_at, source, data}], count}` |
+| `POST /api/quota/sync?account_id=` | 全量（或单账号）手动刷新官方额度：`{results:[{account_id, label, ok, reason, message, blocks?}]}`；模拟平台被跳过（`reason:"skipped"`）；`ok=true` 时发布 `quota_update` |
+| `GET /api/quota/blocks` | 按账号分组的额度块：`{accounts:[{account_id, account_label, provider_id, provider_kind, provider_name, is_mock, quota}]}` |
+
+### 额度同步触发点（不做高频轮询）
+
+1. 服务启动：`lifespan` 调用 `quota_service.bootstrap(session_factory, bus)` 后后台执行一次 `sync_in_background`；
+2. 任务/审计结束：`engine` 调用 `quota_service.sync_after_run`（仅真实平台且 `get_usage=available`，Mock 跳过）；
+3. Codex App Server 推送：`account/rateLimits/updated` 经池化 slot 监听器合并后由 `persist_rate_limits_push` 落库并发布 `quota_update`；
+4. 手动刷新：`POST /api/quota/sync`、`POST /api/accounts/{id}/quota/sync` 或前端额度条「刷新」。
+
+### 调度与预算相关约束
+
+- 调度前按 `account_priority`（`services/quota_model.py`）对可用账号评分；账号额度耗尽时该账号下所有未完成任务暂停为 `quota_exceeded`，不会跨平台绕过，只能通过 `GET /tasks/{id}/reassign-candidates` + `POST /tasks/{id}/reassign` 在同一平台其他可用账号间合法重新分配。
+- 任务预算耗尽（`budget_limit` 或账号 `config.budget_limit`）暂停为 `quota_exceeded`（`error_code=budget_exhausted` / `account_budget_exhausted`），必须由用户 `POST /api/tasks/{id}/budget-overrun` 批准才能继续。
+- 低额度（≤15%）与额度块 14 天内到期通过 `quota_alert` 推送；同一状态只推一次。
 
 ---
 

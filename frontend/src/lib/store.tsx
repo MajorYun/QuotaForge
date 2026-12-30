@@ -139,10 +139,16 @@ const INVALIDATION_MAP: Record<string, string[]> = {
   team_update: ['teams', 'projects', 'project', 'dashboard'],
   project_update: ['projects', 'project', 'dashboard', 'project-tasks', 'tasks'],
   plan_update: ['plans', 'project-tasks', 'tasks', 'dashboard', 'projects', 'project'],
-  task_update: ['tasks', 'task', 'project-tasks', 'projects', 'dashboard'],
+  task_update: ['tasks', 'task', 'project-tasks', 'projects', 'dashboard', 'quota-center'],
+  budget_overrun: ['tasks', 'task', 'project-tasks', 'dashboard', 'quota-center'],
   task_status: ['tasks', 'task', 'project-tasks', 'projects', 'dashboard', 'artifacts'],
   artifact: ['artifacts', 'task', 'dashboard', 'project'],
-  usage: ['usage-summary', 'usage-records', 'accounts', 'dashboard'],
+  usage: ['usage-summary', 'usage-records', 'accounts', 'dashboard', 'quota-center', 'quota-detail', 'quota-snapshots'],
+  // quota_update / quota_alert are published by the backend quota service (push sync,
+  // manual blocks, low quota / expiring alerts). Without these keys the quota center
+  // only refreshed on poll/staleTime and alerts were invisible until a manual reload.
+  quota_update: ['quota-center', 'quota-detail', 'quota-snapshots', 'accounts', 'dashboard'],
+  quota_alert: ['quota-center', 'quota-detail', 'accounts', 'dashboard'],
   settings_update: ['settings'],
 }
 

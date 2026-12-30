@@ -35,8 +35,8 @@ QuotaForge 是一个**本地优先的模块化单体**应用：
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 适配器层  app/providers/  （统一 ProviderAdapter 接口）                         │
 │  ├─ MockAdapter（离线模拟，全能力，场景注入：test_fail_once 等）                 │
-│  ├─ CodexAdapter（官方 codex CLI：exec --json / resume / login status）        │
-│  ├─ WorkBuddyAdapter（官方 codebuddy CLI：-p --output-format stream-json）     │
+│  ├─ CodexAdapter（官方 codex app-server JSON-RPC + 推送；旧版 exec --json 回退）│
+│  ├─ WorkBuddyAdapter（官方 codebuddy CLI：-p --output-format stream-json，解析 sessionCost）│
 │  └─ OpenAICompatibleAdapter（/models、/chat/completions SSE 流式）             │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 本地资源层                                                                    │
@@ -56,7 +56,9 @@ QuotaForge 是一个**本地优先的模块化单体**应用：
 | `app/db.py` / `app/models.py` | 异步引擎、会话工厂、ORM 模型（SQLAlchemy 2.0） |
 | `app/main.py` | 应用组装、Alembic 迁移、种子数据、Engine 生命周期、异常映射、可选静态托管 `frontend/dist` |
 | `app/api/*.py` | 参数校验（Pydantic）、权限/状态校验、调用 Engine、查询与序列化；不直接执行外部进程 |
-| `app/services/engine.py` | 调度器、执行/测试/审计/合并状态机、暂停/恢复/取消/重试、重启恢复、用量记账 |
+| `app/services/engine.py` | 调度器、执行/测试/审计/合并状态机、暂停/恢复/取消/重试、重启恢复、用量记账、额度暂停/预算审批/同平台重分配/额度告警 |
+| `app/services/quota_service.py` | 官方额度同步（启动/任务后/手动/App Server 推送持久化）、统一额度块写入与快照、`quota_view` |
+| `app/services/quota_model.py` | 额度规范化（Codex rateLimits → 百分比窗口/点数/重置权益）、稀疏推送深合并、账号额度视图派生（low/expiring）、调度优先级评分 |
 | `app/services/planner.py` | 规则规划（确定性 DAG）、LLM 规划结果校验、DAG 环检测/拓扑排序 |
 | `app/services/prompts.py` | 6 个内置角色模板及真实系统提示词、任务状态清单 |
 | `app/services/git_ops.py` | Git 子进程封装（参数数组）、仓库初始化/导入、worktree、提交、diff、回退、合并 |
@@ -65,7 +67,8 @@ QuotaForge 是一个**本地优先的模块化单体**应用：
 | `app/command_guard.py` | 验证命令解析/白名单/危险模式拒绝、脱敏环境变量、超时与进程树终止 |
 | `app/secrets_store.py` | keyring / 加密 vault、凭据引用、日志与事件脱敏 |
 | `app/providers/base.py` | `ProviderAdapter` 抽象接口、`TaskRequest` 任务卡片、能力/连接/用量数据结构 |
-| `app/providers/*.py` | 四个平台适配器与 CLI 进程注册表 |
+| `app/providers/codex.py` / `codex_appserver.py` | Codex App Server 池化会话（JSON-RPC 请求路由、slot 级 `account/rateLimits/updated` 监听、审批 fail-closed）、旧版 `exec --json` 回退 |
+| `app/providers/workbuddy.py` / `mock.py` / `openai_compatible.py` / `registry.py` | 其余平台适配器与平台元数据注册 |
 | `app/events.py` | 进程内 pub/sub 事件总线（WebSocket 订阅） |
 
 ## 4. 数据模型（ER 摘要）
@@ -81,8 +84,10 @@ Task *─1 Role；Task 自引用多对多 depends_on（JSON 存任务 id 数组�
 Task 1─* TaskRun（每次 execute/audit 尝试一行）
 Task 1─* TaskEvent（日志/工具/测试/审计/状态等全部事件）
 Task 1─* Artifact（按路径版本化的成果文件，含 sha256/size）
-Task 1─* Approval（审批/驳回记录）
+Task 1─* Approval（审批/驳回/重分配/超预算审批记录）
 UsageRecord *─1 Account/Provider/Model/Role/Task/Project（可空）
+QuotaBlock *─1 Account/Provider（统一额度块：percent_window/credits/tokens/money，按 block_key 唯一）
+QuotaSnapshot *─1 Account/Provider（额度块历史快照）
 AppSetting（运行时可调设置）
 ```
 
@@ -90,7 +95,7 @@ AppSetting（运行时可调设置）
 
 - **Task 持久化全部调度状态**：状态、反馈列表、测试报告、审计报告、分支、worktree 路径、会话 id、重试次数、base commit。进程重启不丢任何现场。
 - **TaskEvent 追加写**：所有 Agent 事件、状态变更、重试、合并动作都有序落库，并经 WebSocket 广播。
-- **Account.quota_\***：`quota_limit`（可为空 = 未知）、`quota_used_manual`、`quota_unit`、`quota_source`；系统实时计算 `used = manual + Σ 记录的用量`（按单位选择 credits / cost_usd / tokens）。
+- **Account.quota_\***：`quota_limit`（可为空 = 未知）、`quota_used_manual`、`quota_unit`、`quota_source`；系统实时计算 `used = manual + Σ 记录的用量`（按单位选择 credits / cost_usd / tokens）。第二阶段的 `QuotaBlock`/`QuotaSnapshot` 由 `quota_model.account_quota_view` 汇总为统一 `quota` 对象（`blocks` 优先于旧标量字段；`remaining` 取最紧的百分比窗口）。
 - **Role 版本化**：每次 PATCH 自增 `version` 并把完整快照写入 `role_versions`；支持复制与恢复任意历史版本。
 
 ## 5. 统一 ProviderAdapter 接口
@@ -119,8 +124,8 @@ class ProviderAdapter:
 | resume_task | ✅ 检查点恢复 | ✅ `codex exec resume <id>` | ✅ `codebuddy -p -r <id>` | ❌ 单次请求 |
 | get_usage（余额） | 返回模拟说明 | ❌ 不提供 → 用量取自 `turn.completed` | ❌ → 用量取自 result 事件 + 手动补录 | ❌ → 单次响应 usage |
 
-- **Codex CLI 调用**：`codex exec --json --sandbox workspace-write -C <worktree> -m <model> -c model_reasoning_effort=<level> <prompt>`；续跑 `codex exec resume --json … <SESSION_ID> <prompt>`；`thread.started` 提供会话 id；`turn.completed` 提供 token 用量；`api_key` 模式仅向子进程注入 `CODEX_API_KEY`，订阅登录走 `CODEX_HOME`（多账号隔离通过账号 `config.codex_home` 指定独立目录，各自完成官方登录）。沙盒模式只允许 `workspace-write` / `read-only`。
-- **WorkBuddy CLI 调用**：`codebuddy -p --output-format stream-json --model <model> --permission-mode <auto|acceptEdits|dontAsk|default> --append-system-prompt <角色提示词> <任务卡片>`；续跑 `-r <session-id>`。不允许 `bypassPermissions` / `-y`。
+- **Codex App Server（主路径）**：`codex app-server` 以逐行 JSON-RPC 通信：`initialize`→`initialized`、`account/read`、`account/rateLimits/read`、`model/list`、`thread/start`、`turn/start`、`thread/resume`、`turn/interrupt`；服务端推送 `account/rateLimits/updated`（稀疏更新，`_deep_merge` 合并）、`turn/completed`、`item/*`、`thread/tokenUsage/updated`。审批请求默认 `decline`（fail-closed），`config.approval_policy=accept_in_workspace` 时仅自动批准工作区内命令。宿主按 `host_key(binary, provider, account, CODEX_HOME)` 池化，slot 级监听器只把推送写到对应账号并广播 `quota_update`。旧版 CLI 自动回退 `codex exec --json --sandbox workspace-write -C <worktree> -m <model> -c model_reasoning_effort=<level> <prompt>` / `codex exec resume`（回退模式 `get_usage` 不可用）；`api_key` 模式仅向子进程注入 `CODEX_API_KEY`，订阅登录走 `CODEX_HOME`（多账号隔离通过账号 `config.codex_home` 指定独立目录）。沙盒模式只允许 `workspace-write` / `read-only`。
+- **WorkBuddy CLI 调用**：`codebuddy -p --output-format stream-json --model <model> --permission-mode <auto|acceptEdits|dontAsk|default|plan> [--effort <level>] [--add-dir <dir>] --append-system-prompt <角色提示词> <任务卡片>`；续跑 `-r <session-id>`。从 `system`/`usage_update` 的 `_meta.codebuddy.ai/sessionCost` 解析真实会话积分（`credits`/`hasCredits`/`creditStatus`），`result` 解析 `usage`/`modelUsage`/`session_id`/`is_error`；CLI 未上报积分则按未知处理。连接检查做一次非交互登录探测，未登录返回 `auth_expired`。不允许 `bypassPermissions` / `-y`。
 - **OpenAI-compatible**：`POST /chat/completions`，`stream: true`（可配），`stream_options.include_usage`；从最后一块读取 `usage`；`pricing` 配置后按百万 token 单价计算 `cost_usd`；401/403 → `auth_expired`，429/5xx/超时可重试。
 
 ## 6. 编排流程与状态机
@@ -197,7 +202,8 @@ class ProviderAdapter:
 3. **角色分层**：高推理等级绑定强模型用于架构与审计；实现/测试/文档可绑定更经济的模型或账号（同一团队可按角色混用 Mock、Codex、WorkBuddy、兼容 API）。
 4. **模型调用节点收敛**：仅在「任务执行、独立审计、可选规划」调用模型；测试失败返工由确定性规则驱动并受 `max_retries` 限制，不无限循环。
 5. **用量可观测**：每次调用记录 tokens / credits / cost / 来源 / 是否估算，可按平台、账号、角色、项目、模型聚合；余额未知保持未知；不承诺固定节省比例。
-6. **额度保护**：账号额度不足或任务预算耗尽即暂停，不绕过平台限制；支持手动补录官方控制台数据。
+6. **额度保护与合法调整**：账号额度不足或任务预算耗尽即暂停，不绕过平台限制；耗尽时将同平台其他可用账号作为候选（`account_priority` 评分），用户批准后重新分配；超预算须用户审批（`budget-overrun`）；支持手动补录官方控制台数据（手动块与官方块 `merge` 共存）；低额度/即将到期通过 `quota_alert` 提醒。
+7. **额度同步不做高频轮询**：仅启动、任务/审计结束、Codex App Server 推送与手动刷新四个触发点；未知余额保持未知。
 
 ## 9. 实时通道
 
@@ -214,7 +220,7 @@ class ProviderAdapter:
 
 ## 11. 已知限制
 
-- Codex / WorkBuddy 适配器尚未在本环境用真实账号验证（CLI 未安装）；首次真实使用请先执行「检查连接」，并按 `docs/DEPLOYMENT.md` 排错。
+- Codex App Server / WorkBuddy 适配器尚未在本机用真实账号验证（CLI 未安装或未登录）；首次真实使用请先执行「检查连接」，并按 `docs/DEPLOYMENT.md` 排错。
 - WorkBuddy 多账号只能依赖官方 CLI 自身的登录态（当前按操作系统用户隔离）；Codex 多账号可通过账号 `config.codex_home` 指向不同 `CODEX_HOME` 实现。
 - OpenAI-compatible 适配器只能生成文本（规划/审计/文档），不能直接修改仓库文件；若将其绑定到 `developer` 等需要写文件的任务角色，交付物检查会失败并如实报告。
 - 验证命令的隔离强度为：参数数组（无 shell）+ 二进制白名单 + 危险模式拒绝 + 脱敏环境变量 + 工作目录 + 超时与进程树清理；Windows / Linux 上未使用容器或 seccomp，不在操作系统层面做文件系统级沙箱（CLI 自身的沙盒由平台提供，如 Codex 的 `workspace-write`）。

@@ -26,6 +26,8 @@
 
 ### M2 Codex 与 WorkBuddy 官方接入、事件流、任务取消及真实用量记录 — ✅ 代码完成 / ⚠️ 真实账号未验证
 
+> 第二阶段更新：Codex 主路径改为官方 App Server JSON-RPC（`account/rateLimits/read` + `account/rateLimits/updated` 推送、`model/list`、`thread/start`+`turn/start`、`turn/interrupt`、`thread/resume`，审批默认 `decline`），旧版 `codex exec --json` 自动回退；WorkBuddy 解析 CLI 上报的 `sessionCost` 会话积分与 `result` 用量，登录探测未登录返回 `auth_expired`。
+
 - [x] `ProviderAdapter` 8 个统一方法与能力矩阵
 - [x] Codex 适配器：`codex exec --json --sandbox workspace-write`、`codex exec resume <session>`、`login status`、ChatGPT 登录与 API Key 两种认证分离、token 用量来自 `turn.completed`、会话恢复、取消（进程树终止）
 - [x] WorkBuddy / CodeBuddy 适配器：`codebuddy -p --output-format stream-json --permission-mode auto`、`-r <session-id>` 恢复、result 事件用量
@@ -59,13 +61,26 @@
 ### M5 完整 UI 优化、安全加固、自动化测试与发布文档 — 后端 ✅ / 前端由独立工作流负责
 
 - [x] 安全加固（凭据、命令守卫、路径穿越、脱敏、安全合并、CSP sandbox、nosniff）
-- [x] 57 项 pytest（单元 + 集成 + 端到端）全部通过
+- [x] pytest 单元 + 集成 + 端到端全部通过（M0–M5 基线 57 项；第二阶段新增额度模型/服务/工作台扩展后收集约 105 项）
 - [x] 真实 uvicorn + WebSocket 端到端冒烟通过
 - [x] README / ARCHITECTURE / SECURITY / ROADMAP / 中文部署说明 / API 契约 / 示例配置 / MIT LICENSE
 - [x] GitHub Actions CI（后端测试矩阵 + 前端构建/测试）
 - [ ] 前端工作台（React + TypeScript + Vite + Tailwind 的九大页面、深浅主题、中英文）— **由独立前端工作流实现**；后端已提供完整 REST/WS 契约与 `frontend/dist` 静态托管
 - [ ] 真实 Codex / WorkBuddy 账号实测（待具备 CLI 与授权账号的环境）
 - [ ] 远程 GitHub 推送（由用户确认后执行）
+
+### M6（第二阶段）统一额度中心、真实额度同步、预算与合法重分配 — ✅ 后端完成 / ⚠️ 真实账号未验证
+
+- [x] 统一额度模型 `QuotaBlock`/`QuotaSnapshot`（`percent_window` / `credits` / `tokens` / `money`），未知保持 `null`，Mock 显式 `simulated`
+- [x] Codex 官方额度：App Server `account/rateLimits/read`、`account/rateLimits/updated` 稀疏推送深合并并落库广播、5 小时/周窗口与重置时间、点数与重置权益，套餐以官方 `planType` 为准不硬编码
+- [x] WorkBuddy 积分：解析 `_meta.codebuddy.ai/sessionCost` 会话积分；余额无官方接口 → 未知 + 手动补录（`PUT /api/accounts/{id}/quota/blocks`）
+- [x] 同步触发点：启动、任务/审计结束、App Server 推送、手动刷新（`POST /api/quota/sync`、`POST /api/accounts/{id}/quota/sync`）；不做高频轮询
+- [x] 调度与预算：按 `account_priority` 评分；账号/任务预算耗尽暂停（`quota_exceeded`）；超预算须用户批准（`POST /api/tasks/{id}/budget-overrun`）
+- [x] 合法重新分配：`GET /api/tasks/{id}/reassign-candidates` + `POST /api/tasks/{id}/reassign`，仅同平台、目标账号可用且未耗尽，拒绝跨平台
+- [x] 低额度/即将到期提醒：`quota_alert`（同一状态只推一次）；`quota_update` 同步事件
+- [x] 额度中心 API：`GET /api/quota/center|filters|detail|snapshots`、`GET /api/quota/blocks`；额度中心/四区工作台/扩展/交付前端页面与终端 WS、Git 历史只读接口
+- [x] 测试：额度模型纯函数、额度服务同步/快照/重分配/超预算审批、额度 WS 事件、工作台扩展端点
+- 验证：`tests/test_quota_model.py`、`tests/test_quota_service.py`、`tests/test_workbench_ext.py` 等通过；真实 Codex / WorkBuddy 账号本机未登录/未安装 CLI，未做真实验证
 
 ## 后续计划（M6+ 候选）
 

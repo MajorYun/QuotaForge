@@ -39,7 +39,7 @@ backend/
     providers/         # base.py、registry.py、mock.py、codex.py、codex_appserver.py、workbuddy.py、openai_compatible.py、_codex_core.py
     services/          # engine、quota_service、quota_model、worktree、git_ops、planner、prompts、usage_calc、seed、terminal
   alembic/             # 迁移（当前 2 个版本：初始 schema + quota_blocks_and_snapshots）
-  tests/               # pytest 104 项（收集数，含参数化）
+  tests/               # pytest 105 项（收集数，含参数化）
 frontend/              # 独立前端工作流维护（React 18 + TS + Vite + Tailwind + Tauri 2）
 docs/                  # API.md / DEPLOYMENT.md / FRONTEND-DESKTOP.md / screenshots/
 scripts/               # start.ps1|sh、dev.ps1|sh、e2e_smoke.py、seed-demo.mjs、build-sidecar.mjs、desktop-acceptance.py、desktop-dialog-helper.py
@@ -118,7 +118,7 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 
 ## 6. 验证清单（交付前）
 
-1. `cd backend && python -m pytest -q` → 全绿（当前基线 **104 collected / 103 passed**，以实际运行结果为准）。
+1. `cd backend && python -m pytest -q` → 全绿（当前基线 **105 collected**，以实际运行结果为准；若本机安全沙箱拦截 `wmic`/`reg` 或系统临时目录清理，可分模块运行）。
 2. 改动涉及引擎/额度/适配器时，跑 `test_quota_service.py`、`test_quota_model.py`、`test_e2e_flow.py`、`test_failure_scenarios.py`、`test_workbench_ext.py` 中相关项。
 3. 修改端点/序列化/WS 后：同步更新 `docs/API.md`（端点表、枚举、对象字段、WS type）。
 4. 修改启动/环境变量/依赖：同步 `.env.example`、`README.md`、`docs/DEPLOYMENT.md`、`backend/requirements.txt`。

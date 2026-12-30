@@ -17,16 +17,17 @@ QuotaForge 把用户**合法取得**的不同平台订阅额度、赠送积分�
 
 | 里程碑 | 范围 | 状态 | 真实验证情况 |
 | --- | --- | --- | --- |
-| M0 | 工程框架、SQLite + SQLAlchemy + Alembic、基础 API、本地启动、Mock Provider | ✅ 完成 | 57 项 pytest（含迁移、种子）通过；真实 uvicorn 启动冒烟通过 |
+| M0 | 工程框架、SQLite + SQLAlchemy + Alembic、基础 API、本地启动、Mock Provider | ✅ 完成 | pytest 含迁移、种子；真实 uvicorn 启动冒烟通过 |
 | M1 | Provider / Account / Model / Team / Role 管理、6 个内置角色提示词、版本化 | ✅ 完成 | API 与集成测试覆盖绑定校验、复制、版本回滚 |
-| M2 | Codex CLI、WorkBuddy CLI、OpenAI-compatible 适配器、事件流、取消、用量记录 | ✅ 代码完成 / ⚠️ 真实 CLI 未验证 | OpenAI-compatible 已对本地真实 HTTP stub 验证（含流式 SSE、用量、401）；**本机未安装 `codex` / `codebuddy` CLI，Codex 与 WorkBuddy 适配器仅按官方文档实现，未做真实账号调用验证** |
+| M2 | Codex App Server / CLI、WorkBuddy CLI、OpenAI-compatible 适配器、事件流、取消、用量记录 | ✅ 代码完成 / ⚠️ 真实 CLI 未验证 | OpenAI-compatible 已对本地真实 HTTP stub 验证（含流式 SSE、用量、401）；**本机未安装 `codex` / `codebuddy` CLI，Codex App Server 与 WorkBuddy 适配器仅按官方文档/schema 实现，未做真实账号调用验证** |
 | M3 | DAG 调度、任务持久化、人工审批、Git Worktree 隔离、重启恢复 | ✅ 完成 | 并行执行、路径冲突拦截、审阅合并、冲突/脏工作区保护、模拟崩溃恢复均有自动化测试 |
 | M4 | 成果交付、自动测试、审计返工、用量统计 | ✅ 完成 | 端到端流程 + 失败/返工/额度不足/授权过期场景测试通过 |
 | M5 | 安全加固、自动化测试、部署文档、CI | ✅ 后端完成 | 凭据不落库/不落 Git/不进日志测试通过；真实服务 + WebSocket 端到端冒烟通过；GitHub Actions 见 `.github/workflows/ci.yml` |
+| M6（第二阶段） | 统一额度中心、Codex 官方额度（App Server 窗口/推送）、WorkBuddy 积分解析、预算与合法同平台重分配、额度告警、四区工作台/终端/额度中心前端 | ✅ 后端完成；前端由独立工作流完成 | 统一额度块/快照、稀疏推送合并、预算暂停与超预算审批、重分配拒绝跨平台、`quota_update`/`quota_alert` 事件、额度中心/筛选/明细/快照端点均有测试；**真实 Codex / WorkBuddy 账号仍未在本机验证** |
 
 **自动化验证结果（本机 Windows 11 / Python 3.13.14 / Git 2.55.0）**
 
-- 后端测试：`cd backend && python -m pytest -q` → **57 passed**（单元 + 集成 + 端到端）
+- 后端测试：`cd backend && python -m pytest -q` → 以实际运行为准（收集数约 105 项：原 57 项 + 第二阶段额度模型/服务/工作台扩展 48 项）
 - 真实服务端到端冒烟：`python scripts/e2e_smoke.py` → 启动真实 `uvicorn`、真实 WebSocket 客户端收到 131 条消息、5 个任务全部完成审计并合入本地项目、主工作区干净、未配置远程 → **PASS**
 - 真实平台调用：**未验证**（环境未安装 `codex` / `codebuddy` CLI，也未配置真实第三方 API Key）。接入步骤见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)，连接检查会在「平台与账号」返回真实状态。
 
@@ -37,7 +38,8 @@ QuotaForge 把用户**合法取得**的不同平台订阅额度、赠送积分�
 - **平台与账号**：`Provider → Account → Model` 三层模型。内置 Mock、OpenAI Codex、WorkBuddy/CodeBuddy、OpenAI-compatible 四类适配器；支持同一平台配置多个账号（如多个 ChatGPT 账号），各自隔离绑定、状态与用量。
 - **AI 团队与角色**：内置技术总监 / 美术总监 / 开发工程师 / 测试工程师 / 代码审计员 / 文档与发布工程师六个可编辑、可复制、可版本化（含历史快照与恢复）的角色模板；提示词会真实作为系统提示词发送给执行角色。
 - **任务编排**：自然语言需求 → 技术总监生成结构化 DAG 计划（支持 OpenAI-compatible 模型规划，失败回退确定性规则规划）→ 用户确认 → 并行执行 → 真实命令验证 → 独立审计 → 有限返工 → 用户验收 → 合并。任务状态：`draft` 待规划、`pending` 待执行、`running` 运行中、`auditing` 待审计、`awaiting_approval` 待审批、`rework` 返工中、`quota_exceeded` 额度不足、`blocked` 阻塞（授权过期等）、`paused` 已暂停、`done` 已完成、`failed` 失败、`cancelled` 取消。
-- **额度优化与实时监督**：普通程序调度循环（无 LLM 轮询）；WebSocket 推送任务事件、状态与用量；额度/预算不足时暂停任务并保留现场；余额未知不显示为 0；Mock 与估算数据显式标记来源。
+- **额度优化与实时监督**：普通程序调度循环（无 LLM 轮询）；WebSocket 推送任务事件、状态、用量与额度同步/告警（`quota_update`、`quota_alert`）；统一额度中心（百分比窗口 / 积分 / tokens / 金额额度块 + 历史快照，Codex App Server 官方窗口与推送、WorkBuddy 会话积分解析与手动补录）；余额未知不显示为 0；Mock 与估算数据显式标记来源。
+- **合规重新分配与预算保护**：账号额度耗尽时同平台其他可用账号按 `account_priority` 给出候选，经用户批准后重新分配（禁止跨平台绕过）；任务/账号预算耗尽须用户批准超预算才能继续。
 - **本地项目与成果**：新建 Git 仓库或导入已有本地仓库；每个可写任务使用独立 `git worktree` + 分支 `qf/task-<id>`；允许路径校验与越权回退；并行路径冲突检测；审批后 `--no-ff` 合入基准分支；冲突时中止合并并保留工作区；禁止自动 `git push`。
 - **安全**：凭据写入系统安全存储（keyring）或 Fernet 加密本地 vault，数据库仅保存引用；验证命令使用参数数组（无 shell）、二进制白名单、去除密钥的环境变量、超时与进程树清理；日志/事件/错误统一脱敏。
 
@@ -101,10 +103,10 @@ QuotaForge/
 │   │   ├── secrets_store.py     # keyring / 加密 vault + 脱敏
 │   │   ├── events.py            # 进程内事件总线（WebSocket）
 │   │   ├── providers/           # 统一 ProviderAdapter 与 4 个适配器
-│   │   ├── services/            # engine（调度/审计/合并）、git_ops、worktree、planner、prompts、usage_calc、seed
-│   │   └── api/                 # providers / teams / projects / tasks / usage / ws 路由
-│   ├── alembic/                 # 数据库迁移（初始 schema）
-│   ├── tests/                   # 57 项 pytest（单元/集成/E2E）
+│   │   ├── services/            # engine（调度/审计/合并）、quota_service、quota_model、git_ops、worktree、planner、prompts、usage_calc、seed、terminal
+│   │   └── api/                 # providers / teams / projects / tasks / usage / quota / git_ext / terminal / ws 路由
+│   ├── alembic/                 # 数据库迁移（初始 schema + quota_blocks_and_snapshots）
+│   ├── tests/                   # pytest 105 项左右（单元/集成/E2E；收集数以实际运行输出为准）
 │   ├── requirements.txt
 │   └── pyproject.toml
 ├── docs/                        # API.md / DEPLOYMENT.md / ARCHITECTURE / SECURITY / ROADMAP
@@ -126,8 +128,8 @@ QuotaForge/
 | 平台 | 接入方式 | 登录 / 凭据 | 能力边界（如实） |
 | --- | --- | --- | --- |
 | Mock | 内置模拟器 | 无需凭据 | 全能力可用；所有用量与额度为模拟值（`source=simulated`，`is_estimated=true`） |
-| OpenAI Codex | 官方 `codex` CLI：`codex exec --json --sandbox workspace-write`、`codex exec resume <SESSION_ID>` | ChatGPT 官方登录（`codex login`，复用 `CODEX_HOME`）或 API Key（仅注入子进程环境变量 `CODEX_API_KEY`） | 无模型列表命令、无实时余额查询 → 对应能力标记 `unavailable`，模型标识需手动添加；token 用量取自 `turn.completed` 事件；订阅与 API 计费分开记录 |
-| WorkBuddy / CodeBuddy | 官方 `codebuddy` CLI：`-p --output-format stream-json --permission-mode auto`，`-r <session-id>` 恢复 | 官方 CLI 登录 | 无模型列表/余额查询 → `unavailable`；积分余额请从官方控制台手动补录；不默认跳过权限 |
+| OpenAI Codex | 官方 `codex app-server`（持久化 JSON-RPC：`account/rateLimits/read`、`account/rateLimits/updated` 推送、`model/list`、`thread/start`+`turn/start`、`turn/interrupt`、`thread/resume`；审批默认 `decline`，可选 `accept_in_workspace`）；旧版 CLI 自动回退 `codex exec --json` | ChatGPT 官方登录（`codex login`，按账号 `config.codex_home` 隔离 `CODEX_HOME`）或 API Key（仅注入子进程环境变量 `CODEX_API_KEY`） | App Server 模式下 `get_usage` 可用：读取官方五小时/周窗口、剩余百分比、重置时间、点数与重置权益，套餐以官方 `planType` 为准不硬编码；回退模式无额度查询 → `unavailable`；token 用量取自 `turn/completed`；订阅与 API 计费分开记录 |
+| WorkBuddy / CodeBuddy | 官方 `codebuddy` CLI：`-p --output-format stream-json --permission-mode auto`，`-r <session-id>` 恢复；解析 `_meta.codebuddy.ai/sessionCost` 会话积分与 `result` 用量 | 官方 CLI 登录（`/login`）；未登录连接检查返回 `auth_expired` | 无模型列表/余额查询 → `discover_models`/`get_usage` 为 `unavailable`；会话积分来自 CLI 上报（未上报则按未知处理）；积分余额请从官方控制台查看并经 `PUT /api/accounts/{id}/quota/blocks` 手动补录；不默认跳过权限 |
 | OpenAI-compatible API | `GET /models`、`POST /chat/completions`（SSE 流式） | API Key（安全存储） | 仅文本生成（规划 / 审计 / 文档）；不能直接修改仓库文件，`repo_edit` / `code_execution` 标记 `unavailable`；单次请求不支持恢复会话；余额未知 |
 
 详细配置步骤、多账号隔离说明与排错见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
@@ -137,7 +139,7 @@ QuotaForge/
 ## 测试
 
 ```bash
-# 后端：57 项测试（单元 + 集成 + 端到端）
+# 后端测试（单元 + 集成 + 端到端；当前约 105 项）
 cd backend
 python -m pytest -q
 
@@ -147,9 +149,9 @@ python ../scripts/e2e_smoke.py
 
 测试覆盖要点：
 
-- **单元**：命令白名单（拒绝 `rm`/管道/`git push`/`..` 路径等 20+ 种危险命令）、脱敏环境变量、超时终止、路径归属与冲突检测、额度/用量纯函数（未知余额 ≠ 0）、DAG 环检测、LLM 计划校验、审计 JSON 解析、vault 加密与脱敏。
+- **单元**：命令白名单（拒绝 `rm`/管道/`git push`/`..` 路径等 20+ 种危险命令）、脱敏环境变量、超时终止、路径归属与冲突检测、额度/用量纯函数（未知余额 ≠ 0）、Codex 额度规范化/稀疏推送合并/错误分类、调度优先级评分、DAG 环检测、LLM 计划校验、审计 JSON 解析、vault 加密与脱敏。
 - **集成**：真实 HTTP stub 验证 OpenAI-compatible 的模型发现、连接检查、401 处理、SSE 流式、用量与费用；OpenAI-compatible 作为审计员 / 规划师的完整流程；安全存储、凭据不落库/不落 Git/不进日志；成果内容接口拒绝目录穿越与内部目录；角色版本化；已有仓库导入。
-- **端到端**：团队/项目/计划/确认/并行执行/真实 `py_compile` 验证/审计/审批/合并/成果落盘/用量统计；`test_fail_once` 自动返工；`audit_fail_once` 审计驳回后返工；`quota_exhausted` 暂停与恢复；`auth_expired` 阻塞与恢复；模拟崩溃重启用 `recovery` 事件与会话恢复；脏工作区拒绝合并；合并冲突保护；暂停/恢复/取消；手动重试与用户驳回。
+- **端到端**：团队/项目/计划/确认/并行执行/真实 `py_compile` 验证/审计/审批/合并/成果落盘/用量统计；`test_fail_once` 自动返工；`audit_fail_once` 审计驳回后返工；`quota_exhausted` 暂停与恢复；`auth_expired` 阻塞与恢复；模拟崩溃重启用 `recovery` 事件与会话恢复；脏工作区拒绝合并；合并冲突保护；暂停/恢复/取消；手动重试与用户驳回；额度块同步与快照、手动额度块补录、任务结束后同步、同平台重分配与拒绝跨平台、超预算审批、`quota_update`/`quota_alert` 事件、额度中心/明细/筛选/快照端点、终端 WS 协议与 Git 历史只读接口。
 
 ---
 

@@ -123,30 +123,33 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
   - `crash_once`：首次执行在写出前崩溃 → 自动重试并恢复会话
 - 也可以在 Provider 配置里设置 `step_delay`（秒）控制速度。
 
-### 6.2 OpenAI Codex（官方 CLI）
+### 6.2 OpenAI Codex（官方 App Server / 兼容旧版 CLI）
 
-1. 安装官方 CLI（需 Node.js 18+）：`npm install -g @openai/codex`，确认 `codex --version` 可用。
+1. 安装官方 CLI（需 Node.js 18+）：`npm install -g @openai/codex`，确认 `codex --version` 可用。QuotaForge 优先使用官方 **Codex App Server**（`codex app-server`，持久化 JSON-RPC 会话）；旧的 `codex exec --json` 仅在 `app-server` 不可用时自动回退，回退模式下 `get_usage` 为 `unavailable`。
 2. 登录（二选一）：
-   - **ChatGPT 订阅**：运行 `codex login` 完成浏览器授权，复用官方登录态（凭据由官方 CLI 存在 `CODEX_HOME`，默认 `~/.codex/auth.json`，QuotaForge 不读取）。
+   - **ChatGPT 订阅**：在对应 `CODEX_HOME` 下运行 `codex login` 完成浏览器授权，复用官方登录态（凭据由官方 CLI 保存，QuotaForge 不读取、不复制）。
    - **API Key（按 API 计费）**：在 QuotaForge 创建 Codex 账号时选择「API Key（api_key）」，把 Key 粘贴到凭据输入框（只写入 keyring / 加密 vault，执行时仅注入子进程环境变量 `CODEX_API_KEY`）。
 3. 在「平台与账号」→ Codex 卡片：
    - 如 CLI 不在 PATH，在配置中填写 `cli_path`（例如 `C:\\Users\\你\\AppData\\Roaming\\npm\\codex.cmd`）；
    - `sandbox_mode` 保持 `workspace-write`（`read-only` 仅用于只读审查；不支持 `danger-full-access`，即使填写也会被回退为 `workspace-write`）；
+   - `approval_policy`：默认 `decline`（App Server 发起的命令/文件变更审批一律拒绝，fail-closed）；仅可选 `accept_in_workspace` 自动批准工作区内的命令，工作区外仍拒绝；
    - 点击「检查连接」，应显示可用（CLI 缺失时显示 `unavailable` 并说明原因）。
-4. 添加模型：Codex CLI **没有**官方模型列表命令，`discover_models` 标记为 `unavailable`；请在 Codex 卡片下手动「新增模型」，填写你账号可用的模型标识（如 `gpt-5-codex`）与 `default_model` 配置。
+4. 模型：App Server 可用时通过官方 `model/list` 读取该账号实际可用模型与推理强度；旧版 CLI 回退模式无模型列表命令，请手动「新增模型」并设置 `default_model`。
 5. 在团队角色中把需要写代码的角色（如开发工程师、技术总监）绑定到该 Codex 账号与模型。
-6. 用量：Codex CLI 不提供实时余额查询（`get_usage` 为 `unavailable`）；QuotaForge 从 `turn.completed` 事件记录 token 用量。API Key 模式可在平台配置中设置 `pricing`（`input_per_mtok` / `output_per_mtok` / `cached_input_per_mtok`）估算 `cost_usd`；订阅额度以 ChatGPT 后台为准，可在账号上手动补录额度与已用量。
+6. **官方额度（真实数据）**：Codex 适配器通过 App Server 的 `account/rateLimits/read` 读取官方五小时/每周窗口、剩余百分比、重置时间、点数余额与重置权益（`reset_credits_available`），并监听 `account/rateLimits/updated` 稀疏推送（深合并后落库并广播 `quota_update`，不做高频轮询）。套餐类型以官方返回的 `planType` 为准，**不硬编码套餐**。授权后服务启动、任务结束与点击「刷新额度」都会自动同步；失败原因在额度中心 `last_sync_error` 中如实显示，不编造数字。
+7. 用量：订阅模式记录 `turn/completed` 的 token 用量；API Key 模式可在平台配置中设置 `pricing`（`input_per_mtok` / `output_per_mtok` / `cached_input_per_mtok`）估算 `cost_usd`。
 
-**多账号**：每个 Codex 账号可在账号配置 `config.codex_home` 指定独立的 `CODEX_HOME` 目录（如 `C:/Users/me/.codex-work`），并在对应目录环境变量下执行一次 `codex login` / `codex login --with-api-key`；QuotaForge 执行该账号任务时把 `CODEX_HOME` 指向该目录，实现账号、会话、认证状态隔离。也可使用不同 `cli_path` 或系统用户隔离。
+**多账号**：每个 Codex 账号可在账号配置 `config.codex_home` 指定独立的 `CODEX_HOME` 目录（如 `C:/Users/me/.codex-work`），并在对应目录环境变量下执行一次 `codex login`；QuotaForge 按账号隔离 App Server 宿主进程（`host_key` 含 binary、provider、account、CODEX_HOME），池化 slot 的额度推送只绑定到对应账号。也可使用不同 `cli_path` 或系统用户隔离。
 
 ### 6.3 WorkBuddy / CodeBuddy（官方 CLI）
 
-1. 安装官方 CLI：`npm install -g @tencent-ai/codebuddy-code`（或官方原生安装器），确认 `codebuddy --version` 可用；按官方文档 `codebuddy` → 选择站点 → 浏览器完成登录。
-2. 创建 WorkBuddy 账号（认证方式 `cli_login`，无需在 QuotaForge 填凭据），点击「检查连接」：CLI 存在时返回已安装（登录状态在首次真实任务中由 CLI 验证）。
-3. 该平台无官方模型列表与余额查询命令（`discover_models`、`get_usage` 均为 `unavailable`）；请手动添加模型标识（与 `codebuddy --model` 接受的值一致）。
-4. 权限模式默认 `auto`（可选 `acceptEdits` / `dontAsk` / `default`）；不使用 `-y` / `bypassPermissions`。
-5. 积分消耗请在官方控制台查看，再在「平台与账号」或「用量统计」使用「手动补录」记录积分；QuotaForge 会从 `result` 事件记录 token 用量并标注余额来源为手动。
-6. 多账号：当前按操作系统用户复用官方 CLI 登录态；如需多账号，请为不同账号使用不同的系统用户/运行环境（官方 CLI 的多配置目录方式以官方文档为准）。
+1. 安装官方 CLI：`npm install -g @tencent-ai/codebuddy-code`（或官方原生安装器），确认 `codebuddy --version` 可用；按官方文档 `codebuddy` → 选择站点 → 浏览器完成登录（或在 CLI 内执行 `/login`）。
+2. 创建 WorkBuddy 账号（认证方式 `cli_login`，无需在 QuotaForge 填凭据），点击「检查连接」：CLI 存在时执行一次非交互登录探测；未登录返回 `auth_expired` 并提示先完成 `/login`，登录可用时返回 `available`。
+3. 该平台**没有**官方模型列表与余额查询命令（`discover_models`、`get_usage` 均为 `unavailable`）；请手动添加模型标识（与 `codebuddy --model` 接受的值一致）。
+4. 权限模式默认 `auto`（可选 `acceptEdits` / `dontAsk` / `default` / `plan`），推理强度可通过 `effort` 配置；不使用 `-y` / `bypassPermissions`。
+5. **积分消耗（真实数据）**：从 CLI 流式 JSON 的 `system`/`usage_update` 事件 `_meta.codebuddy.ai/sessionCost` 解析真实会话积分（`credits`、`hasCredits`、`creditStatus`），并在 `result` 事件记录 token、`modelUsage`、`session_id` 与 `is_error`；CLI 未上报积分时按未知处理（`credits_reported=false`），不编造。
+6. **积分余额（未知 + 手动补录）**：CLI 不提供积分余额、到期时间、积分包或免费模型额度查询，额度中心如实标注为 `unsupported`。请从 WorkBuddy 官方控制台查看后，在「额度中心 → 账户与额度」或调用 `PUT /api/accounts/{id}/quota/blocks` 补录（`source` 仅可为 `manual` 或 `estimated`，可带 `expires_at` 触发到期提醒）；手动块与官方块通过 `mode:"merge"` 共存。
+7. 多账号：当前按操作系统用户复用官方 CLI 登录态；如需多账号，请为不同账号使用不同的系统用户/运行环境（官方 CLI 的多配置目录方式以官方文档为准）。
 
 ### 6.4 OpenAI-compatible API
 
@@ -179,7 +182,9 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 | Codex 提示未登录/授权过期 | 在对应 `CODEX_HOME` 下执行 `codex login`（或更新 API Key 凭据），然后在账号卡片点击「检查连接」，任务点「恢复」 |
 | WorkBuddy 首次任务报认证/登录 | 先在终端执行 `codebuddy` 完成官方登录，再重试任务 |
 | 任务卡在 `blocked (auth_expired)` | 账号授权过期：更新凭据/重新登录 → 账号卡片「检查连接」→ 任务「恢复」 |
-| 任务 `quota_exceeded` | 账号额度用尽或任务预算耗尽：在账号卡片调整额度上限/补录用量，或调整任务预算/角色绑定后「恢复」 |
+| 任务 `quota_exceeded` | 账号额度用尽或任务预算耗尽：账号额度用尽时到「额度中心」刷新官方额度或补录手动额度块，或在任务上执行同平台「重新分配」（`GET /api/tasks/{id}/reassign-candidates` → `POST /api/tasks/{id}/reassign`）；预算耗尽（`budget_exhausted` / `account_budget_exhausted`）需提交超预算审批 `POST /api/tasks/{id}/budget-overrun` 后再恢复 |
+| 额度中心显示「不支持 / 未知」 | 如实状态：WorkBuddy CLI 无余额查询需手动补录；Codex 需通过 App Server 读取窗口（检查登录与 `codex app-server` 可用），失败原因见 `last_sync_error` |
+| Codex 额度同步失败 | 查看 `GET /api/accounts/{id}/quota` 或额度中心 `last_sync_error`：确认 `codex` 版本支持 `app-server`、对应 `CODEX_HOME` 已登录；权限类错误（401/403）会标记账号 `auth_expired` |
 | 审批返回 409「主工作区存在未提交的修改」 | 在本地项目目录提交或清理未提交改动后重新审批（QuotaForge 不会覆盖用户改动） |
 | 审批返回 409 `merge_conflict` | 两个分支修改同一文件：任务转 `failed(merge_conflict)` 且工作区保留。可在本地手动解决后调用 `POST /api/tasks/{id}/merge`，或直接「取消」任务清理工作区；之后调整任务路径/顺序避免重叠 |
 | 验证命令被拒绝 | 查看任务事件中的 `[rejected:...]` 原因：仅允许白名单二进制（python/node/npm/pytest/git 只读子命令等），禁止 shell 元字符、`rm`、`pip`、`git push`、`..` 路径等 |

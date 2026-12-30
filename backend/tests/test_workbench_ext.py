@@ -71,6 +71,60 @@ async def test_quota_center_is_honest_for_unknown_platforms(client):
 
 
 @pytest.mark.asyncio
+async def test_quota_ws_events_publish_update_and_alert(client, monkeypatch):
+    """The frontend invalidates ['quota-center', 'quota-detail', ...] on ``quota_update``
+    and ``quota_alert`` (see frontend/src/lib/store.tsx). Make sure the backend really
+    publishes them on manual block edits and low/expiring alerts, with the payload the
+    UI expects."""
+    from app.db import SessionLocal
+    from app.models import Account
+
+    codex_p = next(p for p in (await client.get("/api/providers")).json()["providers"] if p["kind"] == "codex")
+    r = await client.post("/api/accounts", json={"provider_id": codex_p["id"], "label": "WS 额度账号", "auth_mode": "chatgpt_login"})
+    assert r.status_code == 201, r.text
+    acct = r.json()
+
+    queue = client.app_engine.bus.subscribe()
+    try:
+        # manual block edit publishes quota_update + account_update
+        put = await client.put(f"/api/accounts/{acct['id']}/quota/blocks", json={
+            "source": "manual",
+            "blocks": [{"block_key": "manual:credits", "kind": "credits", "label": "手动积分", "remaining": 120, "unit": "credits"}],
+        })
+        assert put.status_code == 200, put.text
+        seen = []
+        while not queue.empty():
+            msg = await queue.get()
+            seen.append(msg)
+        types = [m["type"] for m in seen]
+        assert "quota_update" in types and "account_update" in types, types
+        qu = next(m for m in seen if m["type"] == "quota_update")
+        assert qu["data"]["account_id"] == acct["id"]
+
+        # low / expiring alerts are published once per state change
+        async with SessionLocal() as db:
+            row = await db.get(Account, acct["id"])
+            engine = client.app_engine
+            quota = {"blocks": [{"block_key": "codex:primary", "kind": "percent_window", "label": "5小时窗口",
+                                 "remaining_percent": 8.0, "window_minutes": 300}],
+                     "remaining": 8.0, "unit": "percent", "low": True, "expiring": True,
+                     "expiring_blocks": ["wb:pack"], "next_expiry_at": "2026-12-31T00:00:00Z"}
+            await engine._notify_quota(db, row, quota)
+            await db.commit()
+            alerts = []
+            while not queue.empty():
+                alerts.append(await queue.get())
+            assert [a["type"] for a in alerts].count("quota_alert") == 2, alerts
+            kinds = {a["data"]["kind"] for a in alerts if a["type"] == "quota_alert"}
+            assert kinds == {"low_quota", "expiring"}
+            # subsequent calls with the same state must not spam the socket
+            await engine._notify_quota(db, row, quota)
+            assert queue.empty()
+    finally:
+        client.app_engine.bus.unsubscribe(queue)
+
+
+@pytest.mark.asyncio
 async def test_quota_detail_filters_and_manual_usage(client, tmp_path):
     mock, mock_account = await get_mock(client)
     project = await client.post("/api/projects", json=ProjectCreate(name="额度项目", path=str(tmp_path / "qproj"), source="new", team_id=None, code_dir="src", art_dir="assets").model_dump())
