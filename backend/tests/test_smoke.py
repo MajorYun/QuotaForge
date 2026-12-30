@@ -55,3 +55,26 @@ async def test_unknown_balance_is_never_zero(client):
     assert account["quota"]["remaining"] is None
     assert account["quota"]["unknown"] is True
     assert account["has_credential"] is False
+
+
+async def test_unused_demo_removal_survives_bootstrap(client):
+    from app.db import SessionLocal
+    from app.services.seed import seed_defaults
+
+    providers = (await client.get("/api/providers")).json()["providers"]
+    demo = next(p for p in providers if p["kind"] == "mock")
+    assert (await client.delete(f"/api/providers/{demo['id']}")).status_code == 200
+    async with SessionLocal() as db:
+        await seed_defaults(db)
+    after = (await client.get("/api/providers")).json()["providers"]
+    assert {p["id"] for p in after} == {p["id"] for p in providers if not p["is_mock"]}
+    assert not any(a["is_mock"] for a in (await client.get("/api/accounts")).json()["accounts"])
+
+
+async def test_demo_removal_guards_existing_team(client):
+    from tests.helpers import create_team
+
+    team = await create_team(client)
+    pid = team["roles"][0]["provider_id"]
+    assert (await client.delete(f"/api/providers/{pid}")).status_code == 409
+    assert (await client.get(f"/api/teams/{team['id']}")).json()["roles"][0]["provider_id"] == pid

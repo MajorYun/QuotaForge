@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Outlet, useLocation } from 'react-router-dom'
+import { Outlet, Link, useLocation } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { Topbar } from './Topbar'
 import { Sidebar } from './Sidebar'
@@ -12,6 +12,42 @@ import { OfflineBanner } from '../ui/primitives'
 import { QuotaStatusBar } from '../workbench/QuotaStatusBar'
 import { useAppState } from '../../lib/store'
 import { useHealth, useProjects } from '../../lib/queries'
+
+const accountPages = [
+  ['/providers', '账户与模型'], ['/quota', '余额与重置'], ['/usage', '用量历史'],
+]
+const projectPages = [
+  ['/workbench', '工作台'], ['/projects', '计划与设置'], ['/tasks', '任务与依赖'],
+  ['/collab', '实时协作'], ['/artifacts', '成果与验收'],
+]
+
+function SectionNav({ path }: { path: string }) {
+  const account = accountPages.some(([url]) => url === path)
+  const review = ['/artifacts', '/delivery'].includes(path)
+  if (!account && !review && !projectPages.some(([url]) => url === path)) return null
+  const link = ([url, label]: string[]) => {
+    const active = path === url || (url === '/artifacts' && review && label === '成果与验收')
+    return (
+      <Link key={url} to={url} aria-current={active ? 'page' : undefined}
+        className={active ? 'btn btn-sm bg-accent-soft text-accent-strong' : 'btn btn-sm text-text-muted'}>
+        {label}
+      </Link>
+    )
+  }
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-1.5">
+      <nav aria-label={account ? '账户与用量' : '项目阶段'} className="flex flex-wrap gap-1">
+        {(account ? accountPages : projectPages).map(link)}
+      </nav>
+      {review && (
+        <nav aria-label="成果与验收" className="ml-auto flex gap-1 border-l border-border pl-2">
+          {link(['/artifacts', '成果与版本'])}
+          {link(['/delivery', '审批与交付'])}
+        </nav>
+      )}
+    </div>
+  )
+}
 
 export function AppShell() {
   const { setCommandOpen, toggleSidebar, toggleInspector, selectedProjectId, setSelectedProjectId } = useAppState()
@@ -57,6 +93,7 @@ export function AppShell() {
         <Sidebar />
         <div className="relative flex min-w-0 flex-1">
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <SectionNav path={location.pathname} />
             {backendOffline && (
               <OfflineBanner
                 onRetry={() => {

@@ -190,6 +190,7 @@ export function LeftWorkbench() {
                     key={p.id}
                     type="button"
                     onClick={() => {
+                      if (p.id !== selectedProjectId) setSelectedTaskId(null)
                       setSelectedProjectId(p.id)
                       setProjectPickerOpen(false)
                     }}

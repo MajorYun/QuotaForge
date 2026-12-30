@@ -66,6 +66,8 @@ import {
 } from '../lib/format'
 import { isActiveTask, isEditableTask } from '../lib/taskUtils'
 
+import { ProjectRules } from './ProjectRules'
+
 type TabKey = 'overview' | 'tasks' | 'plans' | 'settings'
 
 const TABS: Array<{ key: TabKey; label: string; icon: typeof Eye }> = [
@@ -852,6 +854,12 @@ export function ProjectsPage() {
           </div>
         )}
 
+        {tab === 'settings' && (
+          <section className="panel mb-4 p-4">
+            <h2 className="panel-title mb-3">项目规则</h2>
+            <ProjectRules />
+          </section>
+        )}
         {tab === 'settings' && (
           <ProjectSettings
             project={project}

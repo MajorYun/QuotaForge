@@ -9,7 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import Account, ModelRecord, Provider, Role, Team, UsageRecord
+from ..models import (Account, AppSetting, ModelRecord, Provider, QuotaBlock, QuotaSnapshot,
+                      Role, Task, TaskRun, Team, UsageRecord)
 from ..providers.base import CapabilityUnavailable
 from ..providers.mock import MOCK_MODELS
 from ..providers.registry import PROVIDER_KINDS, build_adapter
@@ -143,9 +144,30 @@ async def delete_provider(provider_id: int, db: AsyncSession = Depends(get_db)):
     p = await db.get(Provider, provider_id)
     if p is None:
         raise HTTPException(status_code=404, detail="平台不存在")
-    if p.is_mock and p.name == "mock":
-        raise HTTPException(status_code=400, detail="默认 Mock 平台不可删除（可用于离线演示与测试）")
     accounts = (await db.execute(select(Account).where(Account.provider_id == provider_id))).scalars().all()
+    if p.is_mock and p.kind == "mock" and p.name == "mock":
+        models = (await db.scalars(select(ModelRecord).where(ModelRecord.provider_id == p.id))).all()
+        aids = [a.id for a in accounts]
+        mids = [m.id for m in models]
+        if (any(a.external_id != "mock-default" or a.credential_ref for a in accounts)
+                or any(m.source != "builtin" for m in models)):
+            raise HTTPException(409, "演示平台含自定义账号或模型，请先检查配置")
+        dependencies = (
+            (Role, (Role.provider_id == p.id) | Role.account_id.in_(aids) | Role.model_id.in_(mids)),
+            (Task, Task.assigned_account_id.in_(aids) | Task.assigned_model_id.in_(mids)),
+            (TaskRun, TaskRun.account_id.in_(aids) | TaskRun.model_id.in_(mids)),
+            (UsageRecord, (UsageRecord.provider_id == p.id) | UsageRecord.account_id.in_(aids)
+             | UsageRecord.model_id.in_(mids)),
+            (QuotaBlock, QuotaBlock.account_id.in_(aids)),
+            (QuotaSnapshot, (QuotaSnapshot.provider_id == p.id) | QuotaSnapshot.account_id.in_(aids)),
+        )
+        for table, condition in dependencies:
+            if await db.scalar(select(table.id).where(condition).limit(1)) is not None:
+                raise HTTPException(409, "演示平台仍有角色、任务或用量记录，已保留原数据")
+        await db.merge(AppSetting(key="mock_seed_removed", value=True))
+        for row in [*accounts, *models]:
+            await db.delete(row)
+        await db.flush()
     secrets = SecretStore()
     for acc in accounts:
         secrets.delete_secret(acc.credential_ref)

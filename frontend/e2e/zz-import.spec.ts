@@ -34,7 +34,38 @@ test('工作台与全局项目入口共享弹窗，导入后保留选中仓库',
     await expect(left).toContainText(path.basename(cwd))
     await page.locator('a[href="/' + route + '"]').first().click()
     await expect(page).toHaveURL(new RegExp('/' + route))
+    if (route === 'tasks') {
+      await expect(page.locator('select[aria-label="按项目筛选"] option:checked')).toContainText(path.basename(cwd))
+    }
   }
+  await page.locator('a[href="/providers"]').first().click()
+  const accounts = page.getByRole('navigation', { name: '账户与用量' })
+  for (const [label, route] of [['余额与重置', 'quota'], ['用量历史', 'usage'], ['账户与模型', 'providers']]) {
+    const tab = accounts.getByRole('link', { name: label })
+    await tab.click()
+    await expect(tab).toHaveAttribute('aria-current', 'page')
+    await expect(page).toHaveURL(new RegExp('/' + route))
+    if (route === 'tasks') {
+      await expect(page.locator('select[aria-label="按项目筛选"] option:checked')).toContainText(path.basename(cwd))
+    }
+  }
+  await page.locator('a[href="/workbench"]').first().click()
+  const stages = page.getByRole('navigation', { name: '项目阶段' })
+  await stages.getByText('计划与设置').click()
+  await page.getByRole('tab', { name: '项目设置' }).click()
+  await expect(page.getByRole('heading', { name: '项目规则' })).toBeVisible()
+  await expect(page.getByText(cwd, { exact: true }).first()).toBeVisible()
+  await stages.getByText('成果与验收').click()
+  await page.getByRole('link', { name: '审批与交付' }).click()
+  await expect(page).toHaveURL(/\/delivery/)
+  await page.getByRole('link', { name: '成果与版本' }).click()
+  await expect(page).toHaveURL(/\/artifacts/)
+  await page.goto('/extensions')
+  await expect(page).toHaveURL(/capabilities.*tab=plugins/)
+  await page.goto('/')
+  await expect(page.getByText('模型用量与额度')).toHaveCount(0)
+  await page.getByRole('button', { name: '继续开发' }).click()
+  await expect(left).toContainText(path.basename(cwd))
   expect(git('rev-parse', 'HEAD')).toBe(head)
   expect(git('status', '--porcelain')).toBe('')
 })

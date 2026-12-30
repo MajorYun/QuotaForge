@@ -105,7 +105,7 @@ export function CommandPalette() {
       ['平台与账号', '/providers', Cable, 'provider account 平台 账号 模型'],
       ['统一额度中心', '/quota', Gauge, 'quota credit codex workbuddy 额度 积分 窗口'],
       ['用量与资源', '/usage', Gauge, 'usage quota 用量 额度'],
-      ['扩展中心', '/extensions', Puzzle, 'mcp skills connector extension 扩展 技能 连接器'],
+      ['插件与连接器', '/capabilities?tab=plugins', Puzzle, 'mcp skills connector extension 扩展 技能 连接器'],
       ['能力中心 · 专家管理', '/capabilities?tab=experts', Blocks, 'capability experts skills plugins devtools 能力中心 专家 技能 插件 开发工具'],
       ['能力中心 · 开发工具', '/capabilities?tab=devtools', Blocks, 'capability devtools 开发工具 能力矩阵'],
       ['安全中心', '/security', ShieldCheck, 'security audit trusted source permission 安全 审计 可信来源 权限'],
