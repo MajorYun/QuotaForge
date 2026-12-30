@@ -395,10 +395,15 @@ async fn check_update(app: tauri::AppHandle, install: Option<String>) -> Result<
 }
 
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    let builder = if update_channel() {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
+    };
+    let app = builder
         .manage(BackendState::default())
         .invoke_handler(tauri::generate_handler![reveal_path, startup_enabled, update_channel, check_update])
         .setup(|app| {
