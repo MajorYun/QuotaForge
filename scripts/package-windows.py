@@ -1,0 +1,32 @@
+"""Collect Windows release artifacts after npm run desktop:build."""
+import hashlib
+import json
+import shutil
+import zipfile
+from pathlib import Path
+
+frontend = Path(__file__).resolve().parents[1] / "frontend"
+release = frontend / "src-tauri/target/release"
+output = frontend / "release"
+portable = output / "QuotaForge-win-x64"
+version = json.loads((frontend / "src-tauri/tauri.conf.json").read_text("utf8"))["version"]
+setup = output / f"QuotaForge_{version}_x64-setup.exe"
+archive = output / f"QuotaForge-{version}-win-x64-portable.zip"
+portable.mkdir(parents=True, exist_ok=False)
+shutil.copy2(release / "bundle/nsis" / setup.name, setup)
+shutil.copy2(release / "quotaforge-desktop.exe", portable / "QuotaForge.exe")
+shutil.copy2(release / "quotaforge-backend.exe", portable)
+loader = release / "WebView2Loader.dll"
+if loader.exists():
+    shutil.copy2(loader, portable)
+shutil.copytree(frontend / "dist", portable / "frontend-dist")
+with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+    for file in sorted(portable.rglob("*")):
+        if file.is_file():
+            z.write(file, file.relative_to(output))
+with zipfile.ZipFile(archive) as z:
+    if z.testzip() is not None:
+        raise ValueError("Portable ZIP integrity check failed")
+with (output / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as sums:
+    for file in (setup, archive):
+        sums.write(f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n")

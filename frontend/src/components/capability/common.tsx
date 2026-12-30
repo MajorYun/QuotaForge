@@ -67,7 +67,7 @@ export function SignatureBadge({ state }: { state: string }) {
     <StateBadge
       tone={verified ? 'success' : 'neutral'}
       icon={verified ? ShieldCheck : ShieldQuestion}
-      title={verified ? '签名已核验' : '当前没有扩展签名与校验流水线；未核验不代表安全或已签名'}
+      title={verified ? '签名已核验' : '尚未使用本机信任公钥验证远程 ZIP 签名'}
     >
       {verified ? '签名已核验' : '未核验'}
     </StateBadge>

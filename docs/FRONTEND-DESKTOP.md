@@ -1,5 +1,7 @@
 # QuotaForge 桌面端前端：设计、开发与打包说明
 
+> 2026-12-30 更新见 [Windows 验收记录](WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。
+
 > 分支：`feat/desktop-workbench`（基于现有后端基线提交 `587bb78` 创建；第一阶段只修改 `frontend/`、`docs/screenshots/`、`docs/FRONTEND-DESKTOP.md`、`scripts/seed-demo.mjs`、`scripts/build-sidecar.mjs` 与 `.gitignore`。第二阶段（见 §6.5）在此基础上新增四区工作台、统一额度中心、扩展中心、交付中心，并只新增/修改本人负责的后端接口 `api/terminal.py`、`services/terminal.py`、`api/git_ext.py`、`api/quota.py`、`tests/test_workbench_ext.py`；其余后端文件由并行后端工作流维护。第三阶段（见 §6.6）新增「能力中心」（专家 / Skills / 插件与连接器 / 开发工具）与「安全中心」；随后按用户要求补齐剩余后端接口并完成前端接入（见 §6.7）：托管技能全生命周期、连接器授权与测试、扩展目录与安装、Git 写操作、Python pdb 调试桥、来源版本差异 / 回滚 / 文件清单；并重建桌面便携版使其包含全部页面。）
 
 ---
@@ -227,7 +229,6 @@
 - 视觉 token 沿用「Graphite Forge」：`bg-success-soft / bg-danger-soft / bg-warn-soft / bg-info-soft / bg-violet-soft / bg-accent-soft`、`text-success/danger/warn/info/violet/mock`；嵌入模式两栏 `lg:grid-cols-[300px_minmax(0,1fr)]`。
 - 无障碍：能力中心模块标签与专家详情标签遵循 WAI-ARIA tabs 模式（`role=tablist/tab/tabpanel`、`aria-controls/aria-labelledby`、roving `tabIndex`、`←/→/Home/End` 键盘切换并跟随焦点）；专家表单错误以 `aria-invalid` + `aria-describedby` + `role=alert` 即时提示。
 - **原交接文档 §3 的 19 项缺失能力中已有 6 项由后端实现并完成前端联调**：SKILL.md 原文读取（只读，`/file`）、附件清单（`/attachments`）、操作审批后端策略（`/approvals` 创建 / 列表 / 决策，含 `source.enable` 在 MCP 启用处的强制校验）、来源隔离处置（`/quarantine`）、服务端审计导出（`/events/export`）、MCP 绑定可信来源（`source_id` + `source_state`）；另有 §4 的专家版本快照（`PATCH /api/experts` 写 `RoleVersion`）也已实现并接入。
-- **仍未实现、前端只显示禁用态与提示的能力**：写入 SKILL.md、技能安装 / 导入 / 导出 / 更新 / 回滚 / 卸载、技能启用范围写入（`PUT /api/skills/{key}/scope`）、专家-技能绑定写入、更新差异对比、连接器授权 / 连接测试 / 工具查询、扩展安装与目录、Git 写操作、调试器、来源版本回滚、来源文件清单、专家团队分工编辑。
 
 ### 6.6.5 第三阶段验证记录
 

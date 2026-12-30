@@ -58,7 +58,7 @@ async def run_git(args: list[str], cwd: str, check: bool = True, timeout: float 
     err = (err_b or b"").decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args[:4])} 失败: {clip(err or out, 600)}")
-    return proc.returncode or 0, out.strip(), err.strip()
+    return proc.returncode or 0, out if "-z" in args else out.strip(), err.strip()
 
 
 async def is_git_repo(path: str | Path) -> bool:
@@ -185,10 +185,8 @@ async def commit_all(cwd: str, message: str) -> str | None:
 
 
 async def changed_files(cwd: str, base_commit: str) -> list[str]:
-    code, out, _ = await run_git(["diff", "--name-only", base_commit], cwd=cwd, check=False)
-    if code != 0:
-        return []
-    return [line.strip().replace("\\", "/") for line in out.splitlines() if line.strip()]
+    _, out, _ = await run_git(["diff", "--no-renames", "--name-only", "-z", base_commit], cwd=cwd)
+    return [name for name in out.split("\0") if name]
 
 
 async def untracked_files(cwd: str) -> list[str]:
@@ -228,10 +226,10 @@ async def diff_stat(cwd: str, base_commit: str) -> dict:
 async def revert_paths(cwd: str, base_commit: str, paths: list[str]) -> None:
     """Restore out-of-scope paths to their state at base_commit, then commit the revert."""
     for rel in paths:
-        code, _, _ = await run_git(["checkout", base_commit, "--", rel], cwd=cwd, check=False)
+        code, _, _ = await run_git(["--literal-pathspecs", "checkout", base_commit, "--", rel], cwd=cwd, check=False)
         if code != 0:
             # Path did not exist at base_commit → remove it from index and disk.
-            await run_git(["rm", "-f", "--ignore-unmatch", "--cached", "--", rel], cwd=cwd, check=False)
+            await run_git(["--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--cached", "--", rel], cwd=cwd, check=False)
             target = Path(cwd) / rel
             try:
                 if target.is_dir():

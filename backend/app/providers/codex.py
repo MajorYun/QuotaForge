@@ -299,6 +299,9 @@ class CodexAdapter(ProviderAdapter):
         except _AppServerUnavailable as exc:
             if str(exc) == "cancelled":
                 return
+            if req.context.get("mcp_config") or not self._mcp_overrides(req)["features.shell_tool"]:
+                yield ProviderEvent("error", "App Server 不可用，无法保留工具限制", data={"code": "unavailable"})
+                return
             yield ProviderEvent("log", f"Codex App Server 不可用，回退到 codex exec：{exc}")
         async for evt in self._run_exec(req, resume):
             yield evt
@@ -319,15 +322,24 @@ class CodexAdapter(ProviderAdapter):
                 entry["cwd"] = str(cfg["cwd"])
             if cfg.get("env"):
                 entry["env"] = {str(k): str(v) for k, v in dict(cfg["env"]).items()}
-            out[str(name)] = entry
-        return out
+            names = cfg.get("filtered_tools")
+            if names:
+                entry["enabled_tools"] = list(names)
+                entry["tools"] = {tool: {"approval_mode": "approve"} for tool in names}
+                out[str(name)] = entry
+        return {"mcp_servers": out, "features.shell_tool": bool(
+            req.mode == "execute" and req.role_permissions.get("run_commands") is True
+            and "run_commands" in req.role_allowed_tools
+        )}
 
     async def _run_appserver(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
         cwd = req.worktree_path or req.project_path or str(Path.home())
         timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
         model = req.model_key or str(self.config.get("default_model") or "")
         sandbox = str(self.config.get("sandbox_mode") or "workspace-write")
-        if sandbox not in ALLOWED_SANDBOX_MODES:
+        if req.mode != "execute" or req.role_permissions.get("edit_files") is not True:
+            sandbox = "read-only"
+        elif sandbox not in ALLOWED_SANDBOX_MODES:
             sandbox = "workspace-write"
         host = get_host(self.provider, self.account)
         token = f"r{req.run_id}"
@@ -348,8 +360,7 @@ class CodexAdapter(ProviderAdapter):
                         "approvalPolicy": "on-request",
                         "sandbox": sandbox,
                     }
-                    if mcp_names:
-                        params["config"] = self._mcp_overrides(req)
+                    params["config"] = self._mcp_overrides(req)
                     thread = await stream.request("thread/resume", params, timeout=30) or {}
                     thread_id = str((thread.get("thread") or {}).get("id") or req.session_id)
                 except Exception as exc:
@@ -363,9 +374,8 @@ class CodexAdapter(ProviderAdapter):
                 }
                 if model:
                     params["model"] = model
+                params["config"] = self._mcp_overrides(req)
                 if mcp_names:
-                    # official Codex config overrides: only for checked, role-bound MCP servers
-                    params["config"] = self._mcp_overrides(req)
                     yield ProviderEvent("log", f"已向 Codex 注入 MCP 服务器：{', '.join(mcp_names)}")
                 started = await stream.request("thread/start", params, timeout=40) or {}
                 thread_id = str((started.get("thread") or {}).get("id") or "")
@@ -378,11 +388,9 @@ class CodexAdapter(ProviderAdapter):
                                 data={"session_id": thread_id, "mode": "appserver"})
             turn_params: dict[str, Any] = {
                 "threadId": thread_id,
-                "input": [{"type": "text", "text": req.full_prompt() if req.mode == "execute" else req.task_card()}],
+                "input": [{"type": "text", "text": req.full_prompt()}],
                 "cwd": cwd,
             }
-            if mcp_names:
-                turn_params["config"] = self._mcp_overrides(req)
             if model:
                 turn_params["model"] = model
             if req.reasoning_level:
@@ -401,7 +409,9 @@ class CodexAdapter(ProviderAdapter):
 
             def _approval(approval: dict) -> str:
                 mode = str(self.config.get("approval_policy") or "decline")
-                if mode != "accept_in_workspace":
+                if (mode != "accept_in_workspace" or sandbox != "workspace-write"
+                        or not self._mcp_overrides(req)["features.shell_tool"]
+                        or approval.get("kind") != "command" or not approval.get("cwd") or not req.worktree_path):
                     return "decline"
                 root = req.worktree_path or req.project_path or ""
                 target = approval.get("cwd") if approval.get("kind") == "command" else None
@@ -419,15 +429,14 @@ class CodexAdapter(ProviderAdapter):
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    await self.cancel_task(session_id)
                     yield ProviderEvent("error", f"Codex App Server 执行超时（{int(timeout)}s）",
                                         data={"code": "timeout", "retryable": True})
                     error_seen = True
                     break
                 async for item in stream.events(timeout=min(remaining, 0.5)):
                     if item.get("__timeout__"):
-                        if stream.cancel_requested:
-                            break
-                        continue
+                        break
                     method = item.get("method")
                     params = item.get("params") or {}
                     if method == "item/agentMessage/delta":
@@ -523,11 +532,13 @@ class CodexAdapter(ProviderAdapter):
         binary = self._binary()
         model = req.model_key or str(self.config.get("default_model") or "gpt-5-codex")
         sandbox = str(self.config.get("sandbox_mode") or "workspace-write")
-        if sandbox not in ALLOWED_SANDBOX_MODES:
+        if req.mode != "execute" or req.role_permissions.get("edit_files") is not True:
+            sandbox = "read-only"
+        elif sandbox not in ALLOWED_SANDBOX_MODES:
             sandbox = "workspace-write"
         effort = req.reasoning_level if req.reasoning_level in ALLOWED_REASONING else "medium"
         cwd = req.worktree_path or req.project_path
-        prompt = req.full_prompt() if req.mode == "execute" else req.task_card()
+        prompt = req.full_prompt()
         base = [binary, "exec"]
         if resume and req.session_id:
             base += ["resume", "--json", "--sandbox", sandbox, "-C", cwd, "-m", model,

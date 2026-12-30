@@ -1,5 +1,7 @@
 # QuotaForge 架构说明
 
+> 2026-12-30 更新见 [Windows 验收记录](docs/WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。
+
 ## 1. 设计目标与约束
 
 QuotaForge 是一个**本地优先的模块化单体**应用：

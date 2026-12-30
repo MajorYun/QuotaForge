@@ -1,5 +1,7 @@
 # 后端交接：能力中心与安全中心（后端已审查并统一实现）
 
+> 2026-12-30 更新见 [Windows 验收记录](WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。
+
 > 状态：**已由后端工作流审查、统一实现并回归（2026-12-30）**。本文档保留为交接记录：前端草稿契约已全部由后端接管，新增的审批/门禁/导出/技能文件读取见 `docs/API.md` §6.3–§6.4 与 `backend/tests/test_security_policy.py`。文末 §4 的待统一项已逐条标注处理结果；仍标「未实现」的接口是后续工作，不是本阶段阻塞项。
 >
 > 约束：以下文件**未回滚、未覆盖**任何并行后端工作流（MCP 服务器 `api/extensions.py` / `services/mcp_*.py`、`providers/base.py`、`providers/codex.py`、`services/engine.py` 等）的成果。工作区中并行工作流与本人改动在 `backend/app/main.py`、`backend/app/models.py` 两个文件中**混写**，审查时请按下面的“文件归属”逐段核对。

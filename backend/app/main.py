@@ -10,6 +10,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.datastructures import Headers
 
 from .api import capability, devtools_ext, extensions, git_ext, projects, providers, quota, security, tasks, teams, terminal, usage, ws
 from .config import get_settings
@@ -75,15 +77,36 @@ async def lifespan(app: FastAPI):
         await dispose_engine()
 
 
+class BrowserOriginGuard:
+    def __init__(self, app, origins):
+        self.app = app
+        self.origins = origins
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            origin = Headers(scope=scope).get("origin")
+            if origin is not None and origin not in self.origins:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await JSONResponse({"detail": "浏览器来源未授权"}, status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title="QuotaForge", version=settings.version,
                   description="本地优先的多账号、多模型 AI 团队协作与开发调度平台",
                   lifespan=lifespan)
 
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    origins.extend(f"http://{host}:{settings.port}" for host in ("127.0.0.1", "localhost"))
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", settings.host])
+    app.add_middleware(BrowserOriginGuard, origins=origins)
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_origins=origins,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

@@ -134,7 +134,7 @@ class _RpcProcess:
         self._server_request_handler = handler
 
     async def start(self) -> None:
-        self.proc = await spawn_cli(self.argv, cwd=self.cwd, env=self.env)
+        self.proc = await spawn_cli(self.argv, cwd=self.cwd, env=self.env, rpc=True)
         self._read_task = asyncio.create_task(self._read_loop())
         self._stderr_task = asyncio.create_task(self._stderr_loop())
 

@@ -114,7 +114,7 @@ export interface Role {
   model_name: string | null
   reasoning_level: string
   allowed_tools: string[]
-  permissions: Record<string, boolean | string | number>
+  permissions: Record<string, boolean | string | number | string[]>
   budget_limit: number | null
   max_concurrency: number
   is_builtin: boolean
@@ -1344,6 +1344,7 @@ export interface Connector {
   auth_mode: string
   status: string
   authorized: boolean
+  oauth_available?: boolean
   needs_base_url: boolean
   base_url: string
   has_secret: boolean

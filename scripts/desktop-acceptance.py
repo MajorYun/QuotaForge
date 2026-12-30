@@ -2,9 +2,7 @@
 
 Run from the repository root with the project .venv Python (requires Pillow and Playwright):
     .venv/Scripts/python.exe scripts/desktop-acceptance.py
-This host deliberately passes WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--no-sandbox because the
-sandboxed automation environment cannot start WebView2's own sandbox. Normal desktop use does not
-need that variable; it is never written into the app configuration.
+Uses a fresh WebView2 profile and refuses occupied ports.
 """
 from __future__ import annotations
 
@@ -12,7 +10,9 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
-import shutil
+import socket
+import tempfile
+import atexit
 import subprocess
 import sys
 import time
@@ -21,45 +21,39 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "frontend" / "release" / "QuotaForge-win-x64"
-EXE = RELEASE / "QuotaForge.exe"
+EXE = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else RELEASE / "QuotaForge.exe"
+RELEASE = EXE.parent
 NODE_PROBE = ROOT / "frontend" / "scripts" / "cdp-probe.mjs"
-SHOT = ROOT / "docs" / "screenshots" / "desktop-window.png"
+(ROOT / ".tmp").mkdir(exist_ok=True)
+run_dir = Path(tempfile.mkdtemp(prefix="desktop-", dir=ROOT / ".tmp"))
+SHOT = run_dir / "desktop-window.png"
 
 if not EXE.is_file():
     raise SystemExit(f"portable build not found at {EXE}")
 
-# Clean previous app processes.
-for image in ("QuotaForge.exe", "quotaforge-desktop.exe", "quotaforge-backend.exe"):
-    subprocess.run(["taskkill", "/IM", image, "/T", "/F"], capture_output=True)
-time.sleep(1)
+for port in (8765, 9222):
+    with socket.socket() as check:
+        check.bind(("127.0.0.1", port))
 
-wv_dir = Path("C:/qf-wv-final")
-if wv_dir.exists():
-    shutil.rmtree(wv_dir, ignore_errors=True)
-
-log_file = Path(os.environ.get("TEMP", "C:/Windows/Temp")) / "QuotaForge" / "desktop.log"
-if log_file.exists():
-    try:
-        log_file.unlink()
-    except OSError:
-        pass
-
+log_file = run_dir / "QuotaForge" / "desktop.log"
 env = os.environ.copy()
 env.update(
     {
-        "QF_DATA_DIR": "C:/qf-final-data",
-        "QF_WORKSPACE_DIR": "C:/qf-final-ws",
+        "QF_DATA_DIR": str(run_dir / "data"),
+        "QF_WORKSPACE_DIR": str(run_dir / "workspace"),
         "QF_SECRET_BACKEND": "vault",
         "QF_MOCK_STEP_DELAY": "0.02",
-        "WEBVIEW2_USER_DATA_FOLDER": "C:/qf-wv-final",
-        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--no-sandbox --remote-debugging-port=9222",
+        "WEBVIEW2_USER_DATA_FOLDER": str(run_dir / "webview"),
+        "TEMP": str(run_dir),
+        "TMP": str(run_dir),
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": "--remote-debugging-port=9222",
         "QF_DIALOG_HELPER": str(ROOT / "scripts" / "desktop-dialog-helper.py"),
         "QF_PYTHON": sys.executable,
     }
 )
 
-out = open("C:/qf-build/accept-out.log", "wb")
-err = open("C:/qf-build/accept-err.log", "wb")
+out = open(run_dir / "out.log", "wb")
+err = open(run_dir / "err.log", "wb")
 app = subprocess.Popen(
     [str(EXE)],
     cwd=str(RELEASE),
@@ -69,7 +63,16 @@ app = subprocess.Popen(
     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
 )
 pid = app.pid
-print(f"[accept] launched portable app pid={pid}")
+
+
+@atexit.register
+def stop_test_instance():
+    if app.poll() is None:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+
+
+
+print(f"[accept] launched desktop app pid={pid}")
 
 # 1) backend sidecar comes up automatically on loopback
 health = None
@@ -148,6 +151,7 @@ if NODE_PROBE.is_file():
     probe = subprocess.run(
         ["node", "scripts/cdp-probe.mjs", str(pid)],
         cwd=str(ROOT / "frontend"),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -164,6 +168,7 @@ else:
 # 4) native window controls
 user32.ShowWindow(hwnd, 3)
 time.sleep(0.8)
+controls_ok = bool(user32.IsZoomed(hwnd))
 print(f"[accept] maximize -> zoomed={bool(user32.IsZoomed(hwnd))} rect={rect_of(hwnd)}")
 user32.ShowWindow(hwnd, 9)
 time.sleep(0.6)
@@ -175,22 +180,21 @@ r2 = rect_of(hwnd)
 print(f"[accept] resize 1280x760 -> actual=({r2[2]-r2[0]}x{r2[3]-r2[1]})")
 user32.ShowWindow(hwnd, 6)
 time.sleep(0.6)
+controls_ok &= bool(user32.IsIconic(hwnd))
 print(f"[accept] minimize -> iconic={bool(user32.IsIconic(hwnd))}")
 user32.ShowWindow(hwnd, 9)
 time.sleep(0.6)
+controls_ok &= bool(user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd))
 print(f"[accept] restore from minimize -> visible={bool(user32.IsWindowVisible(hwnd))} iconic={bool(user32.IsIconic(hwnd))}")
 
 # 5) close via WM_CLOSE; app + sidecar + webview must all exit
 user32.PostMessageW(hwnd, 0x0010, 0, 0)
-closed_cleanly = False
-for _ in range(24):
-    time.sleep(0.5)
-    listing = subprocess.run(["tasklist"], capture_output=True, text=True, errors="ignore").stdout.lower()
-    leftover = [name for name in ("quotaforge.exe", "quotaforge-desktop.exe", "quotaforge-backend.exe", "msedgewebview2.exe") if name in listing]
-    if not leftover:
-        closed_cleanly = True
-        break
-print(f"[accept] after close leftover processes={leftover if not closed_cleanly else []} clean={closed_cleanly}")
+try:
+    app.wait(timeout=12)
+except subprocess.TimeoutExpired:
+    pass
+closed_cleanly = app.poll() == 0
+print(f"[accept] desktop exit={app.poll()}")
 
 port_closed = False
 for _ in range(10):
@@ -206,7 +210,8 @@ if log_file.is_file():
     print("[accept] desktop.log tail:")
     print("\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]))
 
-if not (closed_cleanly and port_closed):
+graceful = log_file.is_file() and "sidecar graceful shutdown" in log_file.read_text(encoding="utf-8", errors="replace")
+if not (graceful and controls_ok and closed_cleanly and port_closed and NODE_PROBE.is_file() and probe.returncode == 0):
     print("[accept] RESULT: FAIL")
     sys.exit(2)
 print("[accept] RESULT: PASS")

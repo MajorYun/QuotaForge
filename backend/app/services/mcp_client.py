@@ -1,22 +1,10 @@
-"""Minimal MCP stdio client (newline-delimited JSON-RPC 2.0) plus the launch wrapper.
-
-Two modes:
-
-* ``python -m app.services.mcp_client --server <name>`` — used when Codex (or another
-  MCP-capable client) launches the server we registered: reads the server row from the
-  local database, resolves its environment from the encrypted store and execs the real
-  server command with stdio passed through untouched.
-* ``McpClientError`` / ``StdioSession`` — the in-process probe used by an explicit
-  "连接检查": spawn the process, ``initialize`` → ``notifications/initialized`` →
-  ``tools/list``, then close. A failure is always reported, never assumed away.
-"""
+"""Minimal MCP stdio JSON-RPC client for probes and run-bound tool calls."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 import shutil
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -32,37 +20,6 @@ class McpClientError(RuntimeError):
     def __init__(self, message: str, code: str = "mcp_client_error") -> None:
         super().__init__(message)
         self.code = code
-
-
-def _safe_quote(value: str) -> str:
-    """TOML literal string when possible (keeps Windows backslashes readable)."""
-    if "'" not in value and "\n" not in value and "\r" not in value:
-        return f"'{value}'"
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
-
-
-def codex_override(name: str, row: Any) -> list[str]:
-    """``-c`` overrides that register one stdio MCP server with the official Codex CLI.
-
-    Secrets are deliberately not passed here (the wrapper reads them from the local
-    encrypted store at launch); only non-secret env vars are included.
-    """
-    from .mcp_service import _resolve_env
-
-    overrides = [
-        f"mcp_servers.{name}.command={_safe_quote(sys.executable)}",
-        f"mcp_servers.{name}.args={_safe_quote('-m')},{_safe_quote('app.services.mcp_client')},"
-        f"{_safe_quote('--server')},{_safe_quote(name)}",
-    ]
-    if row.cwd:
-        overrides.append(f"mcp_servers.{name}.cwd={_safe_quote(row.cwd)}")
-    cfg = (row.config or {}).get("env") or {}
-    for key, raw in cfg.items():
-        ref = str(raw)
-        if ":" in ref and ref.split(":", 1)[0] in ("vault", "keyring", "auto"):
-            continue  # secret: resolved at launch by the wrapper
-        overrides.append(f"mcp_servers.{name}.env.{key}={_safe_quote(ref)}")
-    return overrides
 
 
 class StdioSession:
@@ -242,117 +199,3 @@ class StdioSession:
         for task in (self._reader, self._stderr_reader):
             if task is not None and not task.done():
                 task.cancel()
-
-
-# ---------------------------------------------------------------------------
-# launcher wrapper: python -m app.services.mcp_client --server <name> | -- --cmd ...
-# ---------------------------------------------------------------------------
-def _load_server(name: str):
-    """Read one server row from the local database (sync, before exec)."""
-    from ..config import get_settings
-
-    settings = get_settings()
-    db_path = Path(settings.data_dir) / "quotaforge.db"
-    if not db_path.exists():
-        return None
-    import sqlite3
-
-    con = sqlite3.connect(str(db_path))
-    try:
-        row = con.execute(
-            "SELECT name, command, args, cwd, config FROM mcp_servers WHERE name = ?", (name,)
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        con.close()
-    if row is None:
-        return None
-    import json
-
-    try:
-        command = json.loads(row[1]) if row[1] else []
-        args = json.loads(row[2]) if row[2] else []
-        cfg = json.loads(row[4]) if row[4] else {}
-    except ValueError:
-        return None
-    return {"name": row[0], "command": command, "args": args, "cwd": row[3] or "", "config": cfg}
-
-
-def _main(argv: list[str]) -> int:
-    """Codex launches this module; exec the registered server with stdio untouched."""
-    from .mcp_service import _resolve_env
-
-    if len(argv) >= 2 and argv[0] == "--server":
-        name = argv[1]
-        row = _load_server(name)
-        if row is None:
-            sys.stderr.write(f"[quotaforge-mcp] 未找到服务器配置：{name}\n")
-            return 2
-        command = [*row["command"], *row["args"]]
-        if not command:
-            sys.stderr.write(f"[quotaforge-mcp] 服务器 {name} 未配置命令\n")
-            return 2
-        env = scrubbed_env(_resolve_env((row["config"] or {}).get("env") or {}))
-        env.setdefault("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
-        if command[0] in ("python", "python3"):
-            command[0] = sys.executable
-        cwd = row["cwd"] or str(Path.home())
-        exe = command[0]
-        if Path(exe).exists() is False and shutil.which(exe) is None:
-            sys.stderr.write(f"[quotaforge-mcp] 找不到可执行文件：{exe}\n")
-            return 127
-        try:
-            os.chdir(cwd)
-        except OSError:
-            pass
-        try:
-            if os.name == "nt":
-                # os.execv on Windows detaches handles badly; run as a passthrough child.
-                import subprocess
-
-                return subprocess.call(command, cwd=cwd, env=env)
-            os.chdir(cwd)
-            os.execvpe(exe, command, env)
-        except Exception as exc:  # pragma: no cover - environment specific
-            sys.stderr.write(f"[quotaforge-mcp] 启动失败：{exc}\n")
-            return 1
-        return 0
-    if argv and argv[0] == "--server-literal":
-        # inline probe: --server-literal [--cwd <dir>] -- <command...> (already resolved env inherited)
-        rest = argv[1:]
-        cwd = ""
-        command: list[str] = []
-        i = 0
-        while i < len(rest):
-            if rest[i] == "--cwd" and i + 1 < len(rest):
-                cwd = rest[i + 1]
-                i += 2
-                continue
-            if rest[i] == "--":
-                command = rest[i + 1:]
-                break
-            i += 1
-        if not command:
-            sys.stderr.write("[quotaforge-mcp] 缺少启动命令\n")
-            return 2
-        if command[0] in ("python", "python3"):
-            command[0] = sys.executable
-        target = cwd if cwd and Path(cwd).is_dir() else None
-        try:
-            if os.name == "nt":
-                import subprocess
-
-                return subprocess.call(command, cwd=target)
-            if target:
-                os.chdir(target)
-            os.execvp(command[0], command)
-        except Exception as exc:  # pragma: no cover - environment specific
-            sys.stderr.write(f"[quotaforge-mcp] 启动失败：{exc}\n")
-            return 1
-    sys.stderr.write("usage: python -m app.services.mcp_client --server <name> | --mode inline --cwd <dir> -- <command...>\n")
-    return 2
-
-
-if __name__ == "__main__":  # pragma: no cover - process entry
-    raise SystemExit(_main(sys.argv[1:]))

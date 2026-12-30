@@ -44,11 +44,13 @@ from .base import (
 )
 from .cli_common import (
     cancel_registered,
+    kill_process_tree,
     classify_cli_error,
     register_process,
     spawn_cli,
     stream_cli_lines,
     unregister_process,
+    was_cancelled,
 )
 
 ALLOWED_PERMISSION_MODES = {"default", "acceptEdits", "auto", "dontAsk", "plan"}
@@ -183,7 +185,25 @@ class WorkBuddyAdapter(ProviderAdapter):
                                     "WorkBuddy CLI 不提供实时积分余额查询；可在官方控制台查看并手动补录")
 
     def _binary(self) -> str:
-        return str(self.config.get("cli_path") or "codebuddy")
+        binary = str(self.config.get("cli_path") or "codebuddy")
+        if binary == "codebuddy" and not shutil.which(binary):
+            versions = Path.home() / ".workbuddy" / "binaries" / "node" / "versions"
+            candidates = list(versions.glob("*/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy"))
+            if candidates:
+                return str(max(candidates, key=lambda p: p.stat().st_mtime))
+        return binary
+
+    def _command(self) -> list[str]:
+        binary = self._binary()
+        path = Path(shutil.which(binary) or binary)
+        if path.name.lower() == "codebuddy.cmd":
+            script = path.parent / "node_modules/@tencent-ai/codebuddy-code/bin/codebuddy"
+            if script.is_file():
+                path = script
+        if path.name == "codebuddy" and path.parent.name == "bin" and path.parent.parent.name == "codebuddy-code":
+            node = path.parents[4] / "node.exe"
+            return [str(node) if node.is_file() else "node", str(path)]
+        return ["node", binary] if binary.lower().endswith(".mjs") else [binary]
 
     def _env(self) -> dict[str, str]:
         return scrubbed_env()
@@ -194,23 +214,25 @@ class WorkBuddyAdapter(ProviderAdapter):
         except (FileNotFoundError, OSError) as exc:
             return None, str(exc)
         lines: list[str] = []
+        errors: list[str] = []
 
         async def _read() -> None:
-            async for _channel, line in stream_cli_lines(proc):
-                lines.append(line)
+            async for channel, line in stream_cli_lines(proc):
+                (lines if channel == "stdout" else errors).append(line)
 
         try:
             await asyncio.wait_for(_read(), timeout=timeout)
         except asyncio.TimeoutError:
+            await kill_process_tree(proc)
             return None, "timeout"
-        return proc.returncode, "\n".join(lines)[:1500]
+        return proc.returncode, "\n".join(lines or errors)[-64000:]
 
     async def check_connection(self) -> ConnectionResult:
         binary = self._binary()
         if shutil.which(binary) is None and not Path(binary).exists():
             return ConnectionResult(False, "unavailable",
                                     "未找到 codebuddy CLI。请安装官方 CLI（npm install -g @tencent-ai/codebuddy-code）并完成登录")
-        code, out = await self._run_simple([binary, "--version"])
+        code, out = await self._run_simple([*self._command(), "--version"])
         if code is None or code != 0:
             return ConnectionResult(False, "unavailable", f"无法启动 codebuddy CLI: {out.strip()[:300]}")
         version = out.strip().splitlines()[-1] if out.strip() else "unknown"
@@ -222,7 +244,7 @@ class WorkBuddyAdapter(ProviderAdapter):
         probe_timeout = float(self.config.get("probe_timeout_seconds") or 25)
         try:
             pcode, pout = await self._run_simple(
-                [binary, "-p", "--output-format", "json", "--permission-mode", "default", "ping"],
+                [*self._command(), "-p", "--tools", "", "--strict-mcp-config", "--output-format", "json", "--permission-mode", "default", "ping"],
                 timeout=probe_timeout,
             )
         except Exception as exc:  # noqa: BLE001 - probe must never crash the check
@@ -230,29 +252,35 @@ class WorkBuddyAdapter(ProviderAdapter):
         probe_text = (pout or "").strip()
         if pcode is None and probe_text == "timeout":
             details["probe"] = "timeout"
-            return ConnectionResult(True, "unknown",
+            return ConnectionResult(False, "unknown",
                                     f"codebuddy CLI 已安装（{version}）；登录探测超时，未验证登录状态。"
                                     "余额与积分请在官方控制台查看后手动补录",
                                     details)
-        if pcode is not None and pcode == 0:
+        err_code = classify_workbuddy_error(probe_text)
+        try:
+            result = json.loads(probe_text)
+        except ValueError:
+            result = None
+        if isinstance(result, list):
+            result = next((item for item in reversed(result)
+                           if isinstance(item, dict) and item.get("type") == "result"), None)
+        if (pcode == 0 and isinstance(result, dict) and not result.get("is_error")
+                and result.get("result") and not result.get("errors")):
             details["login_verified"] = True
             return ConnectionResult(
                 True, "available",
                 f"codebuddy CLI 已安装（{version}）且官方登录可用；积分余额请从官方控制台查看并手动补录",
                 details,
             )
-        err_code = classify_workbuddy_error(probe_text)
         if err_code == "auth_expired":
-            details["probe_detail"] = redact(probe_text)[:300]
             return ConnectionResult(
                 False, "auth_expired",
                 "codebuddy CLI 未登录（官方要求先执行 /login）；请先在本机终端运行 codebuddy 并执行 /login 完成授权",
                 details,
             )
-        details["probe_detail"] = redact(probe_text)[:300]
         return ConnectionResult(
             False, "error",
-            f"codebuddy CLI 登录探测失败（退出码 {pcode}）：{redact(probe_text)[:200]}",
+            f"codebuddy CLI 未返回成功结果（退出码 {pcode}，{err_code}）",
             details,
         )
 
@@ -266,12 +294,17 @@ class WorkBuddyAdapter(ProviderAdapter):
         return self._run(request, resume=True)
 
     def _build_argv(self, req: TaskRequest, resume: bool) -> list[str]:
-        binary = self._binary()
         model = req.model_key or str(self.config.get("default_model") or "")
         perm = str(self.config.get("permission_mode") or "auto")
         if perm not in ALLOWED_PERMISSION_MODES:
             perm = "auto"
-        argv = [binary, "-p", "--output-format", "stream-json"]
+        tools = ["Read", "Glob", "Grep"] if "read_files" in req.role_allowed_tools else []
+        if req.mode == "execute" and req.role_permissions.get("edit_files") is True:
+            tools.extend(["Edit", "Write"])
+        if req.mode == "execute" and req.role_permissions.get("run_commands") is True and "run_commands" in req.role_allowed_tools:
+            tools.append("Bash")
+        argv = [*self._command(), "-p", "--output-format", "stream-json", "--strict-mcp-config",
+                "--tools", ",".join(tools)]
         if resume and req.session_id:
             argv += ["-r", req.session_id]
         if model:
@@ -281,11 +314,17 @@ class WorkBuddyAdapter(ProviderAdapter):
         if effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
             argv += ["--effort", effort]
         argv += ["--permission-mode", perm]
-        if req.system_prompt and req.mode == "execute":
+        if req.system_prompt:
             argv += ["--append-system-prompt", req.system_prompt]
-        for extra_dir in (self.config.get("add_dirs") or []):
-            if isinstance(extra_dir, str) and extra_dir.strip():
-                argv += ["--add-dir", extra_dir.strip()]
+        if req.context.get("mcp_config"):
+            servers = {k: {field: v[field] for field in ("command", "args", "cwd", "env")}
+                       for k, v in req.context["mcp_config"].items()}
+            approved = [f"mcp__{key}__{name}" for key, cfg in req.context["mcp_config"].items()
+                        for name in cfg["filtered_tools"]]
+            argv[argv.index("--tools") + 1] = ",".join([*tools, "ToolSearch", "DeferExecuteTool"])
+            argv += ["--settings", json.dumps({"enabledMcpjsonServers": list(servers)}),
+                     "--mcp-config", json.dumps({"mcpServers": servers}),
+                     "--allowedTools", ",".join(approved), "--"]
         argv += [req.task_card()]
         return argv
 
@@ -320,6 +359,8 @@ class WorkBuddyAdapter(ProviderAdapter):
         try:
             async with asyncio.timeout(timeout):
                 async for channel, line in stream_cli_lines(proc):
+                    if was_cancelled(proc):
+                        continue
                     if not line.strip():
                         continue
                     if channel == "stderr":
@@ -354,6 +395,10 @@ class WorkBuddyAdapter(ProviderAdapter):
                                       **(credit_cost or {"credits": None, "has_credits": None})},
                             )
                         else:
+                            if req.context.get("mcp_config") and evt.get("subtype") == "init":
+                                for item in evt.get("mcp_servers") or []:
+                                    if item.get("name") in req.context["mcp_config"]:
+                                        yield ProviderEvent("log", f"MCP {item.get('name')}：{item.get('status')}")
                             yield ProviderEvent("session", message="WorkBuddy 会话已建立",
                                                 data={"session_id": session_id, "subtype": evt.get("subtype")})
                     elif etype == "assistant":
@@ -442,6 +487,9 @@ class WorkBuddyAdapter(ProviderAdapter):
                     else:
                         if cost_info is None:
                             yield ProviderEvent("log", f"WorkBuddy 事件：{etype}", data={"raw_type": etype})
+            if was_cancelled(proc):
+                yield ProviderEvent("log", "WorkBuddy 回合已取消", data={"cancelled": True})
+                return
             if proc.returncode not in (0, None) and not error_seen:
                 tail = "\n".join(stderr_tail[-10:])
                 yield ProviderEvent(
@@ -455,8 +503,6 @@ class WorkBuddyAdapter(ProviderAdapter):
             yield ProviderEvent("error", f"codebuddy CLI 执行超时（{int(timeout)}s）", data={"code": "timeout", "retryable": True})
             error_seen = True
         finally:
-            from .cli_common import kill_process_tree
-
             if proc.returncode is None:
                 await kill_process_tree(proc)
             unregister_process(provisional_sid, proc)

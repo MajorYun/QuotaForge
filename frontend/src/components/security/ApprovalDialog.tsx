@@ -64,6 +64,7 @@ export function ApprovalDialog({
   const availableActions = actions.length > 0 ? actions : FALLBACK_APPROVAL_ACTIONS
   const [action, setAction] = useState(availableActions[0] ?? 'source.enable')
   const [target, setTarget] = useState('')
+  const [taskNumber, setTaskNumber] = useState('')
   const [scope, setScope] = useState('global')
   const [risk, setRisk] = useState('medium')
   const [requestedPermission, setRequestedPermission] = useState('')
@@ -77,7 +78,8 @@ export function ApprovalDialog({
     const meta = APPROVAL_ACTION_META[first]
     setAction(first)
     setTarget('')
-    setScope(currentTaskId !== null ? 'task' : 'global')
+    setTaskNumber(String(currentTaskId ?? ''))
+    setScope('global')
     setRisk(meta?.risk ?? 'medium')
     setRequestedPermission(meta?.defaultPermission ?? '')
     setReason(meta?.defaultReason ?? '')
@@ -87,6 +89,7 @@ export function ApprovalDialog({
 
   const chooseAction = (next: string) => {
     setAction(next)
+    setScope(next === 'tool.run' ? 'task' : 'global')
     const meta = APPROVAL_ACTION_META[next]
     if (meta) {
       setRisk(meta.risk)
@@ -102,6 +105,10 @@ export function ApprovalDialog({
       setError('请填写审批对象（target）：例如来源名称、MCP 服务器名、扩展包名或命令')
       return
     }
+    if (scope === 'task' && !/^[1-9]\d*$/.test(taskNumber)) {
+      setError('请填写任务编号')
+      return
+    }
     if (!availableActions.includes(action)) {
       setError('操作类型不在后端允许的审批动作列表中')
       return
@@ -110,7 +117,7 @@ export function ApprovalDialog({
     onSubmit({
       action,
       target: target.trim(),
-      scope: scope.trim() || 'global',
+      scope: scope === 'task' ? `task:${taskNumber}` : scope,
       risk,
       requested_permission: requestedPermission.trim(),
       reason: reason.trim(),
@@ -191,7 +198,7 @@ export function ApprovalDialog({
             className="input mono mt-1 h-8 text-[12px]"
             value={target}
             onChange={(e) => setTarget(e.target.value)}
-            placeholder="例如 github.com/unknown-dev/mcp-bridge · fake-tools · npm install left-pad"
+            placeholder={action === 'tool.run' ? 'mcp:服务器名:工具名 或 connector:github.repo.get' : '例如 github.com/unknown-dev/mcp-bridge'}
             autoComplete="off"
             aria-invalid={!!error && !target.trim()}
             aria-describedby={error ? 'approval-error' : undefined}
@@ -207,12 +214,14 @@ export function ApprovalDialog({
               生效范围（scope）
             </label>
             <select id="approval-scope" className="select mt-1 h-8 text-[12px]" value={scope} onChange={(e) => setScope(e.target.value)}>
-              {APPROVAL_SCOPES.map((s) => (
+              {APPROVAL_SCOPES.filter((s) => s.key === 'global' || (action === 'tool.run' && s.key === 'task')).map((s) => (
                 <option key={s.key} value={s.key}>
                   {s.label}
                 </option>
               ))}
             </select>
+            {scope === 'task' && <input className="input mt-1" aria-label="任务编号" inputMode="numeric"
+              value={taskNumber} placeholder="任务编号（数字）" onChange={(e) => setTaskNumber(e.target.value.trim())} />}
             <p className="mt-1 text-[11px] text-text-faint">{APPROVAL_SCOPES.find((s) => s.key === scope)?.hint}</p>
           </div>
           <div>

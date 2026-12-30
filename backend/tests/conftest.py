@@ -107,7 +107,7 @@ async def client():
     await engine.start()
     transport = ASGITransport(app=app)
     try:
-        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
             ac.app_engine = engine  # type: ignore[attr-defined]
             yield ac
     finally:

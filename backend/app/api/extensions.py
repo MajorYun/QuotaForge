@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -297,6 +298,25 @@ class ConnectorAuthorizeIn(BaseModel):
 @router.get("/connectors")
 async def connectors_list(db: AsyncSession = Depends(get_db)):
     return await connector_svc.list_connectors(db)
+
+
+class GitHubAppIn(BaseModel):
+    client_id: str = ""
+    client_secret: str = ""
+
+
+@router.post("/connectors/github/oauth/start")
+async def github_oauth_start(payload: GitHubAppIn | None = None):
+    if payload is None:
+        return connector_svc.github_oauth_start()
+    return connector_svc.github_oauth_start(payload.client_id.strip(), payload.client_secret.strip())
+
+
+@router.get("/connectors/github/oauth/callback")
+async def github_oauth_finish(state: str = "", code: str = "", db: AsyncSession = Depends(get_db)):
+    await connector_svc.github_oauth_finish(db, state, code)
+    return PlainTextResponse("GitHub 授权已保存。请返回 QuotaForge 刷新并测试连接。",
+                             headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 @router.post("/connectors/{kind}/authorize")

@@ -95,7 +95,7 @@ def approval_matches(
     if granted_scope not in ("global", scope):
         return False
     expires = getattr(approval, "expires_at", None)
-    if expires is not None and expires < (now or utcnow()):
+    if expires is not None and expires <= (now or utcnow()):
         return False
     return True
 

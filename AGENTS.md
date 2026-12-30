@@ -1,5 +1,7 @@
 # AGENTS.md — QuotaForge 协作指南
 
+> 变更执行权限或工具桥时运行 backend/tests/test_runtime.py。真实账户测试需显式开启 QF_LIVE_TOOLS=1，会消耗额度。详见 [Windows 验收记录](docs/WINDOWS-ACCEPTANCE.md)。
+
 > 面向在本仓库工作的 AI 编码代理（Codex / Claude Code / Cursor / WorkBuddy 等）。
 > 仓库：`MajorYun/QuotaForge`，本地优先的桌面 AI 开发工作台：FastAPI + SQLite + 本地 Git 编排后端，React + Vite + Tauri 2 前端。
 > **本文件只描述流程与约束；准确的接口/命令/状态以当前代码与 `docs/API.md` 为准，改动后请同步更新本文件与文档。**

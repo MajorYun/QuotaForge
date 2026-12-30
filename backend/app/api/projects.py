@@ -554,12 +554,17 @@ async def create_project_task(project_id: int, payload: TaskCreate, db: AsyncSes
         head = await git_ops.rev_parse(project.path, project.base_branch)
     except git_ops.GitError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    deps = list(dict.fromkeys(payload.depends_on))
+    if deps:
+        valid = await db.scalars(select(Task.id).where(Task.project_id == project_id, Task.id.in_(deps)))
+        if set(valid) != set(deps):
+            raise HTTPException(status_code=400, detail="前置任务不存在或不属于当前项目")
     max_order = await db.scalar(select(func.coalesce(func.max(Task.order_index), 0))) or 0
     task = Task(
         project_id=project.id, team_id=project.team_id, title=payload.title.strip(),
         description=payload.description, goal=payload.goal or payload.title,
         acceptance_criteria=fields.get("acceptance_criteria") or [], role_id=role.id,
-        role_hint=role.template_key, depends_on=[], allowed_paths=fields["allowed_paths"],
+        role_hint=role.template_key, depends_on=deps, allowed_paths=fields["allowed_paths"],
         deliverables=fields.get("deliverables") or [], verify_commands=fields.get("verify_commands") or [],
         budget_limit=payload.budget_limit, max_retries=payload.max_retries, status="pending",
         status_detail="手动创建，等待调度", priority=payload.priority, order_index=int(max_order) + 1,

@@ -13,7 +13,14 @@ Installation kinds:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import tempfile
+
+import httpx
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import re
 import shutil
 from pathlib import Path
@@ -90,12 +97,18 @@ def _copy_ext(src: Path, dst: Path) -> list[dict[str, Any]]:
         raise HTTPException(status_code=400, detail=f"扩展目录不存在：{src}")
     files: list[dict[str, Any]] = []
     total = 0
-    _clean(dst)
-    dst.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        raise HTTPException(status_code=409, detail="扩展目录已存在，请先卸载或更换名称")
+    if src.resolve() in dst.resolve().parents:
+        raise HTTPException(status_code=400, detail="源目录不能包含目标目录")
+    dst.mkdir(parents=True)
     for path in sorted(src.rglob("*")):
         rel = path.relative_to(src)
         if any(p in _SKIP or p.startswith(".") for p in rel.parts):
             continue
+        if path.is_symlink() or not path.resolve().is_relative_to(src.resolve()):
+            _clean(dst)
+            raise HTTPException(status_code=400, detail="不允许扩展符号链接")
         if not path.is_file():
             continue
         size = path.stat().st_size
@@ -116,6 +129,38 @@ def _copy_ext(src: Path, dst: Path) -> list[dict[str, Any]]:
 def _clean(path: Path) -> None:
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def verify_archive(data: bytes, checksum: str, signature: str, public_key: str) -> str:
+    if hashlib.sha256(data).hexdigest() != checksum.lower().removeprefix("sha256:"):
+        raise HTTPException(status_code=400, detail="扩展 ZIP 的 SHA-256 校验失败")
+    if not signature and not public_key:
+        return "unknown"
+    try:
+        key = Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key, validate=True))
+        key.verify(base64.b64decode(signature.removeprefix("ed25519:"), validate=True), data)
+    except (ValueError, InvalidSignature):
+        raise HTTPException(status_code=400, detail="需要有效的 Ed25519 签名和本机信任公钥") from None
+    return "verified"
+
+
+async def download_archive(source):
+    url = httpx.URL(source.url)
+    if (url.scheme != "https" or not url.host or url.userinfo or
+            not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", source.checksum, re.I)):
+        raise HTTPException(status_code=400, detail="远程安装需要已审核的 HTTPS ZIP 地址及 SHA-256")
+    data = bytearray()
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes(65536):
+                    data.extend(chunk)
+                    if len(data) > MAX_TOTAL_BYTES:
+                        raise HTTPException(status_code=400, detail="下载超过 5 MB")
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="扩展下载失败，请检查 HTTPS 直链") from None
+    return bytes(data)
 
 
 async def install(
@@ -143,6 +188,8 @@ async def install(
         raise HTTPException(status_code=400, detail=f"不支持的安装类别：{final_kind}（可选：{' / '.join(INSTALL_KINDS)}）")
     slug = re.sub(r"[^a-z0-9._-]+", "-", (name or source.name.split("/")[-1]).lower()).strip("-")[:60] or f"ext-{new_id()[:6]}"
 
+    if slug in (".", "..") or slug.endswith("."):
+        raise HTTPException(status_code=400, detail="扩展名称无效")
     if final_kind == "skill":
         if not local_dir:
             raise HTTPException(status_code=400, detail="安装技能需要提供本机技能目录 local_dir（包含 SKILL.md）")
@@ -195,10 +242,20 @@ async def install(
         return {"installed": True, "kind": "mcp", "record": _record_dict(record), "server": mcp_service.public_server(row)}
 
     # extension / plugin: copy a local folder into the managed extensions directory
-    if not local_dir:
-        raise HTTPException(status_code=400, detail="安装扩展 / 插件需要提供本机扩展目录 local_dir")
     dst = _extensions_root() / slug
-    files = _copy_ext(Path(local_dir), dst)
+    if local_dir:
+        files = _copy_ext(Path(local_dir), dst)
+    else:
+        original = (source.url, source.checksum, source.signature)
+        data = await download_archive(source)
+        await db.refresh(source)
+        _require_installable(source)
+        if original != (source.url, source.checksum, source.signature):
+            raise HTTPException(status_code=409, detail="下载期间来源发生变化，请重新确认")
+        source.signature_state = verify_archive(data, source.checksum, source.signature, get_settings().extension_public_key)
+        with tempfile.TemporaryDirectory() as folder:
+            root = skill_manager._extract_zip_root(data, Path(folder), skill=False)
+            files = _copy_ext(root, dst)
     record = ExtensionInstallRecord(
         name=slug, kind=final_kind, source_id=source.id, source_name=source.name,
         version=source.version or "", status="installed", local_dir=str(dst), files=files,
@@ -250,8 +307,8 @@ async def uninstall(db: AsyncSession, install_id: int) -> dict[str, Any]:
         managed = _extensions_root()
         target = Path(record.local_dir)
         try:
-            target.resolve().relative_to(managed)
-            _clean(target)
+            if target.resolve().parent == managed and not target.is_symlink():
+                _clean(target)
         except ValueError:
             pass
     await db.delete(record)

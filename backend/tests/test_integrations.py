@@ -3,7 +3,6 @@ independent audit via a real HTTP endpoint, and honest CLI provider capabilities
 """
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -229,7 +228,10 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
 
 
 @pytest.mark.asyncio
-async def test_cli_providers_do_not_fabricate_capabilities_or_results(client):
+async def test_cli_providers_do_not_fabricate_capabilities_or_results(client, monkeypatch):
+    # Default test runs must not spend the signed-in user's quota.
+    monkeypatch.setattr("app.providers.workbuddy.WorkBuddyAdapter._binary", lambda self: "missing-codebuddy-test-cli")
+    monkeypatch.setattr("app.providers.codex.CodexAdapter._binary", lambda self: "missing-codex-test-cli")
     providers = {p["kind"]: p for p in (await client.get("/api/providers")).json()["providers"]}
     for kind in ("codex", "workbuddy"):
         p = providers[kind]
@@ -244,13 +246,8 @@ async def test_cli_providers_do_not_fabricate_capabilities_or_results(client):
     r = await client.post(f"/api/providers/{wb['id']}/check")
     assert r.status_code == 200
     body = r.json()
-    if shutil.which("codebuddy") is None:
-        assert body["ok"] is False
-        assert body["status"] == "unavailable"
-        assert "codebuddy" in body["message"] or "未找到" in body["message"]
-    else:
-        assert isinstance(body["ok"], bool)
-        assert body["message"]
+    assert body["ok"] is False and body["status"] == "unavailable"
+    assert "codebuddy" in body["message"] or "未找到" in body["message"]
 
     # Codex declares real App Server capabilities (rate-limit windows + model list)
     cx = providers["codex"]
@@ -259,16 +256,8 @@ async def test_cli_providers_do_not_fabricate_capabilities_or_results(client):
     r = await client.post(f"/api/providers/{cx['id']}/check")
     assert r.status_code == 200
     body = r.json()
-    if shutil.which("codex") is None and not Path(cx["config"].get("cli_path") or "").exists():
-        assert body["ok"] is False
-        assert body["status"] == "unavailable"
-        assert "codex" in body["message"].lower() or "未找到" in body["message"]
-    else:
-        # binary present: ok only if the user is logged in; discovery works regardless
-        assert isinstance(body["ok"], bool)
-        assert body["message"]
-        r = await client.post(f"/api/providers/{cx['id']}/discover-models")
-        assert r.status_code in (200, 400)
+    assert body["ok"] is False and body["status"] == "unavailable"
+    assert "codex" in body["message"].lower() or "未找到" in body["message"]
 
     # creating a codex account with chatgpt_login requires no stored credential
     r = await client.post("/api/accounts", json={
@@ -281,9 +270,8 @@ async def test_cli_providers_do_not_fabricate_capabilities_or_results(client):
     r = await client.post(f"/api/accounts/{acct['id']}/check")
     assert r.status_code == 200
     body = r.json()
-    if shutil.which("codex") is None:
-        assert body["ok"] is False and body["status"] == "unavailable"
-        assert body["account"]["status"] in ("unavailable", "unknown")
+    assert body["ok"] is False and body["status"] == "unavailable"
+    assert body["account"]["status"] in ("unavailable", "unknown")
     # api_key mode requires a credential
     r = await client.post("/api/accounts", json={
         "provider_id": providers["codex"]["id"], "label": "Codex API 账号", "auth_mode": "api_key",

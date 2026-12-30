@@ -27,6 +27,9 @@ export function ConnectorsPanel() {
   const [authTarget, setAuthTarget] = useState<Connector | null>(null)
   const [token, setToken] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
+  const [clientId, setClientId] = useState('')
+  const [clientSecret, setClientSecret] = useState('')
+  const [oauthUrl, setOauthUrl] = useState('')
   const [authError, setAuthError] = useState('')
   const [revokeTarget, setRevokeTarget] = useState<Connector | null>(null)
   const [toolsOpen, setToolsOpen] = useState<string | null>(null)
@@ -152,6 +155,9 @@ export function ConnectorsPanel() {
                         type="button"
                         className="btn btn-xs btn-primary"
                         onClick={() => {
+                          setOauthUrl('')
+                          setClientId('')
+                          setClientSecret('')
                           setAuthTarget(c)
                           setToken('')
                           setBaseUrl(c.base_url || '')
@@ -181,7 +187,7 @@ export function ConnectorsPanel() {
         </ul>
       )}
       <div className="border-t border-border px-3 py-2 text-[11px] leading-relaxed text-text-faint">
-        授权令牌写入本机凭据库（SecretStore，仅回显是否已配置）；连接测试执行真实探测（GitHub / Figma 官方 API、服务地址 HTTP、数据库 TCP 连通性、Playwright 本地探测），失败时不会显示为已连接。工具为声明定义，实际注入任务执行链路仍需集成。
+        授权令牌写入本机凭据库（SecretStore，仅回显是否已配置）；连接测试执行真实探测（GitHub / Figma 官方 API、服务地址 HTTP、数据库 TCP 连通性、Playwright 本地探测），失败时不会显示为已连接。只读工具需绑定 connector:工具名，并为专家开启网络读取。数据库、浏览器、写操作和 Figma 文件列表暂不执行。
       </div>
 
       <Modal
@@ -205,6 +211,36 @@ export function ConnectorsPanel() {
           {authError && (
             <div role="alert" className="rounded-[6px] border border-[color-mix(in_srgb,var(--danger)_32%,transparent)] bg-danger-soft px-3 py-2 text-[12px] text-danger">
               {authError}
+            </div>
+          )}
+          {authTarget?.kind === 'github' && (
+            <div className="space-y-2">
+              {!authTarget.oauth_available && !oauthUrl && <fieldset className="space-y-2">
+                <legend>首次配置 GitHub OAuth 应用</legend>
+                <input className="input" aria-label="Client ID" placeholder="Client ID" autoComplete="off"
+                  value={clientId} onChange={e => setClientId(e.target.value)} />
+                <input className="input" type="password" aria-label="Client Secret" placeholder="Client Secret"
+                  autoComplete="new-password" value={clientSecret} onChange={e => setClientSecret(e.target.value)} />
+                <p className="hint">应用密钥仅保存到本机凭据存储。也可跳过此步骤，直接填写下方访问令牌。</p>
+              </fieldset>}
+              <button type="button" className="btn" onClick={async () => {
+                try {
+                  setOauthUrl((await api.startGitHubOAuth(clientId, clientSecret)).url)
+                  setClientId('')
+                  setClientSecret('')
+                  setAuthError('')
+                  invalidate()
+                }
+                catch (err) { setAuthError(errorMessage(err)) }
+              }}>生成 GitHub 授权链接</button>
+              {oauthUrl && <div>
+                <a href={oauthUrl} target="_blank" rel="noreferrer" className="text-accent">打开 GitHub 完成授权</a>
+                <button type="button" className="btn ml-2" onClick={() => {
+                  setOauthUrl('')
+                  setAuthTarget(null)
+                  invalidate()
+                }}>返回并刷新</button>
+              </div>}
             </div>
           )}
           {authTarget?.needs_base_url && (

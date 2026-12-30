@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 const API = 'http://127.0.0.1:8876'
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
-const pythonExe = path.join(repoRoot, '.venv', 'Scripts', 'python.exe').replace(/\\/g, '/')
+const pythonExe = (process.env.QF_PYTHON || (process.platform === 'win32' ? path.join(repoRoot, '.venv', 'Scripts', 'python.exe') : 'python')).replace(/\\/g, '/')
 const fakeMcp = path.join(repoRoot, 'backend', 'tests', 'fake_mcp_server.py').replace(/\\/g, '/')
 const stamp = Date.now().toString(36)
 const skillKey = `e2e-demo-${stamp}`
@@ -124,9 +124,10 @@ test.describe('平台扩展能力（技能管理 / 连接器 / 目录 / Git 写 
     let reviewed = sources.find((s) => s.review_state === 'reviewed')
     if (!reviewed) {
       const res = await request.post(`${API}/api/security/sources`, {
-        data: { name: `e2e.local/catalog-${stamp}`, kind: 'mcp', publisher: 'e2e', version: '0.1.0', review_state: 'reviewed', url: 'https://e2e.local/catalog' },
+        data: { name: `e2e.local/catalog-${stamp}`, kind: 'mcp', publisher: 'e2e', version: '0.1.0', review_state: 'pending', url: 'https://e2e.local/catalog' },
       })
-      reviewed = await res.json()
+      const source = await res.json()
+      reviewed = await (await request.post(`${API}/api/security/sources/${source.id}/approve`)).json()
     }
 
     await page.goto('/capabilities?tab=plugins')

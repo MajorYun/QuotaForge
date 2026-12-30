@@ -182,7 +182,7 @@ async def security_overview(db: AsyncSession):
         "recent_events": [_event_dict(e) for e in events],
         "review_states": SOURCE_STATES,
         "honesty": {
-            "signature": "当前没有扩展签名与校验流水线；signature_state 为 unknown 时不代表安全或已签名。",
+            "signature": "远程 ZIP 安装校验 SHA-256；仅 verified 表示已通过本机信任公钥的 Ed25519 签名验证。未核验不代表安全或已签名。",
             "scan": "本地扫描只覆盖可枚举的静态检查，扫描通过不等于绝对安全。",
             "trust_basis": "不以下载量、星标或第三方安全徽章作为可信依据。",
         },
@@ -227,6 +227,21 @@ async def record_source_version(db: AsyncSession, row: TrustedSource, note: str 
             .order_by(TrustedSourceVersion.version.desc())
         )
     ).scalars().first()
+    if last:
+        changed = any(last.snapshot.get(k) != getattr(row, k) for k in (
+            "url", "publisher", "version", "commit", "checksum", "signature", "dependencies", "permissions"
+        ))
+        if changed:
+            row.signature_state = "unknown"
+        if changed and row.review_state in policy.SOURCE_ENABLE_ALLOWED:
+            row.review_state = "pending"
+            row.reviewed_at = None
+        if changed or last.snapshot.get("review_state") != row.review_state:
+            grants = await db.scalars(select(SecurityApproval).where(
+                SecurityApproval.action == "source.enable", SecurityApproval.target == row.name,
+                SecurityApproval.state.in_(["approved", "pending"])))
+            for grant in grants:
+                grant.state = "expired"
     version = (last.version if last is not None else 0) + 1
     db.add(TrustedSourceVersion(source_id=row.id, version=version, note=note[:240], snapshot=source_snapshot(row)))
     return version
@@ -341,7 +356,7 @@ async def rollback_source(db: AsyncSession, source_id: int, to_version: int) -> 
             restored.append(field)
     db.add(SecurityAuditEvent(
         kind="source", severity="warn", actor="user", subject=row.name, action="source.rollback",
-        detail=f"回滚元数据到 v{to_version}（{'、'.join(restored)}）；审核状态与锁定状态保持不变",
+        detail=f"回滚元数据到 v{to_version}（{'、'.join(restored)}）；信任信息变化后需重新审核",
         scope="global", outcome="ok",
     ))
     await record_source_version(db, row, f"回滚到 v{to_version}")
@@ -394,7 +409,9 @@ async def source_local_files(db: AsyncSession, source_id: int) -> dict[str, Any]
 
 async def create_source(payload: SourceCreate, db: AsyncSession):
     state = _require_review_state(payload.review_state)
-    existing = (await db.execute(select(TrustedSource).where(TrustedSource.name == payload.name))).scalar_one_or_none()
+    if state in policy.SOURCE_ENABLE_ALLOWED:
+        raise HTTPException(status_code=400, detail="来源必须先登记再单独审核")
+    existing = (await db.execute(select(TrustedSource).where(TrustedSource.name == payload.name.strip()))).scalar_one_or_none()
     if existing is not None:
         raise HTTPException(status_code=409, detail="同名来源已存在")
     row = TrustedSource(
@@ -424,6 +441,8 @@ async def update_source(source_id: int, payload: SourceUpdate, db: AsyncSession)
     changed: list[str] = []
     if payload.review_state is not None:
         _require_review_state(payload.review_state)
+        if payload.review_state in policy.SOURCE_ENABLE_ALLOWED:
+            raise HTTPException(status_code=400, detail="请通过审核操作批准来源")
         row.review_state = payload.review_state
         changed.append(f"状态→{payload.review_state}")
     if payload.note is not None:

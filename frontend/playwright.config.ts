@@ -11,7 +11,7 @@ const dataDir = path.join(os.tmpdir(), `quotaforge-e2e-data-${runId}`)
 const workspaceDir = path.join(os.tmpdir(), 'quotaforge-e2e-ws')
 const backendPort = 8876
 const frontendPort = 5174
-const pythonExe = `"${path.join(root, '.venv', 'Scripts', 'python.exe')}"`
+const pythonExe = `"${process.env.QF_PYTHON || (process.platform === 'win32' ? path.join(root, '.venv', 'Scripts', 'python.exe') : 'python')}"`
 
 // Every run starts from a brand-new data dir; project folders use unique names inside a shared workspace root.
 fs.mkdirSync(dataDir, { recursive: true })
@@ -27,7 +27,7 @@ export default defineConfig({
   outputDir: path.join(os.tmpdir(), `quotaforge-e2e-results-${runId}`),
   use: {
     baseURL: `http://127.0.0.1:${frontendPort}`,
-    channel: 'msedge',
+    channel: process.platform === 'win32' ? 'msedge' : undefined,
     viewport: { width: 1440, height: 900 },
     locale: 'zh-CN',
     trace: 'retain-on-failure',
@@ -42,6 +42,8 @@ export default defineConfig({
       timeout: 60_000,
       env: {
         ...process.env,
+        QF_PORT: String(backendPort),
+        QF_CORS_ORIGINS: `http://127.0.0.1:${frontendPort}`,
         QF_DATA_DIR: dataDir,
         QF_WORKSPACE_DIR: workspaceDir,
         QF_SECRET_BACKEND: 'vault',

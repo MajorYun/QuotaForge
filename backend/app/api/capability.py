@@ -161,6 +161,21 @@ async def list_experts(
     }
 
 
+def _expert_permissions(values):
+    from ..services.worktree import normalize_allowed
+
+    perms = dict(values or {})
+    if "allowed_paths" in perms:
+        paths = perms["allowed_paths"]
+        if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+            raise HTTPException(status_code=400, detail="工作范围必须是相对路径列表")
+        try:
+            perms["allowed_paths"] = normalize_allowed(paths)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return perms
+
+
 class ExpertCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     title: str = Field(default="", max_length=160)
@@ -213,7 +228,7 @@ async def create_expert(payload: ExpertCreateIn, db: AsyncSession = Depends(get_
     team = await db.get(Team, team_id)
     if team is None:
         raise HTTPException(status_code=404, detail="团队不存在")
-    perms = dict(payload.permissions or {})
+    perms = _expert_permissions(payload.permissions)
     perms.setdefault("category", payload.category)
     role = Role(
         team_id=team.id,
@@ -258,7 +273,7 @@ async def update_expert(expert_id: str, payload: ExpertUpdateIn, db: AsyncSessio
         role.allowed_tools = list(payload.allowed_tools)
     if payload.permissions is not None:
         perms = dict(role.permissions or {})
-        perms.update(payload.permissions)
+        perms.update(_expert_permissions(payload.permissions))
         role.permissions = perms
     role.version = (role.version or 1) + 1
     db.add(RoleVersion(role_id=role.id, version=role.version, snapshot=role_snapshot(role),

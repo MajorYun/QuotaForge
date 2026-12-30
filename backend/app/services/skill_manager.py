@@ -163,7 +163,7 @@ def _copy_tree(src: Path, dst: Path) -> tuple[int, int]:
     return files, total
 
 
-def _extract_zip_root(data: bytes, dest: Path) -> Path:
+def _extract_zip_root(data: bytes, dest: Path, *, skill: bool = True) -> Path:
     """Safely extract a zip into ``dest`` and return the folder containing SKILL.md."""
     if not data:
         raise HTTPException(status_code=400, detail="压缩包为空")
@@ -184,7 +184,7 @@ def _extract_zip_root(data: bytes, dest: Path) -> Path:
         for info in infos:
             name = info.filename.replace("\\", "/")
             parts = [p for p in name.split("/") if p]
-            if not parts or name.startswith("/") or ":" in parts[0] or any(p in ("..", ".") for p in parts):
+            if not parts or name.startswith("/") or ":" in name or any(p in ("..", ".") or p.endswith((" ", ".")) for p in parts):
                 raise HTTPException(status_code=400, detail=f"压缩包包含不安全的路径：{info.filename}")
             if any(p.startswith(".") or p in _HISTORY_SKIP for p in parts):
                 continue
@@ -196,7 +196,7 @@ def _extract_zip_root(data: bytes, dest: Path) -> Path:
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
-    if (dest / "SKILL.md").is_file():
+    if not skill or (dest / "SKILL.md").is_file():
         return dest
     subdirs = [p.parent for p in dest.rglob("SKILL.md") if p.is_file()]
     if len(subdirs) == 1:

@@ -207,6 +207,7 @@ export function CollabPage() {
   })
   const [atBottom, setAtBottom] = useState(true)
   const [collapsed, setCollapsed] = useState<Set<SectionKey>>(() => new Set<SectionKey>(['closed']))
+  const [dependsOnCurrent, setDependsOnCurrent] = useState(false)
   const [composer, setComposer] = useState('')
   const [attachments, setAttachments] = useState<string[]>([])
   const [sending, setSending] = useState(false)
@@ -511,14 +512,12 @@ export function CollabPage() {
     }
     setSending(true)
     try {
-      // Note: the manual task-creation endpoint currently ignores depends_on, so this is an
-      // independent follow-up task that records its source explicitly in the description.
-      // We do not claim a dependency the backend would silently drop.
       const created = await api.createProjectTask(currentTask.project_id, {
         title,
         goal: firstLine || title,
         description,
         role_id: roleId,
+        depends_on: dependsOnCurrent ? [currentTask.id] : [],
         allowed_paths: ROLE_PATHS[key] || ROLE_PATHS.custom,
         deliverables: ROLE_DELIVERABLES[key] || ROLE_DELIVERABLES.custom,
         acceptance_criteria: [],
@@ -533,13 +532,14 @@ export function CollabPage() {
         queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
       ])
       setComposer('')
+      setDependsOnCurrent(false)
       setAttachments([])
       manualClosedRef.current = false
       setSelectedTaskId(created.id)
       toast(
         'success',
         '后续任务已创建',
-        `T-${created.id} 已作为独立任务进入队列，说明中记录了来源 T-${currentTask.id}；手动创建暂不支持设置前置依赖。`,
+        `T-${created.id} 已进入队列，来源 T-${currentTask.id}。`,
       )
     } catch (err) {
       setComposerError(errorMessage(err))
@@ -1043,7 +1043,7 @@ export function CollabPage() {
                       void submitFollowUp()
                     }
                   }}
-                  placeholder={`描述要交给团队的后续任务，将作为独立任务创建并注明来源 T-${currentTask.id}…`}
+                  placeholder={`描述要交给团队的后续任务，来源 T-${currentTask.id}…`}
                   aria-label="后续任务描述"
                   disabled={sending}
                   maxLength={4000}
@@ -1103,7 +1103,7 @@ export function CollabPage() {
                       className="btn btn-sm btn-primary !h-7 !px-2.5"
                       onClick={() => void submitFollowUp()}
                       disabled={sending || !composer.trim()}
-                      title="创建新的独立任务并在说明中注明来源任务（不会向运行中的模型注入消息；手动创建接口暂不支持设置前置依赖）"
+                      title="创建后续任务"
                     >
                       {sending ? <Spinner size={11} /> : <Send size={12} />}
                       创建后续任务
@@ -1113,7 +1113,8 @@ export function CollabPage() {
               </div>
               <div className="mt-1 flex items-center justify-between gap-3 px-1 text-[10.5px] text-text-faint">
                 <span className="truncate">
-                  Enter 创建 · Shift+Enter 换行 · 作为独立任务入队并注明来源 T-{currentTask.id}；既有接口不会把消息注入运行中的模型，手动创建暂不支持前置依赖。
+                  <label><input type="checkbox" checked={dependsOnCurrent} disabled={sending}
+                    onChange={(e) => setDependsOnCurrent(e.target.checked)} /> 等待 T-{currentTask.id} 完成后执行</label> · Enter 创建 · Shift+Enter 换行
                 </span>
                 <span className="mono shrink-0">{composer.length} / 4000</span>
               </div>

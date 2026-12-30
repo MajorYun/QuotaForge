@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 
 const API = 'http://127.0.0.1:8876'
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
-const pythonExe = path.join(repoRoot, '.venv', 'Scripts', 'python.exe').replace(/\\/g, '/')
+const pythonExe = (process.env.QF_PYTHON || (process.platform === 'win32' ? path.join(repoRoot, '.venv', 'Scripts', 'python.exe') : 'python')).replace(/\\/g, '/')
 const fakeMcp = path.join(repoRoot, 'backend', 'tests', 'fake_mcp_server.py').replace(/\\/g, '/')
 
 const stamp = Date.now().toString(36)

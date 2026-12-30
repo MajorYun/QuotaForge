@@ -355,7 +355,7 @@ async def test_source_versions_diff_rollback_and_files(client, tmp_path):
     assert rb.status_code == 200, rb.text
     data = rb.json()
     assert data["publisher"] == "pub-a" and data["version"] == "1.0.0"
-    assert data["review_state"] == "reviewed"  # rollback never changes the review state
+    assert data["review_state"] == "pending"  # changed metadata requires a fresh review
     events = (await client.get("/api/security/events", params={"query": "rollback", "limit": 50})).json()["events"]
     assert any(e["action"] == "source.rollback" for e in events)
 

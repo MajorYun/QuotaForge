@@ -1,3 +1,4 @@
+import { Updates } from '../components/Updates'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
@@ -69,6 +70,19 @@ export function SettingsPage() {
   const settingsQuery = useSettings()
   const updateSettings = useUpdateSettings()
 
+  const [startup, setStartup] = useState<boolean | null>(null)
+  const [notify, setNotify] = useState(() => localStorage.getItem('qf.notify') === 'yes')
+  async function updateStartup(enabled: boolean | null) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      setStartup(await invoke<boolean>('startup_enabled', { enabled }))
+    } catch (err) {
+      if (enabled !== null) toast('error', '开机启动设置失败', errorMessage(err))
+    }
+  }
+  useEffect(() => {
+    if (isDesktop) void updateStartup(null)
+  }, [])
   const [category, setCategory] = useState<CategoryKey>('appearance')
   const [maxParallel, setMaxParallel] = useState('2')
   const [approvalRequired, setApprovalRequired] = useState(true)
@@ -257,17 +271,33 @@ export function SettingsPage() {
                   <div className="panel-head">
                     <div>
                       <h2 className="panel-title">语言</h2>
-                      <p className="mt-0.5 text-[11.5px] text-text-muted">界面语言与后端语言偏好。</p>
+                      <p className="mt-0.5 text-[11.5px] text-text-muted">当前界面语言。</p>
                     </div>
                     <span className="badge bg-bg-elev2 text-text-faint">简体中文</span>
                   </div>
                   <div className="px-4 py-3.5">
+                    {startup !== null && (
+                      <label className="mb-3 block text-xs"><input type="checkbox" checked={startup}
+                        onChange={(e) => void updateStartup(e.target.checked)} /> 登录 Windows 时启动 QuotaForge</label>
+                    )}
+                    {'Notification' in window && (
+                      <label className="mb-3 block text-xs"><input type="checkbox" checked={notify}
+                        onChange={async (e) => {
+                          const on = e.target.checked
+                          if (on && await Notification.requestPermission() !== 'granted') {
+                            toast('info', '系统未授权通知', '请在系统或浏览器中允许通知。')
+                            return
+                          }
+                          localStorage.setItem('qf.notify', on ? 'yes' : 'no')
+                          setNotify(on)
+                        }} /> 后台运行时接收额度提醒</label>
+                    )}
                     <label className="label" htmlFor="settings-language">界面语言</label>
                     <select id="settings-language" className="select max-w-[280px]" value="zh" disabled aria-describedby="language-hint">
                       <option value="zh">简体中文</option>
                     </select>
                     <p id="language-hint" className="hint max-w-[600px]">
-                      English 界面尚未交付，因此这里不提供会产出半中半英界面的切换选项。后端语言偏好保持为 zh；完整英文界面已列入未完成清单，而不是用一个不起作用的开关占位。
+                      当前版本仅提供简体中文界面。
                     </p>
                   </div>
                 </section>
@@ -548,18 +578,7 @@ export function SettingsPage() {
                   </div>
                 </section>
 
-                <section className="panel overflow-hidden">
-                  <div className="panel-head">
-                    <h2 className="panel-title">更新</h2>
-                    <span className="badge bg-bg-elev2 text-text-faint">未接入更新通道</span>
-                  </div>
-                  <div className="space-y-2 px-4 py-3.5 text-[12px] leading-relaxed text-text-muted">
-                    <p>
-                      当前版本 <span className="mono text-text">v{staticInfo.version}</span> 为本地构建版本。自动更新检查与下载通道尚未接入，因此本页不提供会假装检查更新的按钮。
-                    </p>
-                    <p>升级方式：拉取新的构建产物并替换安装目录中的应用；本地数据库与项目文件会保留，迁移会在后端启动时自动执行。</p>
-                  </div>
-                </section>
+                <Updates version={staticInfo.version} />
 
                 <section className="panel overflow-hidden">
                   <div className="panel-head">

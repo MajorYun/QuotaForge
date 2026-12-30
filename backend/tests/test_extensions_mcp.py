@@ -220,7 +220,9 @@ async def test_mcp_config_filters_by_role_allowed_tools(client):
             cfg = mcp_service.codex_mcp_config(conn, role)
             assert [c["name"] for c in cfg] == ["cfg-srv"]
             assert cfg[0]["command"] == sys.executable
-            assert cfg[0]["args"] == ["-m", "app.services.mcp_client", "--server", "cfg-srv"]
+            assert cfg[0]["args"][0] == "-I"
+            assert Path(cfg[0]["args"][1]).name == "bridge_main.py"
+            assert cfg[0]["args"][2:] == ["0", "cfg-srv", "echo"]
             assert cfg[0]["filtered_tools"] == ["echo"]
 
             # a role without mcp: entries gets nothing

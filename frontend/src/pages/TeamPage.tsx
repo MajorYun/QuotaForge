@@ -271,7 +271,7 @@ export function TeamPage() {
         system_prompt: draft.system_prompt,
         reasoning_level: draft.reasoning_level,
         allowed_tools: draft.allowed_tools,
-        permissions: draft.permissions,
+        permissions: { ...currentRole.permissions, ...draft.permissions },
         budget_limit: draft.budget_limit.trim() === '' ? null : Number(draft.budget_limit),
         max_concurrency: concurrency,
         note: draft.note.trim() || '通过 AI 团队面板更新角色配置',

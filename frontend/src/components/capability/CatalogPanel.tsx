@@ -65,7 +65,7 @@ export function CatalogPanel() {
           mcp: { label: mcpLabel.trim(), command: splitWords(mcpCommand), args: splitWords(mcpArgs) },
         })
       }
-      if (!localDir.trim()) throw new Error('该类别需要填写本机目录路径（服务端可读的绝对路径）')
+      if (kind === 'skill' && !localDir.trim()) throw new Error('该类别需要填写本机目录路径（服务端可读的绝对路径）')
       return api.installExtension({
         source: installTarget.name,
         kind,
@@ -285,7 +285,7 @@ export function CatalogPanel() {
             <div className="space-y-3">
               <div>
                 <label className="label" htmlFor="catalog-local-dir">
-                  本机目录（服务端可读的绝对路径） <span className="text-danger">*</span>
+                  本机目录 {kind === 'skill' ? '（必填）' : '（留空下载该来源的 HTTPS ZIP，须登记 SHA-256）'}
                 </label>
                 <input
                   id="catalog-local-dir"

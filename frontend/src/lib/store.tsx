@@ -435,6 +435,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
         if (!message || typeof message.type !== 'string') return
         if (message.type === 'ping') return
+        if (message.type === 'quota_alert' && document.hidden && 'Notification' in window
+          && Notification.permission === 'granted' && localStorage.getItem('qf.notify') === 'yes') {
+          try {
+            new Notification('QuotaForge', { body: '有账户额度偏低或即将重置，请查看额度中心。', tag: 'qf-quota' })
+          } catch { /* Browser notification support varies. Keep processing the quota event. */ }
+        }
         if (message.type === 'hello') {
           const active = message.data?.active_tasks
           if (Array.isArray(active)) setActiveTaskIds(active.map(Number))

@@ -3,7 +3,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{Manager, RunEvent, Url};
@@ -90,7 +90,7 @@ mod winjob {
 
 #[derive(Default)]
 struct BackendState {
-    sidecar: Mutex<Option<CommandChild>>,
+    sidecar: Mutex<Option<(CommandChild, mpsc::Receiver<Option<i32>>)>>,
     dev_process: Mutex<Option<Child>>,
     #[cfg(target_os = "windows")]
     job: Mutex<Option<winjob::Job>>,
@@ -196,6 +196,7 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
         .shell()
         .sidecar("quotaforge-backend")
         .map_err(|e| format!("无法定位内置后端：{e}"))?
+        .args(["--desktop"])
         .env("QF_HOST", BACKEND_HOST)
         .env("QF_PORT", BACKEND_PORT.to_string());
     if let Some(dist) = frontend_dist_dir(app) {
@@ -214,14 +215,21 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
             Some(job) => {
                 let assigned = job.assign_pid(pid);
                 log_line(app, &format!("sidecar assigned to job object: {assigned}"));
-                state.job.lock().unwrap().replace(job);
+                if assigned {
+                    state.job.lock().unwrap().replace(job);
+                }
             }
             None => log_line(app, "could not create job object for sidecar; falling back to taskkill"),
         }
     }
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (exit_tx, exit_rx) = mpsc::channel();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = rx.recv().await {
             match event {
+                CommandEvent::Stdout(line) if String::from_utf8_lossy(&line).trim() == "QF_SIDECAR_READY" => {
+                    let _ = ready_tx.send(());
+                }
                 CommandEvent::Stdout(line) | CommandEvent::Stderr(line) => {
                     append_log(&log_file, &format!("[backend] {}\n", String::from_utf8_lossy(&line)));
                 }
@@ -229,19 +237,26 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
                     append_log(&log_file, &format!("[backend] error: {err}\n"));
                 }
                 CommandEvent::Terminated(payload) => {
+                    let _ = exit_tx.send(payload.code);
                     append_log(&log_file, &format!("[backend] exited: {:?}\n", payload.code));
                 }
                 _ => {}
             }
         }
     });
-    state.sidecar.lock().unwrap().replace(child);
-    Ok(())
+    state.sidecar.lock().unwrap().replace((child, exit_rx));
+    ready_rx.recv_timeout(Duration::from_secs(45)).map_err(|_| "内置后端未确认启动".into())
 }
 
 fn shutdown_backend(app: &tauri::AppHandle, state: &BackendState) {
-    if let Some(child) = state.sidecar.lock().unwrap().take() {
+    if let Some((mut child, exit_rx)) = state.sidecar.lock().unwrap().take() {
         log_line(app, "stopping bundled backend");
+        if child.write(b"shutdown\n").is_ok()
+            && matches!(exit_rx.recv_timeout(Duration::from_secs(7)), Ok(Some(0)))
+        {
+            log_line(app, "sidecar graceful shutdown");
+            return;
+        }
         #[cfg(target_os = "windows")]
         {
             // Primary path: terminate every process in the job (bootloader + extracted Python server).
@@ -253,18 +268,16 @@ fn shutdown_backend(app: &tauri::AppHandle, state: &BackendState) {
                 None => false,
             };
             log_line(app, &format!("sidecar job terminated: {killed_job}"));
-            let _ = child.kill();
-            // Safety net for the rare case where the bootloader spawned its child before job
-            // assignment completed: sweep any remaining sidecar process with the same image name.
-            // This branch only runs when this app instance actually started the sidecar itself.
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = Command::new("taskkill")
-                .args(["/IM", "quotaforge-backend.exe", "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if !killed_job {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &child.pid().to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -319,19 +332,103 @@ fn reveal_path(path: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn startup_enabled(enabled: Option<bool>) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use winreg::{enums::*, RegKey};
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", KEY_READ | KEY_SET_VALUE)
+            .map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = format!("\"{}\"", exe.display());
+        let current: String = key.get_value("QuotaForge").unwrap_or_default();
+        match enabled {
+            Some(true) if !current.is_empty() && current != command => return Err("已有其他 QuotaForge 启动项".into()),
+            Some(true) => key.set_value("QuotaForge", &command).map_err(|e| e.to_string())?,
+            Some(false) if current == command => key.delete_value("QuotaForge").map_err(|e| e.to_string())?,
+            _ => return Ok(current == command),
+        }
+        Ok(enabled == Some(true))
+    }
+    #[cfg(not(windows))]
+    Err("仅支持 Windows".into())
+}
+
+const UPDATE_KEY: Option<&str> = option_env!("QF_UPDATER_PUBLIC_KEY");
+const UPDATE_FEED: &str = "https://github.com/MajorYun/QuotaForge/releases/latest/download/latest.json";
+
+#[tauri::command]
+fn update_channel() -> bool {
+    cfg!(windows) && UPDATE_KEY.is_some_and(|key| !key.trim().is_empty())
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle, install: Option<String>) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    if !update_channel() {
+        return Err("此构建未配置更新公钥".into());
+    }
+    let handle = app.clone();
+    let updater = app.updater_builder()
+        .pubkey(UPDATE_KEY.unwrap().trim())
+        .endpoints(vec![Url::parse(UPDATE_FEED).unwrap()]).map_err(|e| e.to_string())?
+        .timeout(Duration::from_secs(60))
+        .on_before_exit(move || shutdown_backend(&handle, &handle.state::<BackendState>()))
+        .build().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let url = &update.download_url;
+    if url.scheme() != "https" || url.host_str() != Some("github.com")
+        || !url.path().starts_with("/MajorYun/QuotaForge/releases/download/")
+    {
+        return Err("更新包来源不匹配".into());
+    }
+    if let Some(version) = install {
+        if version != update.version {
+            return Err("更新版本已变化，请重新检查".into());
+        }
+        update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    }
+    Ok(Some(update.version))
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(BackendState::default())
-        .invoke_handler(tauri::generate_handler![reveal_path])
+        .invoke_handler(tauri::generate_handler![reveal_path, startup_enabled, update_channel, check_update])
         .setup(|app| {
             let handle = app.handle().clone();
+            if let Some(icon) = app.default_window_icon() {
+                tauri::tray::TrayIconBuilder::new()
+                    .icon(icon.clone())
+                    .tooltip("QuotaForge")
+                    .on_tray_icon_event(|tray, event| {
+                        use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left, button_state: MouseButtonState::Up, ..
+                        } = event {
+                            if let Some(window) = tray.app_handle().get_webview_window("main") {
+                                let _ = window.show();
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
+                            }
+                        }
+                    })
+                    .build(app)?;
+            }
             let state = app.state::<BackendState>();
 
-            // Reuse a backend the user is already running on the loopback port; otherwise start one.
+            // Only development builds may reuse a separately launched backend.
             let already_running = port_open();
             log_line(&handle, &format!("setup: backend port open before start = {already_running}"));
+            if already_running && !cfg!(debug_assertions) {
+                return Err("端口 8765 已占用，请关闭其他实例后重试".into());
+            }
             if !already_running {
                 let result = if cfg!(debug_assertions) {
                     start_dev_backend(&handle, &state).or_else(|err| {
@@ -343,6 +440,8 @@ pub fn run() {
                 };
                 if let Err(err) = result {
                     log_line(&handle, &format!("backend start error: {err}"));
+                    shutdown_backend(&handle, &state);
+                    return Err(err.into());
                 }
             }
 

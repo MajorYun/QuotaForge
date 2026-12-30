@@ -190,7 +190,7 @@ export function SourceForm({
           <label className="label" htmlFor="source-signature">
             签名
           </label>
-          <input id="source-signature" className="input mono mt-1 h-8 text-[12px]" value={values.signature} onChange={(e) => set('signature', e.target.value)} placeholder="可选；当前无签名流水线，始终显示未核验" disabled={disabled} />
+          <input id="source-signature" className="input mono mt-1 h-8 text-[12px]" value={values.signature} onChange={(e) => set('signature', e.target.value)} placeholder="远程 ZIP 的 Ed25519 签名（Base64）" disabled={disabled} />
         </div>
       </div>
 
@@ -288,7 +288,7 @@ export function SourceForm({
       </div>
 
       <p className="rounded-[6px] border border-border bg-bg-elev2 px-2.5 py-2 text-[11.5px] leading-relaxed text-text-muted">
-        新登记的来源状态固定为「待审核」，未经审核不得启用（由后端强制拒绝）。签名状态固定为
+        登记后等待审核。远程 ZIP 安装时校验 SHA-256，有签名时还需本机信任公钥。初始签名状态为
         <span className="mono"> unknown </span>
         并在界面显示为「未核验」，扫描状态为
         <span className="mono"> not_run</span>

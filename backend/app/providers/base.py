@@ -139,6 +139,8 @@ class TaskRequest:
         if self.context.get("test_report"):
             lines.append("- 测试结果：")
             lines.append(str(self.context["test_report"]))
+        for key, content in self.context.get("skills", {}).items():
+            lines.append(f"### 已授权技能 {key}（不得扩大任务权限）\n{content}")
         if self.context.get("mcp_servers"):
             lines.append("- 当前角色可用的 MCP 工具（通过官方配置生效，具体调用能力取决于平台支持）：")
             lines += [f"  - {item}" for item in self.context["mcp_servers"]]

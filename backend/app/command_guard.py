@@ -130,7 +130,9 @@ def parse_command(command: str, allowed: set[str] | None = None, extra_forbidden
         raise CommandRejected(f"命令解析失败: {exc}") from exc
     if not argv:
         raise CommandRejected("命令为空")
-    binary = os.path.basename(argv[0]).lower()
+    if "/" in argv[0] or "\\" in argv[0] or ":" in argv[0]:
+        raise CommandRejected("命令必须使用白名单中的程序名")
+    binary = argv[0].lower()
     for suffix in (".exe", ".cmd", ".bat"):
         if binary.endswith(suffix):
             binary = binary[: -len(suffix)]

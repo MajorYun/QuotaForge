@@ -45,7 +45,7 @@ from ..serializers import (
     task_to_dict,
     usage_to_dict,
 )
-from . import mcp_service, quota_model, quota_service
+from . import mcp_service, quota_model, quota_service, runtime
 from .usage_calc import aggregate_usage, compute_account_quota
 from .worktree import (
     artifact_kind,
@@ -566,6 +566,14 @@ class Engine:
     def _request_of(self, task: Task, project: Project, role: Role, account: Account, model: ModelRecord,
                     run_id: int, mode: str, attempt: int, worktree: str | None, base_commit: str,
                     context: dict, session_id: str | None, scenario_hint: str | None = None) -> TaskRequest:
+        tools = [t for t in role.allowed_tools or [] if not t.startswith(("skill:", "mcp:", "connector:"))]
+        if mode != "execute":
+            tools = [t for t in tools if t in ("read_files", "inspect_diff", "report_findings", "review")]
+        else:
+            context = self._with_mcp_context(role, context, run_id)
+            with self._sync_engine.begin() as conn:
+                context["skills"] = runtime.skill_context(conn, role, project.id)
+            tools.extend("skill:" + key for key in context["skills"])
         return TaskRequest(
             run_id=run_id,
             task_id=task.id,
@@ -575,9 +583,9 @@ class Engine:
             description=task.description,
             goal=task.goal,
             acceptance_criteria=list(task.acceptance_criteria or []),
-            allowed_paths=list(task.allowed_paths or []),
+            allowed_paths=list(task.allowed_paths or []) if mode == "execute" else [],
             deliverables=list(task.deliverables or []),
-            verify_commands=list(task.verify_commands or []),
+            verify_commands=list(task.verify_commands or []) if mode == "execute" else [],
             role_name=role.name,
             role_title=role.title,
             template_key=role.template_key,
@@ -591,16 +599,16 @@ class Engine:
             project_path=project.path,
             branch=task.branch or "",
             base_commit=base_commit,
-            context=self._with_mcp_context(role, context),
+            context=context,
             session_id=session_id,
             scenario=scenario_hint or "normal",
             resume=bool(session_id),
-            role_permissions=dict(role.permissions or {}),
-            role_allowed_tools=list(role.allowed_tools or []),
+            role_permissions=dict(role.permissions or {}) if mode == "execute" else {},
+            role_allowed_tools=tools,
             budget_limit=task.budget_limit,
         )
 
-    def _with_mcp_context(self, role: Role, context: dict) -> dict:
+    def _with_mcp_context(self, role: Role, context: dict, run_id: int = 0) -> dict:
         """Attach role-bound MCP context (usable servers only) without mutating the caller's dict.
 
         Uses the engine's own session: the caller may hold an AsyncSession whose sync session
@@ -609,8 +617,11 @@ class Engine:
         out = dict(context or {})
         try:
             with self._sync_engine.begin() as conn:
-                out.update(mcp_service.context_for(conn, role))
-                configs = mcp_service.codex_mcp_config(conn, role)
+                configs = mcp_service.codex_mcp_config(conn, role, run_id)
+                if run_id:
+                    out["mcp_servers"] = [c["name"] + "：" + ", ".join(c["filtered_tools"]) for c in configs]
+                else:
+                    out.update(mcp_service.context_for(conn, role))
             if configs:
                 out["mcp_names"] = [c["name"] for c in configs]
                 out["mcp_config"] = {c["name"]: c for c in configs}
@@ -721,6 +732,10 @@ class Engine:
                 await self._precheck_fail(db, task, "role_unbound", "角色未完整绑定平台、账号与模型")
                 return
 
+            denial = runtime.task_denial(role, task)
+            if denial:
+                await self._precheck_fail(db, task, "permission_denied", denial)
+                return
             base_commit = task.base_commit or project.base_commit
             if not base_commit:
                 try:
@@ -814,6 +829,14 @@ class Engine:
                 await db.commit()
                 return
 
+            await db.refresh(role)
+            denial = runtime.task_denial(role, task)
+            if denial:
+                await self._apply_error(db, task, run, {"code": "permission_denied", "message": denial,
+                                                       "retryable": False}, feedback, acc)
+                await db.commit()
+                return
+
             # ---- commit worktree changes -------------------------------------
             try:
                 await git_ops.commit_all(wt_path, f"qf: {task.title} (#{task.id}, attempt {attempt})")
@@ -856,6 +879,13 @@ class Engine:
             extra_forbidden = list(task_config_forbidden(provider.config))
             cmd_results: list[dict] = []
             for cmd in (task.verify_commands or []):
+                await db.refresh(role)
+                denial = runtime.task_denial(role, task)
+                if denial:
+                    await self._apply_error(db, task, run, {"code": "permission_denied", "message": denial,
+                                                           "retryable": False}, feedback, acc)
+                    await db.commit()
+                    return
                 res = await run_verify_command(cmd, cwd=wt_path, timeout=verify_timeout,
                                                allowed=set(ALLOWED_BINARIES), extra_forbidden=extra_forbidden)
                 cmd_results.append(res.to_dict())
@@ -999,7 +1029,6 @@ class Engine:
             await self._set_status(db, task, "awaiting_approval", "团队未配置审计角色，跳过自动审计，等待用户验收",
                                    error_code=None)
             await db.commit()
-            await self._maybe_auto_merge(db, task)
             return
         account = await db.get(Account, reviewer.account_id) if reviewer.account_id else None
         model = await db.get(ModelRecord, reviewer.model_id) if reviewer.model_id else None
@@ -1008,7 +1037,6 @@ class Engine:
             await self._set_status(db, task, "awaiting_approval",
                                    "审计角色绑定不完整或平台已停用，转人工验收", error_code=None)
             await db.commit()
-            await self._maybe_auto_merge(db, task)
             return
         if account.status == "auth_expired":
             await self._set_status(db, task, "blocked",
@@ -1097,7 +1125,6 @@ class Engine:
                 await self._set_status(db, task, "awaiting_approval",
                                        f"审计执行失败（{code}），转人工验收", error_code=None)
                 await db.commit()
-                await self._maybe_auto_merge(db, task)
             return
 
         text = str(acc.get("result_text") or "")
@@ -1117,7 +1144,6 @@ class Engine:
                              "审计输出无法解析为 JSON，转人工验收", task.audit_report, level="warning")
             await self._set_status(db, task, "awaiting_approval", "审计输出无法解析，等待用户验收", error_code=None)
             await db.commit()
-            await self._maybe_auto_merge(db, task)
             return
 
         run.audit = verdict
@@ -1505,7 +1531,15 @@ class Engine:
                 raise EngineError("项目不存在", "not_found", 404)
             message = f"qf: merge {task.title} (#{task.id})"
             try:
-                sha = await git_ops.merge_branch(project.path, project.base_branch, task.branch, message)
+                role = await db.get(Role, task.role_id) if task.role_id else None
+                if not role or role.team_id != task.team_id or runtime.task_denial(role, task):
+                    raise EngineError("执行角色已失去权限，请重新检查任务", "permission_denied", 409)
+                head = await git_ops.rev_parse(project.path, task.branch)
+                _, files, _ = await git_ops.run_git(
+                    ["diff", "--name-only", "--no-renames", "-z", task.base_commit, head], cwd=project.path)
+                if find_violations([p for p in files.split("\0") if p], task.allowed_paths):
+                    raise EngineError("分支包含工作范围外的修改", "scope_violation", 409)
+                sha = await git_ops.merge_branch(project.path, project.base_branch, head, message)
             except git_ops.DirtyWorktreeError as exc:
                 raise EngineError(str(exc), "dirty_worktree", 409) from exc
             except git_ops.MergeConflictError as exc:

@@ -4,15 +4,17 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+from weakref import WeakSet
 from typing import AsyncIterator
 
 from ..command_guard import _kill_tree as kill_process_tree  # noqa: F401  (re-exported)
 from ..command_guard import resolve_binary
 
+_CANCELLED: WeakSet[asyncio.subprocess.Process] = WeakSet()
 _ACTIVE_PROCESSES: dict[str, asyncio.subprocess.Process] = {}
 
 
-async def spawn_cli(argv: list[str], cwd: str, env: dict[str, str]) -> asyncio.subprocess.Process:
+async def spawn_cli(argv: list[str], cwd: str, env: dict[str, str], *, rpc: bool = False) -> asyncio.subprocess.Process:
     resolved = resolve_binary(argv)
     kwargs: dict = {}
     if os.name == "nt":
@@ -23,7 +25,8 @@ async def spawn_cli(argv: list[str], cwd: str, env: dict[str, str]) -> asyncio.s
         *resolved,
         cwd=cwd,
         env=env,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if rpc else asyncio.subprocess.DEVNULL,
+        limit=8 * 1024 * 1024 if rpc else 65536,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **kwargs,
@@ -77,10 +80,15 @@ def unregister_process(session_id: str, proc: asyncio.subprocess.Process | None 
     _ACTIVE_PROCESSES.pop(session_id, None)
 
 
+def was_cancelled(proc: asyncio.subprocess.Process) -> bool:
+    return proc in _CANCELLED
+
+
 async def cancel_registered(session_id: str) -> bool:
     proc = _ACTIVE_PROCESSES.get(session_id)
     if proc is None:
         return False
+    _CANCELLED.add(proc)
     await kill_process_tree(proc)
     _ACTIVE_PROCESSES.pop(session_id, None)
     return True

@@ -15,7 +15,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const browser = await chromium.connectOverCDP(process.env.QF_CDP_URL || 'http://127.0.0.1:9222')
 const pages = browser.contexts().flatMap((c) => c.pages())
 console.log('PAGES', pages.map((p) => p.url()))
-const page = pages.find((p) => p.url().includes('127.0.0.1:8765')) || pages[0]
+const page = pages.find((p) => p.url().startsWith('http://127.0.0.1:8765/'))
 if (!page) throw new Error('No WebView page found through DevTools')
 console.log('URL', page.url())
 console.log('TITLE', await page.title())
@@ -36,6 +36,7 @@ const reveal = await page.evaluate(async () => {
   }
 })
 console.log('REVEAL_IPC', reveal)
+if (!tauri.hasInternals || !reveal.includes('路径不存在')) throw new Error('Tauri IPC failed')
 
 // Native folder picker: call the dialog plugin, verify the real Win32 dialog appears, then close it.
 await page.evaluate(() => {
@@ -51,6 +52,8 @@ const helper = process.env.QF_DIALOG_HELPER || path.join(repoRoot, 'scripts', 'd
 const py = process.env.QF_PYTHON || path.join(repoRoot, '.venv', 'Scripts', 'python.exe')
 console.log('DIALOG_WINDOWS', execFileSync(py, [helper, 'close_dialog', pid], { encoding: 'utf8' }).trim())
 await page.waitForTimeout(900)
-console.log('DIALOG_RESULT', JSON.stringify(await page.evaluate(() => window.__dialogProbe)))
+const dialog = await page.evaluate(() => window.__dialogProbe)
+console.log('DIALOG_RESULT', JSON.stringify(dialog))
+if (dialog.state !== 'resolved') throw new Error('Native dialog failed')
 // Disconnect CDP without closing the page or the desktop app.
 process.exit(0)

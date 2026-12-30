@@ -23,6 +23,8 @@ def normalize_rel(path: str) -> str:
             continue
         if part == "..":
             raise ValueError(f"路径不允许包含 '..': {path}")
+        if part.rstrip(" .").lower() in (".git", ".quotaforge") or ":" in part:
+            raise ValueError(f"禁止访问内部路径: {path}")
         parts.append(part)
     if not parts:
         raise ValueError(f"无效路径: {path}")
@@ -38,8 +40,7 @@ def normalize_allowed(paths: list[str]) -> list[str]:
         if raw in (".", "./", "**", "*"):
             out.append("**")
             continue
-        raw = raw.lstrip("./") if raw.startswith("./") else raw
-        raw = raw.lstrip("/")
+        normalize_rel(raw)
         parts: list[str] = []
         for part in raw.split("/"):
             if part in ("", "."):

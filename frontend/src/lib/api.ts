@@ -498,6 +498,7 @@ export const api = {
 
   // ---- phase 3 extension: connectors ----
   connectors: () => request<ConnectorsResponse>('GET', '/api/connectors'),
+  startGitHubOAuth: (client_id = '', client_secret = '') => request<{ url: string }>('POST', '/api/connectors/github/oauth/start', { client_id, client_secret }),
   authorizeConnector: (kind: string, payload: { token?: string; base_url?: string }) =>
     request<Connector>('POST', `/api/connectors/${encodeURIComponent(kind)}/authorize`, payload),
   testConnector: (kind: string) => request<ConnectorTestResult>('POST', `/api/connectors/${encodeURIComponent(kind)}/test`, {}, 30000),

@@ -1,5 +1,12 @@
 # QuotaForge API 契约
 
+## 2026-12-30 接口增量
+
+- 专家 permissions.allowed_paths 为相对路径字符串数组。手动任务 depends_on 只接受同项目的任务 ID。
+- 工具审批 action 为 tool.run，target 为 mcp:<服务名>:<工具名> 或 connector:<工具名>，scope 为 task:<任务 ID> 或 global。角色工具列表、权限和来源限制仍生效。
+- GitHub 连接器 oauth_available 为真时，POST /api/connectors/github/oauth/start 返回 {"url": "..."}。浏览器授权后 GET /api/connectors/github/oauth/callback?state=...&code=... 完成交换。state 在本进程内一次有效，超时 600 秒。未配置应用返回 409，状态无效返回 400，交换服务异常返回 502。采用 PKCE S256，申请 read:user，不请求私有仓库权限。
+- 远程扩展 HTTPS ZIP 须有 checksum（SHA-256 十六进制）。配置 QF_EXTENSION_PUBLIC_KEY 时必须提供 signature（原始 ZIP 字节的 Ed25519 签名，Base64）。哈希匹配本身不证明发布者身份。
+
 - Base URL：`http://127.0.0.1:8765`
 - 所有接口前缀：`/api`
 - OpenAPI / Swagger UI：`GET /docs`，OpenAPI JSON：`GET /openapi.json`

@@ -3,7 +3,6 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import {
   Copy,
-  MessageSquareText,
   Pencil,
   Plus,
   Search,
@@ -16,11 +15,11 @@ import clsx from 'clsx'
 import { api, errorMessage } from '../../lib/api'
 import { useAppState } from '../../lib/store'
 import { useAccounts, useExpertCategories, useExperts, useProviders, useTeams } from '../../lib/queries'
-import { ExpertForm, emptyExpertForm, expertToForm, type ExpertFormValues } from './ExpertForm'
+import { ExpertForm, emptyExpertForm, expertPermissions, expertToForm, type ExpertFormValues } from './ExpertForm'
 import { DomainTab } from './DomainTab'
 import { PromptTab } from './PromptTab'
 import { SkillBindingTab } from './SkillBindingTab'
-import { CountChip, StateBadge, UnavailableAction } from './common'
+import { CountChip, StateBadge } from './common'
 import { ConfirmDialog, Modal } from '../ui/Modal'
 import { EmptyState, ErrorState, InlineLoading, LoadingBlock } from '../ui/primitives'
 import type { Expert } from '../../lib/types'
@@ -159,6 +158,7 @@ export function ExpertPanel({
         template_key: 'custom',
         team_id: payload.teamId,
         allowed_tools: payload.form.allowed_tools,
+        permissions: expertPermissions(payload.form),
         reasoning_level: payload.form.reasoning_level,
         budget_limit: payload.form.budget_limit,
         max_concurrency: payload.form.max_concurrency,
@@ -190,6 +190,7 @@ export function ExpertPanel({
         description: form.description,
         category: form.category,
         allowed_tools: form.allowed_tools,
+        permissions: expertPermissions(form),
         reasoning_level: form.reasoning_level,
         budget_limit: form.budget_limit,
         max_concurrency: form.max_concurrency,
@@ -440,7 +441,8 @@ export function ExpertPanel({
                     <Trash2 size={12} />
                     删除
                   </button>
-                  <UnavailableAction icon={MessageSquareText} label="工作范围" note="工作范围（allowed_paths）在创建任务时通过任务配置设置，专家级工作范围接口尚未提供" />
+                  <span className="hint">工作范围：{Array.isArray(selected.permissions.allowed_paths) && selected.permissions.allowed_paths.length
+                    ? selected.permissions.allowed_paths.join('、') : '沿用任务范围'}</span>
                 </div>
               </div>
 
@@ -515,9 +517,9 @@ export function ExpertPanel({
                       <span>平台数 {providers.length}</span>
                       <span>·</span>
                       <span>绑定与模型选择统一在 AI 团队角色配置中完成</span>
-                      <button type="button" className="btn btn-xs ml-auto" onClick={() => navigate(`/team?role=${selected.role_id ?? ''}`)}>
+                      <button type="button" className="btn btn-xs ml-auto" onClick={() => navigate(`/team?team=${selected.team_id}&role=${selected.role_id ?? ''}`)}>
                         <UsersRound size={11} />
-                        前往 AI 团队
+                        编辑团队分工
                       </button>
                     </div>
                   </div>

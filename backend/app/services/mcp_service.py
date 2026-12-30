@@ -222,14 +222,13 @@ def _server_usable_sync(conn: Any, row: MCPServer) -> bool:
 
 def tools_for(row: MCPServer, allowed: list[str] | None = None) -> list[str]:
     """Tool names the given filter may expose; filter entries are matched by exact name or prefix*."""
-    if allowed is None:
-        return [t["name"] for t in (row.tools or []) if isinstance(t, dict) and t.get("name")]
     out: list[str] = []
     for tool in row.tools or []:
         if not isinstance(tool, dict):
             continue
         name = str(tool.get("name") or "")
-        if any(entry == name or (entry.endswith("*") and name.startswith(entry[:-1])) for entry in allowed):
+        if name and all(any(entry == name or (entry.endswith("*") and name.startswith(entry[:-1]))
+                            for entry in rules) for rules in (allowed, row.allowed_tools) if rules):
             out.append(name)
     return out
 
@@ -383,7 +382,7 @@ async def create_server(db: AsyncSession, payload: dict[str, Any]) -> MCPServer:
     label = (payload.get("label") or "").strip()
     if not name:
         name = generate_name(label or "server")
-    if not NAME_RE.match(name):
+    if not NAME_RE.match(name) or name.startswith("qf_connectors_"):
         raise McpError("服务器名只能使用小写字母、数字、连字符（2-40 位）", "invalid_name", 422)
     if not label:
         raise McpError("请填写显示名称", "invalid_label", 422)
@@ -611,29 +610,15 @@ def _resolve_launcher(row: MCPServer) -> str | None:
     first = command[0]
     if Path(first).exists():
         return first
-    if _is_python_launcher(first):
+    if _is_python_launcher(first) and not getattr(sys, "frozen", False):
         return sys.executable
     return shutil.which(first)
 
 
 def _prepare_launch(command: list[str], args: list[str], cwd: str | None,
                     env: dict[str, str], resolved_launcher: str) -> tuple[list[str], dict[str, str]]:
-    """Build the launch argv/env used by the real check.
-
-    ``python`` / ``python3`` / ``python -m <module>`` targets run through ``mcp_client`` with
-    the already-resolved interpreter; other executables are spawned directly. Never a shell string.
-    """
-    base_env = _resolve_env(env)
-    backend_root = str(Path(__file__).resolve().parents[2])
-    current_path = base_env.get("PYTHONPATH", "")
-    base_env["PYTHONPATH"] = backend_root + ((os.pathsep + current_path) if current_path else "")
-    if _is_python_launcher(command[0]):
-        argv = [resolved_launcher, "-m", "app.services.mcp_client", "--server-literal"]
-        if cwd:
-            argv += ["--cwd", cwd]
-        argv += ["--", *command, *args]
-        return argv, base_env
-    return [resolved_launcher, *args], base_env
+    """Use the same argv as the task bridge, without invoking a shell."""
+    return [resolved_launcher, *command[1:], *args], _resolve_env(env)
 
 
 async def run_check(db: AsyncSession, row: MCPServer) -> tuple[str, dict[str, Any]]:
@@ -696,6 +681,8 @@ async def check_server(db: AsyncSession, row: MCPServer) -> MCPServer:
 # ---------------------------------------------------------------------------
 def role_mcp_refs(role: Role | None) -> list[str]:
     """``mcp:<server>`` or ``mcp:<server>:<tool-or-prefix*>`` entries from role.allowed_tools."""
+    if role is None:
+        return []
     return [t for t in (role.allowed_tools or []) if isinstance(t, str) and t.startswith("mcp:")]
 
 
@@ -705,14 +692,20 @@ def usable_servers_for_role(db: Any, role: Role | None) -> list[tuple[MCPServer,
     seen: set[str] = set()
     for ref in role_mcp_refs(role):
         rest = ref[4:]
-        server_name, _, tool_filter = rest.partition(":")
+        server_name = rest.partition(":")[0]
         server_name = server_name.strip()
         if not server_name or server_name in seen:
             continue
         row = _lookup_server(db, server_name)
         if row is None or not _server_usable_sync(db, row):
             continue
-        names = tools_for(row, None if tool_filter in ("", "*") else [tool_filter])
+        from .runtime import grants
+        source = _source_sync(db, row.source_id)
+        if source is None or policy.permission_gaps(grants(role), source.permissions):
+            continue
+        filters = [ref[4:].partition(":")[2] or "*" for ref in role_mcp_refs(role)
+                   if ref[4:].partition(":")[0] == server_name]
+        names = tools_for(row, filters)
         if not names:
             continue
         seen.add(server_name)
@@ -722,42 +715,13 @@ def usable_servers_for_role(db: Any, role: Role | None) -> list[tuple[MCPServer,
 
 
 
-def codex_mcp_config(db: Any, role: Role | None) -> list[dict[str, Any]]:
-    """Servers to inject into the official Codex CLI for this role.
+def codex_mcp_config(db: Any, role: Role | None, run_id: int = 0) -> list[dict[str, Any]]:
+    """Run zero is a non-executable preview. Only a running task can call tools."""
+    from .tool_bridge import configure
 
-    Only servers that are enabled, bound by ``allowed_tools`` and passed a real check are
-    included; their environment (including resolved secrets) is handed over in ``env``
-    and is never written to logs or the frontend.
-    """
-    out: list[dict[str, Any]] = []
-    for row, names in usable_servers_for_role(db, role):
-        private = type(db).__name__ == "Connection"  # engine-owned sync connection: may resolve secrets
-        out.append({
-            "name": row.name,
-            "command": sys.executable,
-            "args": ["-m", "app.services.mcp_client", "--server", row.name],
-            "cwd": row.cwd or "",
-            "env": codex_env_for_server(row, allow_secrets=private),
-            "filtered_tools": names,
-        })
-    return out
-
-
-def codex_env_for_server(row: MCPServer, allow_secrets: bool = False) -> dict[str, str]:
-    """Environment passed to the Codex launch for one server.
-
-    ``allow_secrets`` is only true for rows loaded through the engine's own connection
-    (private session); public API objects never resolve secret references here.
-    """
-    cfg_env = (row.config or {}).get("env") or {}
-    if allow_secrets:
-        env = _resolve_env(cfg_env)
-    else:
-        env = {k: str(v) for k, v in cfg_env.items()
-               if ":" not in str(v) or str(v).split(":", 1)[0] not in ("vault", "keyring", "auto")}
-    env["QF_MCP_NAME"] = row.name
-    env["QF_MCP_CWD"] = row.cwd or str(Path.home())
-    return env
+    configs = [{"name": row.name, "filtered_tools": names} for row, names in usable_servers_for_role(db, role)]
+    configure(db, role, run_id, configs)
+    return configs
 
 
 def _toml_value(value: Any) -> str:
@@ -806,5 +770,5 @@ __all__ = [
     "McpError", "TRANSPORT_STDIO", "is_secret_env_key", "generate_name", "list_servers", "get_server",
     "public_server", "sanitize_tool_list", "tool_entry", "is_usable", "tools_for", "context_for",
     "create_server", "update_server", "delete_server", "check_server", "run_check", "codex_mcp_config",
-    "codex_env_for_server", "export_config", "role_mcp_refs", "usable_servers_for_role",
+    "export_config", "role_mcp_refs", "usable_servers_for_role",
 ]

@@ -1,11 +1,19 @@
 # QuotaForge 项目开发状态盘点
 
+> 2026-12-30 更新见 [Windows 验收记录](WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。
+
+## fix/windows-acceptance 当前进展
+
+基线 5df019a。后端 158 项、前端 61 项、浏览器端到端 8 项通过。Codex 与 WorkBuddy 真实账户已验证技能和 MCP 调用。便携版与 NSIS 安装版均通过本机桌面验收，测试副本已卸载。GitHub 匿名请求被限流，真实 OAuth、远程 CI、完整英文界面与签名更新仍待完成。
+
+## 历史快照
+
 > 盘点时间：2026-12-30 13:35（GMT+8）。范围：仓库 `feat/desktop-workbench` 工作区全部后端、前端、桌面壳、测试与文档。
 > 本文件是现状快照，后续改动请同步更新；接口细节以 `docs/API.md` 为准，前端细节以 `docs/FRONTEND-DESKTOP.md` 为准。
 
 ---
 
-## 1. 一句话结论
+## 1. 原分支历史结论
 
 - **后端**：核心闭环（平台/团队/项目/计划/任务/Worktree/验证/审计/审批合并/额度中心/用量/终端/Git 只读+写/MCP/能力中心/安全中心/托管技能/连接器/扩展目录/调试桥）已全部实现，共 **164 个 REST/WS 路由**、**29 张表**、**6 个 Alembic 迁移版本**、**142 项 pytest**（14 个测试文件）。
 - **前端**：**14 个路由页面 + 四区工作台 `/workbench`** 已实现，含 Graphite Forge 深浅主题、Monaco、xterm 终端、统一额度中心、能力中心、安全中心、平台扩展接入、Tauri 2 桌面壳与 Windows 便携版；**6 个 vitest 文件 61 项**、**3 个 Playwright 规格 8 条 E2E**。
@@ -81,7 +89,7 @@
 
 **验证方式说明**：分批运行全部 142 项通过（72 + 20 + 50）。单进程一次全量运行时，`test_platform_ext.py::test_skill_import_zip_slip_and_git_install` 会因本机沙箱的批量删除守卫拦截 `shutil.rmtree`（临时 Git 克隆约 60 个文件）而失败（`SystemExit(1)`，环境限制）；该文件单独运行 8/8 通过。`scripts/e2e_smoke.py`（真实 uvicorn + WebSocket）PASS。
 
-### 3.4 后端未完成 / 受限
+### 3.4 原分支后端缺口（历史）
 
 1. **真实平台验证**：本机无 `codex` CLI；`codebuddy` CLI 存在于本机但未完成登录与真实调用验证；真实 Codex App Server / WorkBuddy 额度同步与任务执行均未实测（OpenAI-compatible 已用本地 HTTP stub 验证）。
 2. **连接器工具未进入任务链路**：连接器「声明工具」可查询，但未注入任务执行上下文。
@@ -112,7 +120,7 @@
 | 桌面壳（Tauri 2） | Rust 启动/复用回环后端边车并托管 SPA；退出清理边车进程树（Job Object + taskkill）；原生文件夹/多文件选择与 `reveal_path`；便携版 `frontend/release/QuotaForge-win-x64/`（12-30 12:29 重建：`QuotaForge.exe` 9.09 MB + `quotaforge-backend.exe` 39.59 MB + `frontend-dist`）；`scripts/desktop-acceptance.py` PASS |
 | 前端测试与巡检 | vitest 6 文件 61 项（实测通过）；Playwright 3 规格 8 条（`workbench.spec.ts` 2、`z-capabilities.spec.ts` 3、`z-platform-ext.spec.ts` 3）；`cap-smoke.mjs` 深/浅巡检 0 断言失败、0 控制台错误；截图 79 张归档 `docs/screenshots/` |
 
-### 4.2 前端未完成 / 受限
+### 4.2 原分支前端缺口（历史）
 
 1. **English 界面**未交付（设置中语言项只读并说明原因）。
 2. **自动更新通道**未接入（关于页如实标注）。

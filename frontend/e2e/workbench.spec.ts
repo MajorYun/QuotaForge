@@ -31,7 +31,11 @@ test('从空工作区完成团队、项目、计划、执行、审批与后续�
   await projectDialog.locator('#project-name').fill('E2E 交付项目')
   await expect(projectDialog.locator('#project-team option').nth(1)).toContainText('默认交付组')
   await projectDialog.locator('#project-team').selectOption({ index: 1 })
+  const creation = page.waitForResponse(response =>
+    response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/projects',
+  )
   await projectDialog.getByRole('button', { name: '创建并初始化项目' }).click()
+  expect((await creation).status()).toBe(201)
   await expect(page.locator('dialog[open]')).toHaveCount(0, { timeout: 20_000 })
   await expect(page.getByRole('heading', { name: 'E2E 交付项目' })).toBeVisible()
 

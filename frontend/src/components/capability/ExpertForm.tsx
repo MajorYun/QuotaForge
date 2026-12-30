@@ -8,6 +8,10 @@ export interface ExpertFormValues {
   description: string
   category: string
   allowed_tools: string[]
+  paths: string
+  edit_files: boolean
+  run_commands: boolean
+  network_read: boolean
   reasoning_level: string
   budget_limit: number | null
   max_concurrency: number
@@ -19,6 +23,10 @@ export function expertToForm(expert: Expert): ExpertFormValues {
     title: expert.title,
     description: expert.description,
     category: expert.categories[0] ?? 'product',
+    paths: Array.isArray(expert.permissions.allowed_paths) ? expert.permissions.allowed_paths.join('\n') : '',
+    edit_files: expert.permissions.edit_files === true,
+    run_commands: expert.permissions.run_commands === true,
+    network_read: expert.permissions['network.read'] === true,
     allowed_tools: [...(expert.allowed_tools || [])],
     reasoning_level: expert.reasoning_level || 'medium',
     budget_limit: expert.budget_limit,
@@ -33,9 +41,22 @@ export function emptyExpertForm(category = 'product'): ExpertFormValues {
     description: '',
     category,
     allowed_tools: ['read_files'],
+    paths: '',
+    edit_files: false,
+    run_commands: false,
+    network_read: false,
     reasoning_level: 'medium',
     budget_limit: null,
     max_concurrency: 1,
+  }
+}
+
+export function expertPermissions(form: ExpertFormValues) {
+  return {
+    allowed_paths: form.paths.split('\n').map((p) => p.trim()).filter(Boolean),
+    edit_files: form.edit_files,
+    run_commands: form.run_commands,
+    'network.read': form.network_read,
   }
 }
 
@@ -154,6 +175,16 @@ export function ExpertForm({
       </div>
 
       <div>
+        <label className="label" htmlFor="expert-paths">工作范围（每行一个相对路径，留空沿用任务范围）</label>
+        <textarea id="expert-paths" className="textarea" rows={2} placeholder="src/" value={values.paths}
+          disabled={disabled} onChange={(e) => set('paths', e.target.value)} />
+        <div className="my-2 flex flex-wrap gap-3 text-xs">
+          {([['edit_files', '修改文件'], ['run_commands', '执行验证命令'], ['network_read', '网络读取']] as const).map(([key, label]) => (
+            <label key={key}><input type="checkbox" checked={values[key]} disabled={disabled}
+              onChange={(e) => set(key, e.target.checked)} /> {label}</label>
+          ))}
+        </div>
+        <p className="hint">还需勾选对应工具。例如 connector:github.repo.get。MCP 与连接器还需在安全中心批准对应工具的 tool.run 操作。</p>
         <span className="label mb-1.5">工具权限</span>
         <div className="grid gap-1.5 sm:grid-cols-2">
           {toolKeys.map((t) => {

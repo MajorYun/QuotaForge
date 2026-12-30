@@ -25,6 +25,9 @@ class Settings(BaseSettings):
 
     # Credential backend: auto (keyring then encrypted vault), keyring, vault
     secret_backend: str = "auto"
+    extension_public_key: str = ""
+    github_client_id: str = ""
+    github_client_secret_ref: str = ""
 
     max_parallel: int = 2
     require_merge_approval: bool = True

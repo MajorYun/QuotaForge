@@ -1,3 +1,4 @@
+import { checkOnStartup } from './components/Updates'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
@@ -9,6 +10,8 @@ import './styles/app.css'
 import { App } from './App'
 import { AppStateProvider } from './lib/store'
 import { ApiError } from './lib/api'
+
+checkOnStartup()
 
 const queryClient = new QueryClient({
   defaultOptions: {
