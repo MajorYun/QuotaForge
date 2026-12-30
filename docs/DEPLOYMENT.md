@@ -172,6 +172,17 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 - [ ] 任务进入待审批后检查成果中心 diff 与文件，审批合并后在项目目录确认文件与提交
 - [ ] 若失败：查看任务事件与 `codex` / `codebuddy` 的 stderr 日志事件，按 §8 排错
 
+## 7.5 扩展中心（MCP 服务器）
+
+扩展中心目前只支持 **stdio** 传输的 MCP 服务器，`skills` 与 `connectors` 如实标记为 `unavailable`。
+
+1. 在「扩展中心」点击新增，或调用 `POST /api/extensions/mcp`：`{label, command:["npx","-y","@modelcontextprotocol/server-filesystem","/path"], args?:[], cwd?, env?:{KEY:值}, allowed_tools?:[]}`。`command` 必须是 argv 数组，不接受 shell 字符串。
+2. 保存前可用 `POST /api/extensions/mcp/test` 试连；保存后必须 `check` 完成真实握手（`initialize` → `notifications/initialized` → `tools/list`），成功才会显示工具列表并被注入任务。
+3. 名称匹配 `TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH` 的 env 值写入 `SecretStore`（keyring / vault），任何接口只返回变量名；`GET /api/extensions/mcp/{id}/config` 只导出 `codex_toml` 片段与变量名，不含值。
+4. 角色绑定：在角色 `allowed_tools` 中添加 `mcp:<server>`（全部工具）、`mcp:<server>:<tool>`（单个）或 `mcp:<server>:<prefix*>`（前缀）。引擎只注入 `enabled` + `connected` 的服务器：任务卡片附说明行，Codex 适配器在 `thread/start`、`thread/resume`、`turn/start` 的 `config.mcp_servers.<name>` 中注入（经 `python -m app.services.mcp_client --server <name>` 转发并解析本机密钥）。
+5. 修改 command/args/cwd/env 后状态重置为 `unknown`、工具清空，需重新 `check`；`POST /api/extensions/mcp/{id}/check` 会在本机真实启动子进程，等效执行注册的命令——只注册可信服务器。
+6. 其他客户端使用：把 `GET /api/extensions/mcp/{id}/config` 返回的 `codex_toml` 粘贴进自己的 `~/.codex/config.toml`（注意把 `args` 中的包装器替换为真实命令，并自行填写环境变量值）。
+
 ## 8. 排错
 
 | 现象 | 可能原因与处理 |
@@ -182,13 +193,16 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 | Codex 提示未登录/授权过期 | 在对应 `CODEX_HOME` 下执行 `codex login`（或更新 API Key 凭据），然后在账号卡片点击「检查连接」，任务点「恢复」 |
 | WorkBuddy 首次任务报认证/登录 | 先在终端执行 `codebuddy` 完成官方登录，再重试任务 |
 | 任务卡在 `blocked (auth_expired)` | 账号授权过期：更新凭据/重新登录 → 账号卡片「检查连接」→ 任务「恢复」 |
-| 任务 `quota_exceeded` | 账号额度用尽或任务预算耗尽：账号额度用尽时到「额度中心」刷新官方额度或补录手动额度块，或在任务上执行同平台「重新分配」（`GET /api/tasks/{id}/reassign-candidates` → `POST /api/tasks/{id}/reassign`）；预算耗尽（`budget_exhausted` / `account_budget_exhausted`）需提交超预算审批 `POST /api/tasks/{id}/budget-overrun` 后再恢复 |
+| 任务 `quota_exceeded` | 账号额度用尽或任务预算耗尽：账号额度用尽时到「额度中心」刷新官方额度或补录手动额度块，或在任务上执行同平台「重新分配」（`GET /api/tasks/{id}/reassign-candidates` → `POST /api/tasks/{id}/reassign`）；预算耗尽（`budget_exhausted` / `account_budget_exhausted`）需提交超预算审批 `POST /api/tasks/{id}/budget-overrun`：默认 `scope=task` 只解除该任务预算，账号预算（`account_budget_exhausted`）必须传 `scope=account` 才会设置账号开关；非法 scope 返回 400 |
 | 额度中心显示「不支持 / 未知」 | 如实状态：WorkBuddy CLI 无余额查询需手动补录；Codex 需通过 App Server 读取窗口（检查登录与 `codex app-server` 可用），失败原因见 `last_sync_error` |
 | Codex 额度同步失败 | 查看 `GET /api/accounts/{id}/quota` 或额度中心 `last_sync_error`：确认 `codex` 版本支持 `app-server`、对应 `CODEX_HOME` 已登录；权限类错误（401/403）会标记账号 `auth_expired` |
 | 审批返回 409「主工作区存在未提交的修改」 | 在本地项目目录提交或清理未提交改动后重新审批（QuotaForge 不会覆盖用户改动） |
 | 审批返回 409 `merge_conflict` | 两个分支修改同一文件：任务转 `failed(merge_conflict)` 且工作区保留。可在本地手动解决后调用 `POST /api/tasks/{id}/merge`，或直接「取消」任务清理工作区；之后调整任务路径/顺序避免重叠 |
 | 验证命令被拒绝 | 查看任务事件中的 `[rejected:...]` 原因：仅允许白名单二进制（python/node/npm/pytest/git 只读子命令等），禁止 shell 元字符、`rm`、`pip`、`git push`、`..` 路径等 |
 | 凭据保存失败 | `QF_SECRET_BACKEND` 设为 `keyring` 但系统无可用 keyring 服务时会报错；改为 `auto` 或 `vault` |
+| 扩展中心 MCP 服务器状态 `unknown` / `error` | `unknown` 表示注册或修改配置后尚未握手，点击「检查连接」或 `POST /api/extensions/mcp/{id}/check`；`error` 看 `last_error`（如找不到可执行文件、进程退出、握手超时 30s）。修改 command/args/cwd/env 会重置为 `unknown` 并清空工具列表，需要重新检查 |
+| MCP 检查时命令无输出/卡住 | 检查 `command` 是否为 argv 数组且首项可执行；服务需在 stdio 上按 newline-delimited JSON-RPC 响应 `initialize` 与 `tools/list`；当前仅支持 stdio 传输（http/sse 会返回 422 或 `unsupported`） |
+| 角色绑定了 MCP 但任务未注入 | 只有 `enabled=true` 且 `status=connected` 的服务器会被注入；确认角色 `allowed_tools` 含 `mcp:<server>` 或 `mcp:<server>:<tool|prefix*>`，且服务器名称一致 |
 | 任务一直待执行 | 检查：依赖是否未完成、账号/角色并发是否已满、是否存在路径重叠的运行中任务、账号是否过期/额度不足、团队角色是否完整绑定 |
 | 重启后任务恢复但重复执行 | 预期：中断的运行会从会话恢复（Mock 从检查点；Codex/WorkBuddy 使用官方 resume）。若平台不支持恢复则自动新开会话重试，受 `max_retries` 限制 |
 | Windows 下虚拟环境激活脚本被阻止 | 直接使用 `.venv\Scripts\python.exe`（启动脚本已这样做），无需激活 |

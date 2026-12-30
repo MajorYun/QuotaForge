@@ -1,6 +1,6 @@
 # QuotaForge 桌面端前端：设计、开发与打包说明
 
-> 分支：`feat/desktop-workbench`（基于现有后端基线提交 `587bb78` 创建；第一阶段只修改 `frontend/`、`docs/screenshots/`、`docs/FRONTEND-DESKTOP.md`、`scripts/seed-demo.mjs`、`scripts/build-sidecar.mjs` 与 `.gitignore`。第二阶段（见 §6.5）在此基础上新增四区工作台、统一额度中心、扩展中心、交付中心，并只新增/修改本人负责的后端接口 `api/terminal.py`、`services/terminal.py`、`api/git_ext.py`、`api/quota.py`、`tests/test_workbench_ext.py`；其余后端文件由并行后端工作流维护。）
+> 分支：`feat/desktop-workbench`（基于现有后端基线提交 `587bb78` 创建；第一阶段只修改 `frontend/`、`docs/screenshots/`、`docs/FRONTEND-DESKTOP.md`、`scripts/seed-demo.mjs`、`scripts/build-sidecar.mjs` 与 `.gitignore`。第二阶段（见 §6.5）在此基础上新增四区工作台、统一额度中心、扩展中心、交付中心，并只新增/修改本人负责的后端接口 `api/terminal.py`、`services/terminal.py`、`api/git_ext.py`、`api/quota.py`、`tests/test_workbench_ext.py`；其余后端文件由并行后端工作流维护。第三阶段（见 §6.6）新增「能力中心」（专家 / Skills / 插件与连接器 / 开发工具）与「安全中心」；随后按用户要求补齐剩余后端接口并完成前端接入（见 §6.7）：托管技能全生命周期、连接器授权与测试、扩展目录与安装、Git 写操作、Python pdb 调试桥、来源版本差异 / 回滚 / 文件清单；并重建桌面便携版使其包含全部页面。）
 
 ---
 
@@ -10,12 +10,13 @@
 | --- | --- |
 | 前端技术栈 | React 18 + TypeScript 5.6 + Vite 5 + Tailwind CSS 3.4 + TanStack Query / Virtual + Monaco Editor + xterm.js |
 | 设计系统 | 「Graphite Forge」深色默认 + 完整浅色 + 跟随系统；统一 token、组件与状态样式 |
-| 页面 | 控制中心、项目工作台、AI 团队、平台与账号、任务（列表/看板/依赖图）、实时协作台、成果中心、用量与资源、设置、四区工作台（`/workbench`）、统一额度中心（`/quota`）、扩展中心（`/extensions`）、交付中心（`/delivery`） |
+| 页面 | 控制中心、项目工作台、AI 团队、平台与账号、任务（列表/看板/依赖图）、实时协作台、成果中心、用量与资源、设置、四区工作台（`/workbench`）、统一额度中心（`/quota`）、扩展中心（`/extensions`）、交付中心（`/delivery`）、能力中心（`/capabilities`，四模块：专家 / Skills / 插件与连接器 / 开发工具）、安全中心（`/security`） |
 | 实时数据 | REST + 单条全局 WebSocket（`/api/ws`）+ 终端 WebSocket（`/api/ws/terminal`）；事件批处理、查询失效合并、断线重连与游标补洞 |
 | 桌面容器 | Tauri 2（原生窗口、WebView2、内置后端边车、原生文件夹/多文件选择、退出时结束后端进程） |
-| 可运行版本 | `frontend/release/QuotaForge-win-x64/` 便携版（`QuotaForge.exe` + 后端边车 + 前端资源） |
-| 自动化测试 | 类型检查通过；构建通过；vitest 35 项通过；Playwright 端到端 2 条完整流程通过；后端工作台测试 8 项通过；运行时巡检（深/浅）零错误 |
-| 真实截图 | `docs/screenshots/` 共 44 张（深色、浅色、交互态、实时捕获、四区工作台、统一额度中心、扩展与交付，以及桌面原生窗口；全部由真实前端 + 真实本地后端 + Mock 账号运行产生） |
+| 可运行版本 | `frontend/release/QuotaForge-win-x64/` 便携版（`QuotaForge.exe` + 新后端边车 + 新前端资源，已含能力中心 / 安全中心 / 技能管理 / 连接器 / 扩展目录 / Git 写操作 / 调试） |
+| 自动化测试 | 类型检查通过；构建通过；vitest 61 项通过（6 个文件）；Playwright 端到端 8 条通过（工作台 2 + 能力中心/安全中心 3 + 平台扩展 3）；后端 pytest 全量 142 项（单进程 140 通过；2 项受沙箱批量删除守卫与 basetemp 路径假设影响，分文件单跑通过，见 §6.7.4）；运行时巡检（`cap-smoke.mjs`，深/浅）零错误 |
+| 真实截图 | `docs/screenshots/` 共 80 张（深色、浅色、交互态、实时捕获、四区工作台、统一额度中心、扩展与交付、能力中心、安全中心、连接器与扩展目录、来源版本历史，以及桌面原生窗口；全部由真实前端 + 真实本地后端运行产生） |
+| 后端交接 | `docs/BACKEND-HANDOFF-capability-security.md`（后端工作流已审查并统一实现）；新增接口契约见 `docs/API.md` §6.5 |
 
 > 截图中的演示数据来自真实本地后端和 Mock 模拟平台（界面均有「模拟 / 估算」标记）。它不代表真实 ChatGPT / WorkBuddy 额度或真实模型调用结果；后端真实 CLI 的验证状态请以仓库根 `README.md` 为准。
 
@@ -162,6 +163,136 @@
 
 ---
 
+## 6.6 第三阶段：能力中心与安全中心
+
+第三阶段在既有桌面程序上新增一级导航「能力中心」（`/capabilities`，含专家 / Skills / 插件与连接器 / 开发工具四个模块）与「安全中心」（`/security`）。**本阶段之后已按用户要求暂停所有后端开发**：前端只调用已约定接口，未实现能力一律标注「需要后端接口」，不发送伪请求、不伪造成功状态。后端草稿文件、缺失接口与联调需求见 `docs/BACKEND-HANDOFF-capability-security.md`。
+
+### 6.6.1 导航与入口
+
+- 侧栏「配置与资源」分组：`AI 团队 → 能力中心 → 安全中心`（`Blocks` / `ShieldCheck` 图标）；顶栏 `ROUTE_TITLE` 收录 `/capabilities`、`/security`；`/capability` 旧路径重定向到 `/capabilities`。
+- 命令面板新增「能力中心 · 专家管理」「能力中心 · 开发工具」「安全中心」，支持深链查询串（`/capabilities?tab=plugins` 等）。
+- 能力中心支持深链：`?tab=experts|skills|plugins|devtools`、`?team=&role=`（跳转并选中对应专家）。
+- 路由：`frontend/src/App.tsx`；页面：`pages/capability/CapabilityCenterPage.tsx`、`pages/SecurityPage.tsx`。
+
+### 6.6.2 能力中心 `/capabilities`
+
+四个 `role=tab` 标签页带计数（专家数 / Skills 总数 / MCP 服务器数 / 开发工具 可用·总数），右上角展示 `来源待审核 N · 风险 M`（来自 `GET /api/security/overview`）与后端 `实时在线 / 连接中 / 离线` 状态。
+
+**专家管理**（`components/capability/ExpertPanel.tsx` + `ExpertForm.tsx`、`PromptTab.tsx`、`SkillScope.tsx`）
+
+- 12 个分类（产品、架构、前端、后端、UI/UX、美术、测试、安全、运维、数据库、写作、学术科研；从 `GET /api/experts/categories` 读取，无内置模板的分类标注「无内置模板」）；搜索、收藏筛选。
+- 专家列表当前由后端 6 条内置模板构成（`team_roles` 为 0）；支持新建 / 编辑 / 复制 / 删除（`POST/PATCH/DELETE /api/experts`、`POST /api/experts/{id}/duplicate`）、收藏（`POST /api/roles/{id}/favorite`）；名称必填错误即刻内联显示（`aria-invalid` + `role=alert`）。
+- 详情页签：配置（领域分类、模型与账户、工具权限复选 + 自定义工具、推理强度、预算上限、最大并发 1–16）、提示词（Monaco 编辑 + 保存生成新版本 + 版本对比：`lineDiff` LCS 行级差异，空提示词为 0 行，正确给出 `+N/-0`）、领域 · 工具 · 参数（`DomainTab`）。内置模板的「编辑」按钮禁用并说明原因，需先复制为自定义专家或到 AI 团队创建角色；自定义工具（含 `mcp:` / `skill:` 引用）以可移除 chip 显示（修复了此前 `mcp:` 前缀被过滤导致「添加」看似无效的问题）。
+- 选中逻辑：新建 / 复制成功后等待列表刷新再选中新专家（修复了旧列表触发选中重置、详情停留在第一个模板的竞态）。
+- 版本快照与对比：`PATCH /api/experts/{id}` 现在会写入 `RoleVersion` 快照，提示词页可展开版本表并「与最新对比」（E2E 验证 v1 → v3 差异）。
+- 未实现：专家-技能绑定写入、团队分工编辑、版本回滚 —— `UnavailableAction` 禁用态 + 「需要后端接口」提示；草稿编辑不伪造保存。
+
+**Skills**（`SkillsPanel.tsx`）
+
+- 7 个分类（从清单数据归类），只读清单来自 `GET /api/skills`（当前 `impeccable`、`openai-docs`），展示说明 / 场景 / 示例 / 来源 / 版本 / 许可证 / 依赖 / 支持平台，以及后端 `capabilities` 能力矩阵（`read`、`read_file`、`attachments`、`enable_scope` 可用；写入与安装/导入/导出/更新/回滚/卸载为 `unavailable`）。
+- **SKILL.md 原文与附件（已联调）**：`GET /api/skills/{key}/file?path=` 读取本机真实技能目录（仓库或用户技能目录）内的 UTF-8 文本文件，Monaco 只读预览并显示大小与 `sha256` 前缀；`GET /api/skills/{key}/attachments` 列出目录内真实文件元数据（`skill_md / script / doc / config / asset`、大小、sha256），点击附件切换预览。本机未安装该技能时后端返回 404，界面如实显示「无法读取 SKILL.md 原文 + 后端原因」，不展示占位原文。
+- 「启用范围」面板按专家只读展示当前绑定（来自专家 `allowed_tools` 中的 `skill:`），写入 `PUT /api/skills/{key}/scope` 仍未提供；编辑 SKILL.md、安装 / 导入 / 导出 / 更新 / 回滚 / 卸载以禁用 chip 呈现，不发送请求。
+
+**插件与连接器**（`PluginsPanel.tsx`）
+
+- MCP 服务器列表（`GET /api/extensions/mcp`，含 `status`：未安装 / 未授权 / 已连接 / 故障 / 不支持 / 未知），支持注册（`POST /api/extensions/mcp`）、修改、删除、真实握手测试（`POST /api/extensions/mcp/{id}/check`，返回协议版本与工具清单，已用 `tests/fake_mcp_server.py` 实测 `echo/add`、`2025-06-18`）。
+- **绑定可信来源（`source_id`，已联调）**：注册表单可选「绑定可信来源」（打开表单时重新读取来源列表；无来源时提示先到安全中心登记），并可取消「注册后立即启用」以「已停用」状态登记待审核来源。详情展示绑定的来源名称与实时 `source_state`；启用未审核来源会被后端拒绝并弹出后端原因（除非存在有效 `source.enable` 审批）。
+- 连接器（GitHub、Playwright、官方文档、数据库、浏览器、设计工具、搜索、科研数据等分类）当前 `extensions/summary.connectors = unavailable`，全部标注「需要后端接口」「未安装 · 未授权」，无启用开关。
+- 状态区分：未安装 / 未授权 / 已连接 / 故障 / 不支持；MCP 已启用但未验证在安全中心「异常提醒」中单列并可跳转检查。
+
+**开发工具**（`DevToolsPanel.tsx`）
+
+- 能力矩阵来自 `GET /api/devtools`（11 项：`git readonly`、`build guarded`、`debug unavailable`，其余 available）：文件树、代码编辑、终端、搜索、Diff、Git、Worktree、编译、调试、测试、日志；不可用项显示「不可用」与原因。
+- `Agent 工作台` 区块展示实际调用工具、状态、退出码、用量、测试结果；`本次调用能力` 与 `资源消耗与测试结果` 区块汇总按任务加载的 Skills 与资源消耗；断线时顶部横幅提示（保留上次数据）。
+- 调试（`debug: unavailable`）与 Git 写操作以禁用态标注，不伪造结果。
+
+### 6.6.3 安全中心 `/security`
+
+数据来自 `GET /api/security/overview`、`/api/security/sources`、`/api/security/events`；**安全权限的强制校验由后端负责，前端只做展示与交互**（页面与交接文档均明示）。
+
+- **扩展安全总览**：6 态来源计数（内置可信 `trusted_builtin` / 已审核 `reviewed` / 待审核 `pending` / 风险发现 `risk` / 来源未知 `unknown` / 已禁用 `disabled`），`honesty` 三条说明原样展示——签名「未核验不代表安全或已签名」；扫描「扫描通过不等于绝对安全」；可信依据「不以下载量、星标或第三方安全徽章作为可信依据」。全站不出现脱离否定的「绝对安全」表述。
+- **异常提醒**：待审核 / 风险 / 来源未知来源列表 + 未验证 MCP（已启用但未验证，可跳转能力中心检查）与已停用 MCP。
+- **可信来源白名单**：`SourceTable` 支持状态筛选与按风险排序；每行展示来源仓库、发布者、版本 / commit、校验值、签名状态（`signature_state=unknown` 统一显示「未核验」）、最近审核时间、版本锁定、依赖列表、声明权限。提供 审核通过（待审核 / 风险发现 / 来源未知，对应后端 `pending/unknown/risk → reviewed`；已禁用需先重置）/ 重置 / 锁定 / 解锁 / 紧急停用 / 撤销信任，以及展开详情内的 **隔离处置**（`POST /api/security/sources/{id}/quarantine`，立即阻止启用并锁定、审计 `source.quarantine`/`blocked`）操作，确认弹窗二次确认；后端自带 `trusted_builtin` 标注「仓库自带」，不可停用/隔离。
+- **来源登记**（`SourceForm`）：名称 / 类型（extension / skill / connector / mcp / plugin）/ 仓库 / 发布者 / 版本 / commit / 校验值 / 签名 / 依赖 / 备注 / 版本锁定；权限预设 9 项（文件读写、网络读写、命令执行、连接器、凭据读取、项目范围、敏感操作）+ 自定义权限键；提交 `POST /api/security/sources`，新来源固定进入「待审核」（`signature_state=unknown`、`scan_state=not_run`），空名内联报错。
+- **权限清单**：汇总各来源声明权限；按类别列出 6 类权限的当前执行口径（文件 后端强制 / 网络 需要后端 / 命令 受守卫 / 外部连接器 需要后端 / 项目范围 后端强制 / 敏感操作 后端审批 `(action, target, scope)` 精确匹配）。
+- **操作审批（已联调为真实审批）**：`ApprovalDialog` 提交 `POST /api/security/approvals` 创建 `pending` 审批；动作下拉来自后端 `GET /api/security/approvals` 的 `actions`（`source.enable / mcp.enable / extension.install / tool.run`），字段为 `target`（必填，空则内联 `role=alert` 报错）、`scope`（global / project / task）、`risk`（low / medium / high）、`requested_permission`、`reason`。页面展示 `approval_counts`（待批准 / 已批准 / 已拒绝 / 已过期）与「待处理审批」列表（显示 `reason` 由后端脱敏后的 `***REDACTED***`），支持 **批准 / 拒绝**（`POST /api/security/approvals/{id}/decide`，二次确认，写入审计 `approval.approve` / `approval.reject`）。
+- **审计导出（服务端）**：`AuditLog` 的「导出当前筛选（服务端 CSV）」调用 `GET /api/security/events/export?format=csv&kind&severity&query&limit=1000`；因 `fetch().text()` 会剥离 UTF-8 BOM，前端在下载前补回 BOM；后端不可用时回退为本地导出当前页（已脱敏数据 + 公式注入转义）。
+- **仍未提供后端接口**：更新差异对比（`GET /api/security/sources/{id}/diff`）、来源版本回滚、来源文件清单 —— `UnavailableAction` 标注「需要后端接口」；页面提供 5 步异常处置有序指引（含隔离处置与紧急停用）。
+- **审计日志与刷新**：`紧急停用 / 撤销信任 / 隔离处置 / 审批决策 / 提交审批` 成功后会失效并重新拉取安全总览、可信来源、审计日志与审批查询；`AuditLog` 支持按事件类型 / 级别 / 关键字筛选（后端 SQL 过滤，列表最多读取最近 400 条），分页 25 条；列：时间 / 类型 / 级别 / 动作 / 对象 / 详情 / 操作者 / 范围 / 结果；展示「由后端脱敏（`redact()`）」说明，敏感值如 `sk-live-…` 已为 `***REDACTED***`。
+- 加载 / 空 / 失败后保留上次数据 / 断线 / 审核 / 审批 / 不支持 状态均有独立呈现；`overviewQuery.isError && overview` 时提示「安全总览刷新失败（保留上次数据）」。
+
+### 6.6.4 诚实标注规范与未实现能力
+
+- 统一组件 `components/capability/common.tsx`：`ReviewStateBadge`（6 态 + 未知态回退）、`SignatureBadge`（未核验 / 签名已核验）、`UnavailableAction`（`aria-disabled="true"`、`title` 含原因说明、不可聚焦触发、渲染为非 `<button>`，支持图标组件与图标元素）、`StateBadge`、`NeedBackendBanner`、`CapabilityPill` 等。
+- 视觉 token 沿用「Graphite Forge」：`bg-success-soft / bg-danger-soft / bg-warn-soft / bg-info-soft / bg-violet-soft / bg-accent-soft`、`text-success/danger/warn/info/violet/mock`；嵌入模式两栏 `lg:grid-cols-[300px_minmax(0,1fr)]`。
+- 无障碍：能力中心模块标签与专家详情标签遵循 WAI-ARIA tabs 模式（`role=tablist/tab/tabpanel`、`aria-controls/aria-labelledby`、roving `tabIndex`、`←/→/Home/End` 键盘切换并跟随焦点）；专家表单错误以 `aria-invalid` + `aria-describedby` + `role=alert` 即时提示。
+- **原交接文档 §3 的 19 项缺失能力中已有 6 项由后端实现并完成前端联调**：SKILL.md 原文读取（只读，`/file`）、附件清单（`/attachments`）、操作审批后端策略（`/approvals` 创建 / 列表 / 决策，含 `source.enable` 在 MCP 启用处的强制校验）、来源隔离处置（`/quarantine`）、服务端审计导出（`/events/export`）、MCP 绑定可信来源（`source_id` + `source_state`）；另有 §4 的专家版本快照（`PATCH /api/experts` 写 `RoleVersion`）也已实现并接入。
+- **仍未实现、前端只显示禁用态与提示的能力**：写入 SKILL.md、技能安装 / 导入 / 导出 / 更新 / 回滚 / 卸载、技能启用范围写入（`PUT /api/skills/{key}/scope`）、专家-技能绑定写入、更新差异对比、连接器授权 / 连接测试 / 工具查询、扩展安装与目录、Git 写操作、调试器、来源版本回滚、来源文件清单、专家团队分工编辑。
+
+### 6.6.5 第三阶段验证记录
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| TypeScript | `cd frontend && npx tsc -p tsconfig.json --noEmit` | 通过（0 error）；`--noUnusedLocals` 检查第三阶段文件无未使用项 |
+| 生产构建 | `cd frontend && npm run build` | 通过；`index` 727.77 kB（gzip 204.59 kB），`editor` 14.92 kB，无 7MB worker chunk |
+| 单元测试 | `cd frontend && npm test` | **6 个文件，61 项全部通过**（`lib/capabilityUtils.test.ts` 11 项、`components/capability/common.test.tsx` 15 项，新增自定义工具 chip 用例） |
+| 运行时巡检 | `node frontend/scripts/cap-smoke.mjs`（`QF_THEME=dark` 与 `light`，隔离后端 8877 + Vite 5175） | 深/浅均 `RESULT: PASS (0 failed assertions, 0 errors)`；断言 50+ 项，各产出 16 张截图（`requestfailed` 忽略路由切换取消的 `net::ERR_ABORTED` 分块请求） |
+| 端到端测试 | `cd frontend && npx playwright test` | **5 / 5 通过**（约 1.5 分钟；工作台 2 条 + 第三阶段 3 条，见 §9.1） |
+
+第三阶段 E2E（`frontend/e2e/z-capabilities.spec.ts`，隔离后端 8876 + Vite 5174 + 全新数据目录）：
+- 专家：模块标签键盘导航 → 新建校验（空名即时 `aria-invalid` + alert）→ 创建自定义专家（分类 / 工具 / 自定义 `mcp:` 工具 / 并发 / 预算）→ API 校验落库 → 编辑并自增版本 → 详情标签键盘导航 → Monaco 编辑提示词并保存 → 版本快照表与 `v1 → v3` 差异对比 → 复制 → 确认删除 → 收藏与「只看收藏」筛选。
+- Skills / 插件 / 开发工具：只读清单与禁用能力 chip、真实 `SKILL.md` 预览（`sha256` 前缀 + 附件列表含 `SKILL.md`）、本机未安装技能时的诚实 404 提示、启用范围面板；`fake_mcp_server.py` 注册 MCP（绑定已审核来源 `source_id`、勾选立即启用）→ 测试连接（协议 `2025-06-18`、工具 `echo`/`add`）→ 保存 → 详情显示来源绑定与 `已审核` → 连接测试 → 停用后检查禁用 → 启用 → 删除；开发工具矩阵「不可用 / 需要后端接口」。
+- 安全中心：honesty 三条原句、6 态计数、登记来源（空名内联 + 表单报错双 alert）、待审核行（未核验 / 校验值 / 依赖 / 权限）→ 展开详情（依赖、权限、`更新差异对比` 禁用）→ 审核通过 → 锁定 / 解锁 → 详情内 **隔离处置** 确认 → 已禁用并锁定 → 重置为来源未知 → 对未知来源再次审核通过 → 紧急停用确认 → 重置；**操作审批** 提交 `source.enable`（`reason` 含 `sk-live-…`，待处理列表与接口回读均为 `***REDACTED***`）→ 批准（后端 `state=approved`）→ 再提交 `mcp.enable` 并拒绝（`state=rejected`）；通过 API 写入含令牌的审计事件 → 审计日志筛选 `approval` 看到 `approval.approve` / `approval.probe` 与 `***REDACTED***` → **服务端 CSV 导出**（BOM、后端表头 `id,at,kind,…`、`approval.approve`、无明文令牌）→ 服务端搜索 → 命令面板深链回安全中心。
+
+> 规格文件按 `z-capabilities.spec.ts` 命名：同一次 Playwright 运行共享一个隔离后端，`workbench.spec.ts` 先以空工作区运行（断言首次引导与「6 个角色」），第三阶段规格随后在同一数据上运行；它也可单独运行（无团队时通过 API 创建）。规格不删除共享团队（后端 SQLite 未启用外键级联，删除团队会遗留孤儿角色并被重建团队复用 id），仅清理自己创建的 MCP 服务器与自定义专家。
+
+巡检脚本 `frontend/scripts/cap-smoke.mjs` 环境变量：`QF_BASE`（默认 5175）、`QF_API`（8877）、`QF_OUT`（默认 `../.tmp/cap-shots`）、`QF_THEME`（`dark` / `light`）、`QF_SHOTS`（是否截图）。巡检流程：能力中心 4 标签与专家详情、Skills 只读与启用范围、MCP 列表/详情/注册与测试连接、开发工具能力矩阵；安全中心总览与 honesty 原句、来源展开与权限/依赖、空名校验、来源登记 → 待审核 → 审核通过、审批弹窗校验 → 提交真实审批并在待处理列表批准（回读 `GET /api/security/approvals?state=approved` 校验）、审计日志筛选与服务端 CSV 导出（`***REDACTED***`、无明文 `sk-live-`）、扩展中心迁移说明与命令面板深链。
+
+> 隔离数据写入提示：第三阶段一次调试中，未显式设置 `QF_DATA_DIR` 启动的后端把演示数据写入了默认 `%USERPROFILE%\.quotaforge\quotaforge.db`（新增 9 条 `trusted_sources`、20 条 `security_audit_events`、1 个 `mcp_server` `fake-tools`，**未删除任何既有数据**）。此后所有巡检与截图均使用隔离目录 `.tmp/cap-data`。如需清理该默认库中的演示记录，可由用户或后端 Agent 自行处理。
+
+---
+
+## 6.7 平台扩展补齐：托管技能、连接器、扩展目录、Git 写操作与调试（2026-12-30）
+
+用户要求把「便携版重建」与「剩余未提供后端接口」两件事一起执行：后端按 `docs/API.md` §6.5 补齐缺失接口（迁移 `9d4e6f8a1b23`），前端完成对应界面与联调，随后重建桌面便携版。
+
+### 6.7.1 后端新增（本人本轮实现）
+
+- 新服务：`services/skill_manager.py`（托管技能安装 / zip 导入导出 / 更新 / 回滚 / 卸载 / 写文件（sha256 冲突检测 + 版本快照）/ 版本差异 / 启用范围 / 专家技能绑定）、`services/connectors.py`（7 类连接器目录、SecretStore 授权、真实探测、声明工具）、`services/extension_catalog.py`（可信来源目录 + 审核状态强制的安装与卸载）、`services/debug_session.py`（真实 `python -m pdb` 子进程桥接，atexit 清理）。
+- 新路由：`api/devtools_ext.py`（调试 start / command / stop / session）；扩展 `api/capability.py`（`/api/skills/{key}/file|versions|diff|update|rollback|scope|export`、`/api/skills/install|import`、`DELETE /api/skills/{key}`、`PUT /api/experts/{id}/skills`）、`api/extensions.py`（MCP 版本 / 差异、catalog / install / installed、connectors 授权 / 测试 / 工具 / 撤销）、`api/security.py`（来源 versions / diff / rollback / files）、`api/git_ext.py`（stage / commit / push / pr，全部要求 `confirm=true` 并写审计）。
+- 新表：`skill_records`、`skill_versions`、`skill_scopes`、`mcp_versions`、`trusted_source_versions`、`connectors`、`extension_installs`；`PATCH /api/security/sources/{id}` 扩展可编辑来源元数据；`devtools` 中 `debug` → `available`、`git` → `guarded`；`extensions/summary.connectors` → `available`。
+- 测试：`backend/tests/test_platform_ext.py` 8 项（托管技能全生命周期、zip-slip / Git 安装、连接器、目录安装与审核强制、来源版本回滚、MCP 版本差异、Git 写、pdb 调试）；全量 `pytest` 共 142 项，单进程 140 通过，2 项为沙箱环境因素（见 §6.7.4），分文件运行均通过。
+
+### 6.7.2 前端接入
+
+- **Skills**（`SkillsPanel.tsx` 重写 + `SkillScope.tsx` 可编辑 + `DiffViewer.tsx` + `SkillBindingTab.tsx`）：安装（Git / 本机目录）、zip 导入 / 导出、更新、卸载、Monaco 编辑 SKILL.md 并保存（`expected_sha256` 冲突检测 + 版本快照）、版本历史与差异（vN → 当前）、回滚（确认弹窗）、可编辑启用范围（勾选专家 / 项目并保存，后端同步 `skill:<key>` 到角色 `allowed_tools`）；内置只读技能导出后可重新导入为托管技能再编辑。
+- **专家**：`ExpertPanel` 新增第三页签「Skills 绑定」（`PUT /api/experts/{id}/skills`；模板需先复制）；修复新建 / 导入后选中被旧列表覆盖的竞态。
+- **插件与连接器**（`PluginsPanel.tsx` + `ConnectorsPanel.tsx` + `CatalogPanel.tsx`）：新增「MCP 服务器 / 连接器 · 扩展目录」切换；连接器列表（授权弹窗、真实连接测试、工具展开、撤销授权、状态徽章）；扩展目录（仅 `reviewed / trusted_builtin` 可安装，安装弹窗按 `skill / mcp / extension / plugin` 分支）与已安装列表（卸载）；MCP 详情新增「配置版本与差异」。
+- **安全中心**：`SourceTable` 详情内「版本对比与回滚」「来源文件清单」改为真实按钮；新增 `SourceHistoryDialog`（版本快照、双版本差异、回滚元数据（不改审核 / 锁定状态）、审计 `source.rollback`）与 `SourceFilesDialog`；移除已不存在的「仍未提供后端接口」列表。
+- **Git 写操作**（`RightPanel.tsx` ChangesTab）：工作区视图新增「暂存全部更改」、提交说明 + 提交（确认弹窗）、推送（确认弹窗）、创建 PR（标题 / 描述弹窗，调用 `gh`）；全部带真实错误提示；`WorkbenchShell` 补挂 `Toaster`（修复工作台内 toast 不显示的问题）。
+- **调试**（`DebugSection.tsx` 接入 `DevToolsPanel`）：选择项目与 `.py` 相对路径启动真实 pdb 会话，发送命令（n / s / c / b / p / q 或按钮）、查看输出、退出 / 停止；`python -m pdb` 程序结束回到提示符的行为如实说明。
+- 文案同步：`ExtensionsPage`、`CapabilityCenterPage` 与 `SecurityPage` footer 的过时「需要后端接口」表述全部更新；`AuditLog` 提示改为后端 SQL 过滤。
+
+### 6.7.3 便携版重建
+
+- 边车：`QF_TARGET_TRIPLE=x86_64-pc-windows-gnu node scripts/build-sidecar.mjs` → 新 `quotaforge-backend-x86_64-pc-windows-gnu.exe`（含迁移 `9d4e6f8a1b23` 与全部新路由）。
+- 桌面壳：在纯 ASCII 镜像 `C://qf-build//frontend` 同步最新 `frontend/` 后执行 `npx tauri build --no-bundle`（Rust 1.88 GNU 工具链 `C://qf-toolchain`，`CARGO_HOME=C://qf-cargo-home`），产出新 `quotaforge-desktop.exe`、内置边车与 `frontend-dist`，复制到 `frontend/release/QuotaForge-win-x64/`。
+- 验收：对发布目录运行 `scripts/desktop-acceptance.py`（真实启动、边车就绪、窗口导航、关闭清理）——**PASS**：新边车日志显示迁移 `7c1a9e5d2b04 -> 9d4e6f8a1b23` 已执行，`backend ready = true`，`window navigated to loopback SPA`，关闭后 `sidecar job terminated: true`、8765 端口释放、无残留进程；发布目录中 `QuotaForge.exe` 9,089,024 字节（12-30 12:29）、`quotaforge-backend.exe` 39,587,617 字节（12-30 12:29）、`frontend-dist/assets/index-Dl_A9H0i.js`（790.60 kB）。桌面窗口截图已更新为 `docs/screenshots/desktop-window.png`。
+
+### 6.7.4 本轮验证记录
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| TypeScript | `cd frontend && npx tsc -p tsconfig.json --noEmit` | 通过（0 error）；`--noUnusedLocals` 检查修改文件无未使用项 |
+| 生产构建 | `cd frontend && npm run build` | 通过；`index` 790.60 kB（gzip 220.55 kB） |
+| 单元测试 | `cd frontend && npm test` | **6 个文件，61 项通过** |
+| 端到端测试 | `cd frontend && npx playwright test` | **8 / 8 通过**（约 2.2 分钟；新增 `e2e/z-platform-ext.spec.ts` 3 条，见 §9.1） |
+| 后端测试 | `cd backend && ../.venv/Scripts/python.exe -m pytest -q` | 全量 **142 项**：单进程 140 通过；2 项失败均为环境因素 —— ① `test_platform_ext.py::test_skill_import_zip_slip_and_git_install` 在 `install_from_git` 清理含 `.git` 的临时克隆（61 文件）时触发沙箱批量删除守卫（阈值 50，`SystemExit(1)`，`ignore_errors=True` 不捕获）；② `test_security_policy.py::test_skill_files_are_read_only_and_path_jailed` 因该轮把 `--basetemp` 设到仓库与主目录之外的 `C:/qf-pytest-tmp`，`_display_path` 回退为文件名，不满足测试的路径前缀假设。分文件以默认 basetemp 单跑：`test_platform_ext.py` **8 / 8 通过**、`test_security_policy.py` **12 / 12 通过** |
+| 运行时巡检 | `node frontend/scripts/cap-smoke.mjs`（`QF_THEME=dark` 与 `light`） | 深 / 浅均 `RESULT: PASS (0 failed assertions, 0 errors)`，各产出 18 张截图 |
+| 桌面便携版 | 重建后运行 `scripts/desktop-acceptance.py` | 见 §9.2 |
+
+---
+
 ## 7. 本地开发
 
 ```powershell
@@ -173,7 +304,8 @@ npm install
 npm run dev          # http://127.0.0.1:5173 ，Vite 代理 /api -> 127.0.0.1:8765
 ```
 
-- 运行脚本：`npm run typecheck`、`npm run build`、`npm test`（vitest，jsdom）、`npm run test:e2e`（Playwright，自行启动隔离后端 8876 + Vite 5174 + Edge，不触碰现有数据）、`node scripts/shots.mjs`（需 8765 后端与 5173 Vite 在运行）。
+- 运行脚本：`npm run typecheck`、`npm run build`、`npm test`（vitest，jsdom）、`npm run test:e2e`（Playwright，自行启动隔离后端 8876 + Vite 5174 + Edge，不触碰现有数据；包含 `e2e/workbench.spec.ts` 2 条与 `e2e/z-capabilities.spec.ts` 3 条，按文件名顺序共享同一隔离后端）、`node scripts/shots.mjs`（需 8765 后端与 5173 Vite 在运行）。
+- 第三阶段巡检：`node scripts/cap-smoke.mjs`（需隔离后端 8877 与 Vite 5175 在运行；`QF_THEME=dark|light`、`QF_OUT`、`QF_SHOTS`；深/浅各 16 张截图）。截图与巡检使用隔离数据 `.tmp/cap-data`、`.tmp/cap-ws`（**请勿对默认 `%USERPROFILE%\.quotaforge` 运行演示播种**）。
 - 演示数据：`node scripts/seed-demo.mjs`（需后端使用隔离的 `QF_DATA_DIR` 与位于仓库外的 `QF_WORKSPACE_DIR`；会真实创建团队、项目、计划、任务、审批与手动用量）。
 - Vite 环境变量：`QF_VITE_PORT`、`QF_API_TARGET`、可选 `VITE_API_BASE`。
 
@@ -229,21 +361,27 @@ npm run desktop:build      # 等价于 npx tauri build
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
 | TypeScript | `cd frontend && npx tsc --noEmit -p tsconfig.json` | 通过（0 error） |
-| 生产构建 | `cd frontend && npm run build` | 通过；`dist/` 产出 |
-| 单元/组件测试 | `cd frontend && npm test` | **3 个文件，24 项全部通过** |
-| 端到端测试 | `cd frontend && npx playwright test` | **2 / 2 通过**（约 40s，含真实后端 + Edge） |
+| 生产构建 | `cd frontend && npm run build` | 通过；`index` 790.60 kB（gzip 220.55 kB） |
+| 单元/组件测试 | `cd frontend && npm test` | **6 个文件，61 项全部通过**（见 §6.6.5） |
+| 端到端测试 | `cd frontend && npx playwright test` | **8 / 8 通过**（约 2.2 分钟，含真实后端 + Edge；全新迁移链 `initial → … → security approvals / mcp source binding → skill management / version snapshots / connectors / extension installs` 通过） |
+| 第三阶段单元测试 | `cd frontend && npm test` | **6 个文件，61 项通过**（见 §6.6.5） |
+| 第三阶段端到端 | `cd frontend && npx playwright test z-capabilities.spec.ts z-platform-ext.spec.ts` | **6 / 6 通过**；与工作台规格同跑 **8 / 8**（见 §9.1） |
+| 后端测试 | `cd backend && ../.venv/Scripts/python.exe -m pytest -q` | 全量 **142 项**（单进程 140 通过，2 项为沙箱守卫 / basetemp 路径假设所致，见 §6.7.4） |
+| 第三阶段巡检 | `node frontend/scripts/cap-smoke.mjs`（深/浅） | `RESULT: PASS (0 failed assertions, 0 errors)` × 2（见 §6.6.5） |
 | 截图 | `cd frontend && node scripts/shots.mjs`（可选 `QF_SHOTS_LIVE=1`） | 脚本共可产出 23 张：默认 22 张，`QF_SHOTS_LIVE=1` 增加 1 张实时运行捕获；控制台零错误。另有 1 张桌面窗口实拍（由验收脚本生成） |
 | 边车冒烟 | 运行 `node scripts/build-sidecar.mjs` 生成边车 + 独立启动 | 脚本成功生成 35.5 MB 边车；另对发布目录内的 29 MB 边车实测 `/api/health`、`/`（SPA HTML）、`/api/providers` 均正常 |
-| 桌面便携版 | 运行 `.venv\Scripts\python.exe scripts\desktop-acceptance.py` 对 `frontend/release/QuotaForge-win-x64/` 做真实启动验收 | **PASS**，详见 §9.2 |
+| 桌面便携版 | 运行 `.venv\Scripts\python.exe scripts\desktop-acceptance.py` 对 `frontend/release/QuotaForge-win-x64/` 做真实启动验收 | **PASS**（12-29 首次；12-30 12:31 对重建后的新包复跑仍 **PASS**，边车日志含新迁移 `9d4e6f8a1b23`），详见 §9.2 |
 
 ### 9.1 Playwright 端到端覆盖
 
 1. **从空工作区到交付**：一键模拟团队 → 原生表单式新建本地 Git 项目 → 生成并确认任务计划 → 轮询真实任务全部落至待审批 → 协作台加载真实事件流 → 事件类型筛选/搜索/重置 → 检查器批准合并（含确认弹窗、校验 `done + merged_at`）→ 底部输入创建后续任务（校验落库字段与来源说明）。
 2. **全局交互**：`Ctrl+K` 命令面板导航与主题命令（深/浅切换）→ 任务看板与依赖图渲染 → 协作台多会话标签页与自动滚动开关 → 平台添加 Codex 账号并验证「未知 / 平台不支持实时查询」→ 成果树预览 Markdown / SVG 图片 / 代码 → 用量单位隔离与 UI 补录 → 设置关闭人工审批弹出二次确认并可取消、恢复保存 → 校验后端运行时设置。
+3. **能力中心与安全中心**（`z-capabilities.spec.ts`，3 条）：专家新建（含即时校验）→ 编辑 → Monaco 提示词保存 → 版本快照对比 → 复制 → 删除 → 收藏筛选，以及模块/详情标签键盘导航；Skills 真实 SKILL.md 预览与未安装提示、可编辑启用范围；MCP 绑定已审核来源注册 → 真实握手（`fake_mcp_server.py`，协议 `2025-06-18`、工具 `echo`/`add`）→ 连接测试 → 停用/启用 → 删除；开发工具能力矩阵与调试会话；安全中心登记来源（空名校验）→ 待审核 → 展开详情 → 版本历史弹窗 → 审核通过 → 锁定/解锁 → 隔离处置 → 重置为来源未知 → 再次审核通过 → 紧急停用 → 审批申请（`reason` 含令牌被后端脱敏）→ 批准 / 拒绝 → 审计日志筛选/搜索/服务端 CSV 导出 → 命令面板深链。
+4. **平台扩展**（`z-platform-ext.spec.ts`，3 条）：托管技能安装（本机目录）→ Monaco 编辑 SKILL.md 保存（v2）→ 版本差异 `v1 → v2` → 回滚（v3）→ 勾选专家保存启用范围 → 卸载；连接器 GitHub 授权（SecretStore）→ 已授权状态与工具 4 项 → 撤销；扩展目录从已审核来源安装 MCP（`cat-fake-*`）→ 已安装列表卸载；工作台「代码变更 · 工作区」暂存全部更改 → 提交（确认弹窗 + 审计，校验 `git log`）→ 本地 `.py` 脚本启动 pdb 调试 → 发送 `p 1 + 1` 输出 `2` → 退出 → 停止。
 
 ### 9.2 桌面便携版实测结果
 
-对最终发布目录 `frontend/release/QuotaForge-win-x64/` 的真实启动验收（`QuotaForge.exe` 为最终 Rust 发布构建，边车为 PyInstaller 打包的当前后端快照）：
+对最终发布目录 `frontend/release/QuotaForge-win-x64/` 的真实启动验收（**2026-12-30 12:31 对重建后的新包复跑，RESULT: PASS**；`QuotaForge.exe` 为 Rust 发布构建，边车为包含迁移 `9d4e6f8a1b23` 与全部新路由的 PyInstaller 单文件，`frontend-dist` 使用新前端构建 `index-Dl_A9H0i.js`）：
 
 - **启动与生命周期**：`QuotaForge.exe` 启动后自动拉起 `quotaforge-backend.exe`（Python 边车），`GET /api/health` 返回 `status: ok / version 0.5.0 / bind 127.0.0.1:8765`；窗口导航到 `http://127.0.0.1:8765/`（同源 SPA），`desktop.log` 记录 `backend ready = true` 与 `window navigated to loopback SPA`。
 - **真实界面**：原生 Windows 标题栏（应用图标 + `QuotaForge` + 最小化/最大化/关闭）内渲染出控制中心，见 `docs/screenshots/desktop-window.png`（屏幕截图按窗口矩形裁剪，无后期合成）。
@@ -268,6 +406,9 @@ npm run desktop:build      # 等价于 npx tauri build
 10. **NSIS 安装包**：配置（`targets: ["nsis"]`、`currentUser` 安装模式、简中/英文语言）已就绪，但本机下载 `nsis-3.13.zip` 中断导致 `tauri build` 的打包阶段失败；已通过 `tauri build --no-bundle`（并验证等价的 `cargo build --release`）产出便携可执行版并在 `frontend/release/QuotaForge-win-x64/` 验证通过。在可访问 GitHub Releases 的环境执行 `npm run desktop:build` 即可补齐安装包。
 11. **桌面 IPC 远程来源**：已验证生产页面在 `http://127.0.0.1:8765` 时 `window.__TAURI_INTERNALS__` 可用、原生文件夹对话框与 `reveal_path` 可调用；若后续修改后端端口，需要同步更新 `capabilities/default.json` 的 `remote.urls` 与 `src-tauri/src/lib.rs` 中的端口常量。
 12. **未做的测试**：未做屏幕阅读器实测、完整 WAI-ARIA 键盘遍历审计、不同 DPI 缩放（125% / 150% / 200%）的像素级对比、macOS/Linux 打包、NSIS 安装/卸载流程测试；桌面验收在受控环境的 WebView2 沙箱限制下使用了启动参数 `--no-sandbox`（见 §9.2），未在普通用户桌面环境再次双击验证。
+13. **仍然缺失 / 受限的能力**：连接器 OAuth 浏览器回调未实现（使用 Token 授权）；连接器「声明工具」可查询，但注入任务执行链路尚未集成；扩展目录的 `extension` / `plugin` 安装需要服务端可读的 `local_dir`（未实现远端下载安装）；Git 冲突消解仍需本机 Git 工具；调试为真实 `python -m pdb` CLI 桥接（非 DAP，仅支持项目内 `.py` 脚本）；Git 写操作用「显式确认 + 审计日志」约束，未引入审批令牌；技能 / 来源的能力仍然只是登记与文件管理，不会自动执行技能内脚本。上述限制均在界面文案与 API 文档中如实说明。
+14. **后端文件归属（本轮变更）**：前一轮按用户要求仅做前端；本轮用户明确要求同时补齐剩余后端接口与重建便携版，因此本工作流新增/修改了：`backend/app/services/{skill_manager,connectors,extension_catalog,debug_session}.py`（新增）、`backend/app/services/{capability,mcp_service,security_audit}.py`、`backend/app/api/{capability,extensions,security,git_ext}.py`、`backend/app/api/devtools_ext.py`（新增）、`backend/app/models.py`、`backend/app/main.py`、迁移 `backend/alembic/versions/9d4e6f8a1b23_*.py`（新增）与 `backend/tests/test_platform_ext.py`（新增）。并行后端工作流此前的草稿文件与迁移保持不动、未回滚。
+15. **默认数据库演示数据**：调试期间一次未隔离的启动把演示数据写入了 `%USERPROFILE%\.quotaforge\quotaforge.db`（9 条来源、20 条审计事件、1 个 `fake-tools` MCP 服务器；未删除既有数据），详见 §6.6.5 提示。
 
 ---
 
@@ -281,7 +422,8 @@ npm run desktop:build      # 等价于 npx tauri build
   - `docs/screenshots/`（24 张真实截图，含 Tauri 原生窗口实拍）
   - `scripts/seed-demo.mjs`、`scripts/build-sidecar.mjs`
   - `.gitignore`（忽略依赖、构建产物、边车二进制与发布目录）
-- 未修改 `backend/`（其 `requirements.txt`、`pyproject.toml` 的 `greenlet` 增补来自后端工作流，并已包含在 `8464dbf` 中）。
+- `backend/` 在第三阶段由并行后端工作流实现（见 `docs/BACKEND-HANDOFF-capability-security.md` 与 `docs/API.md` §6.3–§6.4）；本轮按用户「两个一起执行」的要求，本工作流补齐了 §6.7.1 列出的后端接口与迁移 `9d4e6f8a1b23`，并同步更新 `docs/API.md` §6.5。
+- **第三阶段工作区现状（未提交）**：`frontend/` 新增 `components/capability/`、`components/security/`、`pages/capability/`、`pages/SecurityPage.tsx`、`lib/capabilityUtils.ts(+test)`、`scripts/cap-smoke.mjs`，修改 `App.tsx / CommandPalette.tsx / Sidebar.tsx / Topbar.tsx / ExtensionsPage.tsx / lib/{api,queries,store,types}.ts`；`docs/` 新增本文件 §6.6 与 `BACKEND-HANDOFF-capability-security.md`、32 张截图；`backend/` 下有本工作流第三阶段的草稿文件与并行后端工作流的未提交改动（`api/tasks.py`、`api/extensions.py`、`api/capability.py`、`api/security.py`、`services/*`、`tests/*`、`alembic/versions/*` 等），**按用户要求暂停后端开发、不改动、不回滚、不提交其他 Agent 的成果**，交由后端 Agent 审查与统一实现。前端分支保持 `feat/desktop-workbench`，未合并 `main`、未 push。
 - 审计与合并建议：`git diff main...feat/desktop-workbench --stat`；本分支等待用户审计与确认后再合并，未自动合并 `main`，未推送远程。
 
 ---
@@ -311,5 +453,30 @@ npm run desktop:build      # 等价于 npx tauri build
 | `quota-accounts.png` / `quota-platforms.png` | 账户与额度（Codex 窗口 / WorkBuddy 积分 / 来源状态）、平台能力 |
 | `quota-trend.png` / `light-quota-trend.png` | 历史趋势：按天聚合、7 天窗口补空日、估算/模拟图例 |
 | `quota-records.png` / `quota-snapshots.png` | 明细记录与快照 |
-| `extensions.png` | 扩展中心：MCP / Skills / 连接器均诚实标注「需要后端接口」 |
+| `extensions.png` | 扩展中心（第二阶段截图，页面文案此后已迁移至能力中心，最新见 `extensions-updated.png`） |
 | `delivery.png` | 交付中心：待审批/已交付/待合并/成果统计与真实任务操作 |
+
+### 12.1 第三阶段截图（能力中心与安全中心）
+
+深色为 `xxx.png`，浅色为 `light-xxx.png`（各 16 张，均由隔离后端 `.tmp/cap-data` + Vite 5175 的真实运行产出）。
+
+| 文件 | 说明 |
+| --- | --- |
+| `capabilities-experts.png` / `light-capabilities-experts.png` | 能力中心 · 专家管理：12 分类、内置模板列表与专家配置详情 |
+| `capabilities-experts-domain.png` / `light-capabilities-experts-domain.png` | 专家详情 · 领域分类与工具权限（后端校验说明、无内置模板分类） |
+| `capabilities-skills.png` / `light-capabilities-skills.png` | 能力中心 · Skills：7 分类、说明/场景/许可/依赖/能力矩阵，只读且未实现动作禁用 |
+| `capabilities-skills-scope.png` / `light-capabilities-skills-scope.png` | Skills · 启用范围展开（只读展示，写入需后端接口） |
+| `capabilities-plugins.png` / `light-capabilities-plugins.png` | 能力中心 · 插件与连接器：MCP 列表与未安装/未授权连接器（需要后端接口） |
+| `capabilities-plugins-detail.png` / `light-capabilities-plugins-detail.png` | MCP 服务器详情：真实握手状态、协议版本与可用工具（`fake-tools`） |
+| `capabilities-plugins-register.png` / `light-capabilities-plugins-register.png` | MCP 注册表单与「测试连接（不保存）」 |
+| `capabilities-devtools.png` / `light-capabilities-devtools.png` | 能力中心 · 开发工具：能力矩阵（不可用项）、本次调用能力、资源消耗与测试结果 |
+| `security-overview.png` / `light-security-overview.png` | 安全中心总览：6 态来源计数、honesty 三条说明、异常提醒、权限清单 |
+| `security-source-detail.png` / `light-security-source-detail.png` | 可信来源白名单：来源行展开（依赖、声明权限、签名未核验、未实现动作标注） |
+| `security-source-form.png` / `light-security-source-form.png` | 登记来源表单：权限预设、待审核说明、空名内联校验 |
+| `security-approval-dialog.png` / `light-security-approval-dialog.png` | 操作审批弹窗：影响范围、风险、可选权限范围、「审批尚不可在后端强制执行」警告 |
+| `security-overview-after-approval.png` / `light-security-overview-after-approval.png` | 审批请求（仅记录审计）提交后的总览状态 |
+| `security-audit.png` / `light-security-audit.png` | 安全审计日志：筛选、分页、后端脱敏说明、本地 CSV 导出 |
+| `extensions-updated.png` / `light-extensions-updated.png` | 扩展中心：能力迁移到能力中心的说明与部分可用状态 |
+| `command-palette-security.png` / `light-command-palette-security.png` | `Ctrl+K` 命令面板搜索「安全中心」并深链跳转 |
+| `capabilities-connectors.png` / `light-capabilities-connectors.png` | **本轮新增**：插件与连接器页「连接器 · 扩展目录」视图：真实连接器状态（GitHub / 文档 / 搜索 / 科研数据 / Figma / 数据库 / Playwright 本地探测）、扩展目录（可安装 / 禁止安装）与已安装列表 |
+| `security-source-history.png` / `light-security-source-history.png` | **本轮新增**：来源版本、差异与回滚弹窗（版本快照表、双版本选择与差异） |

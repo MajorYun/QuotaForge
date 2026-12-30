@@ -88,6 +88,10 @@ Task 1─* Approval（审批/驳回/重分配/超预算审批记录）
 UsageRecord *─1 Account/Provider/Model/Role/Task/Project（可空）
 QuotaBlock *─1 Account/Provider（统一额度块：percent_window/credits/tokens/money，按 block_key 唯一）
 QuotaSnapshot *─1 Account/Provider（额度块历史快照）
+MCPServer（stdio MCP 服务器注册表；可选 source_id 绑定可信来源）
+TrustedSource（可信来源治理记录：review_state/signature_state/scan_state/permissions）
+SecurityAuditEvent（追加写安全审计日志，写入与读取双向脱敏）
+SecurityApproval（操作审批授予：action/target/scope/state/expires_at，供策略层校验）
 AppSetting（运行时可调设置）
 ```
 
@@ -96,7 +100,8 @@ AppSetting（运行时可调设置）
 - **Task 持久化全部调度状态**：状态、反馈列表、测试报告、审计报告、分支、worktree 路径、会话 id、重试次数、base commit。进程重启不丢任何现场。
 - **TaskEvent 追加写**：所有 Agent 事件、状态变更、重试、合并动作都有序落库，并经 WebSocket 广播。
 - **Account.quota_\***：`quota_limit`（可为空 = 未知）、`quota_used_manual`、`quota_unit`、`quota_source`；系统实时计算 `used = manual + Σ 记录的用量`（按单位选择 credits / cost_usd / tokens）。第二阶段的 `QuotaBlock`/`QuotaSnapshot` 由 `quota_model.account_quota_view` 汇总为统一 `quota` 对象（`blocks` 优先于旧标量字段；`remaining` 取最紧的百分比窗口）。
-- **Role 版本化**：每次 PATCH 自增 `version` 并把完整快照写入 `role_versions`；支持复制与恢复任意历史版本。
+- **Role 版本化**：每次 PATCH 自增 `version` 并把完整快照写入 `role_versions`；支持复制与恢复任意历史版本。`/api/experts` 的创建/编辑/复制同样写入 `RoleVersion` 快照。
+- **来源启用门禁（策略执行层）**：`services/policy.py` 为纯函数策略层——`trusted_builtin/reviewed` 来源可直接启用；`pending/unknown` 需存在针对该来源的有效 `source.enable` 审批；`disabled/risk` 硬拒绝。MCP 服务器绑定 `source_id` 后，创建/更新启用与引擎注入链路（`context_for` / `usable_servers_for_role` / `codex_mcp_config`）均执行该门禁，失败即不注入（fail-closed）。
 
 ## 5. 统一 ProviderAdapter 接口
 
@@ -216,6 +221,7 @@ class ProviderAdapter:
 - **新增平台**：在 `app/providers/` 实现 `ProviderAdapter` 子类 → 在 `registry.ADAPTERS` 与 `PROVIDER_KINDS` 注册元数据/配置字段 → 在 `providers.py` 的 `AUTH_MODES_BY_KIND` 添加认证方式。无需改动调度器。
 - **新增角色模板**：在 `services/prompts.py` 的 `ROLE_TEMPLATES` 增加条目；`teams.py` 的 `TEMPLATE_PREFS` 可配置模型能力偏好。
 - **新增运行时设置**：`services/seed.py` 的 `DEFAULT_SETTINGS` + `schemas.SettingsUpdate` + `engine._setting` 读取。
+- **新增 MCP 工具服务**：在「扩展中心」注册 stdio 服务器（或调用 `POST /api/extensions/mcp`）并 `check` 握手；在角色 `allowed_tools` 增加 `mcp:<server>` 或 `mcp:<server>:<tool|prefix*>` 完成绑定。引擎 `_with_mcp_context` 只注入 `enabled` 且 `status=connected` 的服务器；Codex 适配器通过 `thread/start|resume`、`turn/start` 的官方 `config.mcp_servers.<name>` 传递，参数经 `python -m app.services.mcp_client --server <name>` 转发并解析本机加密密钥。
 - **数据库变更**：修改 `models.py` 后执行 `alembic revision --autogenerate -m "..."`，应用启动会自动 `upgrade head`。
 
 ## 11. 已知限制
@@ -224,5 +230,6 @@ class ProviderAdapter:
 - WorkBuddy 多账号只能依赖官方 CLI 自身的登录态（当前按操作系统用户隔离）；Codex 多账号可通过账号 `config.codex_home` 指向不同 `CODEX_HOME` 实现。
 - OpenAI-compatible 适配器只能生成文本（规划/审计/文档），不能直接修改仓库文件；若将其绑定到 `developer` 等需要写文件的任务角色，交付物检查会失败并如实报告。
 - 验证命令的隔离强度为：参数数组（无 shell）+ 二进制白名单 + 危险模式拒绝 + 脱敏环境变量 + 工作目录 + 超时与进程树清理；Windows / Linux 上未使用容器或 seccomp，不在操作系统层面做文件系统级沙箱（CLI 自身的沙盒由平台提供，如 Codex 的 `workspace-write`）。
+- MCP 扩展仅支持 `stdio` 传输（不实现 HTTP/SSE 远程传输）；`skills` / `connectors` 在扩展中心如实标记为 `unavailable`，没有接口。MCP 连接检查会在本机真实启动子进程，等效于执行所注册的命令——只注册可信的服务器。
 - 本地单用户应用，没有登录鉴权；请保持仅监听 `127.0.0.1`。
 - 依赖项 `awaiting_approval` 视为已满足意味着下游任务基于计划基准提交而不是前置任务的未合并分支执行；跨任务共享文件若发生冲突会在合并阶段被安全拦截，需要人工处理或调整路径规划。

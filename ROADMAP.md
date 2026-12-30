@@ -61,7 +61,7 @@
 ### M5 完整 UI 优化、安全加固、自动化测试与发布文档 — 后端 ✅ / 前端由独立工作流负责
 
 - [x] 安全加固（凭据、命令守卫、路径穿越、脱敏、安全合并、CSP sandbox、nosniff）
-- [x] pytest 单元 + 集成 + 端到端全部通过（M0–M5 基线 57 项；第二阶段新增额度模型/服务/工作台扩展后收集约 105 项）
+- [x] pytest 单元 + 集成 + 端到端全部通过（M0–M5 基线 57 项；第二阶段新增额度模型/服务/工作台扩展后收集约 105 项；MCP 扩展中心 10 项 + 能力/安全 7 项 + 安全策略/审批/导出/技能文件 12 项 + 平台扩展 8 项，当前收集 142 项）
 - [x] 真实 uvicorn + WebSocket 端到端冒烟通过
 - [x] README / ARCHITECTURE / SECURITY / ROADMAP / 中文部署说明 / API 契约 / 示例配置 / MIT LICENSE
 - [x] GitHub Actions CI（后端测试矩阵 + 前端构建/测试）
@@ -75,12 +75,30 @@
 - [x] Codex 官方额度：App Server `account/rateLimits/read`、`account/rateLimits/updated` 稀疏推送深合并并落库广播、5 小时/周窗口与重置时间、点数与重置权益，套餐以官方 `planType` 为准不硬编码
 - [x] WorkBuddy 积分：解析 `_meta.codebuddy.ai/sessionCost` 会话积分；余额无官方接口 → 未知 + 手动补录（`PUT /api/accounts/{id}/quota/blocks`）
 - [x] 同步触发点：启动、任务/审计结束、App Server 推送、手动刷新（`POST /api/quota/sync`、`POST /api/accounts/{id}/quota/sync`）；不做高频轮询
-- [x] 调度与预算：按 `account_priority` 评分；账号/任务预算耗尽暂停（`quota_exceeded`）；超预算须用户批准（`POST /api/tasks/{id}/budget-overrun`）
+- [x] 调度与预算：按 `account_priority` 评分；账号/任务预算耗尽暂停（`quota_exceeded`）；超预算须用户批准（`POST /api/tasks/{id}/budget-overrun`，`scope=task|account` 区分任务/账号预算，账号预算只能由 `scope=account` 解除）
 - [x] 合法重新分配：`GET /api/tasks/{id}/reassign-candidates` + `POST /api/tasks/{id}/reassign`，仅同平台、目标账号可用且未耗尽，拒绝跨平台
 - [x] 低额度/即将到期提醒：`quota_alert`（同一状态只推一次）；`quota_update` 同步事件
 - [x] 额度中心 API：`GET /api/quota/center|filters|detail|snapshots`、`GET /api/quota/blocks`；额度中心/四区工作台/扩展/交付前端页面与终端 WS、Git 历史只读接口
 - [x] 测试：额度模型纯函数、额度服务同步/快照/重分配/超预算审批、额度 WS 事件、工作台扩展端点
 - 验证：`tests/test_quota_model.py`、`tests/test_quota_service.py`、`tests/test_workbench_ext.py` 等通过；真实 Codex / WorkBuddy 账号本机未登录/未安装 CLI，未做真实验证
+
+### M6.1 扩展中心：MCP 服务器注册与真实握手 — ✅ 后端完成
+
+- [x] `/api/extensions/summary|mcp|mcp/test|mcp/{id}|mcp/{id}/check|mcp/{id}/config`；`mcp_update` WS 事件
+- [x] 真实 stdio JSON-RPC 握手（`initialize` → `notifications/initialized` → `tools/list`），失败如实报错并清空工具列表；注册状态初始 `unknown`，不乐观标记
+- [x] 密钥类 env（TOKEN/KEY/SECRET/PASSWORD/CREDENTIAL/AUTH）写入加密存储，接口只回 `env_keys`；公开配置只给 `codex_toml` 与变量名
+- [x] 角色 `allowed_tools` 的 `mcp:<server>[:<tool|prefix*>]` 绑定；仅 `enabled` + `connected` 注入任务卡片与 Codex `config.mcp_servers.<name>`
+- [x] `skills` / `connectors` 如实标记能力：`skills` 为 `read_only`（只读清单/SKILL.md 可用，安装/更新不可用），`connectors` 为 `unavailable`，不伪造
+- 验证：`tests/test_extensions_mcp.py`（10 项：真实握手、配置变更重置、密钥不外显、失败/超时、角色过滤、提示注入、预算 scope）通过
+
+### M6.2 能力中心与安全中心（后端统一实现） — ✅ 后端完成
+
+- [x] 能力中心：专家分类 12 个（无模板分类如实标注）、专家 CRUD/复制/收藏/版本快照、`allowed_tools` 词表与 `ROLE_TEMPLATES` 全覆盖、Skills 只读清单 + 本机实时探测 + `SKILL.md`/附件只读读取、开发工具真实能力矩阵
+- [x] 安全中心：可信来源生命周期（登记/更新/审核/停用/撤销/隔离）、SQL 过滤与 `before_id` 分页的审计日志、CSV/JSON 脱敏导出、操作审批（`/api/security/approvals` + `/decide`）、来源启用门禁（`pending/unknown` 需审批，`disabled/risk` 硬拒绝）、MCP `source_id` 绑定与注入链路 fail-closed、审计脱敏扩展（xox/AIza/JWT/私钥/`password=` 等）
+- [x] 迁移：`7c1a9e5d2b04`（`security_approvals` + `mcp_servers.source_id`），已验证全新库、回退往返与既有基线库升级
+- 验证：`tests/test_security_policy.py`（12 项）、`tests/test_capability_security.py`（7 项）、`tests/test_extensions_mcp.py`（10 项）通过；真实 Codex/WorkBuddy 调用仍未验证
+- 并行后端工作流已实现剩余接口（`tests/test_platform_ext.py` 8 项）：托管技能安装/导入/导出/更新/回滚/卸载/写入/版本 diff/启用范围/专家绑定、连接器凭据授权与真实测试、扩展目录与按来源门禁安装、来源版本/diff/回滚/文件清单、MCP 配置版本与 diff、受守卫 Git 写操作、Python pdb 调试桥
+- 仍未实现（后续）：连接器工具执行注入任务链路、任务执行链路逐工具权限交集强制、来源签名校验流水线
 
 ## 后续计划（M6+ 候选）
 

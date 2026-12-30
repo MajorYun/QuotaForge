@@ -65,6 +65,7 @@
 | `team_update` | `{team_id, deleted?}` |
 | `project_update` | `{project_id, deleted?}` |
 | `plan_update` | `{plan_id, project_id}` |
+| `mcp_update` | `{server_id, name, status}` —— MCP 服务器注册/更新/删除/连接检查结果变化后发布；`status` 为 `unknown\|connected\|error\|unsupported\|deleted` |
 | `artifact` | `{artifact: Artifact}` |
 | `settings_update` | `{runtime}` |
 
@@ -254,8 +255,8 @@
 | `POST /api/tasks/{id}/merge` | 冲突处理后重试合并 |
 | `POST /api/tasks/{id}/reject` | `{note}` 用户验收驳回：还有重试次数 → `rework`（反馈写入任务），否则 `cancelled` 并清理工作区 |
 | `GET /api/tasks/{id}/reassign-candidates` | 合法重新分配候选：`{task_id, task_status, error_code, candidates:[{account_id, label, status, remaining, unit, quota_source, next_reset_at, expiring, used_before, score, reason, status_detail}], note}`。**仅列出同一平台下其他 `active/unknown` 且未耗尽的账号**，按 `account_priority` 评分排序；不会跨平台，也不会绕过平台额度限制 |
-| `POST /api/tasks/{id}/reassign` | `{account_id, note?}` 用户批准的同平台重新分配：仅当任务处于 `quota_exceeded/blocked/pending/paused` 时可调用；目标账号必须在同一平台、状态可用且未耗尽，否则 409（跨平台返回 409 `invalid_account`）；成功后角色账号切换、写入 `Approval(action="reassign")` 与 `reassign` 任务事件并重新排队 → `Task` |
-| `POST /api/tasks/{id}/budget-overrun` | `{approved: bool, note?}` 用户对超预算继续执行的审批：记录 `Approval(action="overrun_approve"\|"overrun_reject")`，把决定写入 `task.audit_report.budget_overrun_approved` 与账号 `config.budget_overrun_approved`；`approved=true` 且任务因 `budget_exhausted`/`account_budget_exhausted` 暂停时恢复为 `pending`，并写入 `budget_overrun` 任务事件 → `Task` |
+| `POST /api/tasks/{id}/reassign` | `{account_id, note?}` 用户批准的同平台重新分配：仅当任务处于 `quota_exceeded/blocked/pending/paused` 时可调用；目标账号必须在同一平台、状态可用且未耗尽，否则 409（跨平台返回 409 `invalid_account`；绑定平台已禁用返回 409 `provider_disabled`）；成功后角色账号切换、写入 `Approval(action="reassign")` 与 `reassign` 任务事件并重新排队 → `Task` |
+| `POST /api/tasks/{id}/budget-overrun` | `{approved: bool, note?, scope?: "task"\|"account"}`（默认 `task`）超预算审批：记录 `Approval(action="overrun_approve"\|"overrun_reject")`（账号范围时 action 追加 `_account` 后缀），写入 `task.audit_report.budget_overrun_approved` / `budget_overrun_scope`；仅 `scope="account"` 时才写账号 `config.budget_overrun_approved`（影响绑定该账号的其它任务）。`approved=true` 且任务因 `budget_exhausted`/`account_budget_exhausted` 暂停时恢复为 `pending`，由调度器在下一拍按剩余阻塞（任务预算或账号预算）重新判定；写入带 `scope` 的 `budget_overrun` 任务事件 → `Task`；非法 `scope` 返回 400 |
 
 **Task 对象（核心字段）**
 ```json
@@ -350,8 +351,188 @@
 ### 调度与预算相关约束
 
 - 调度前按 `account_priority`（`services/quota_model.py`）对可用账号评分；账号额度耗尽时该账号下所有未完成任务暂停为 `quota_exceeded`，不会跨平台绕过，只能通过 `GET /tasks/{id}/reassign-candidates` + `POST /tasks/{id}/reassign` 在同一平台其他可用账号间合法重新分配。
-- 任务预算耗尽（`budget_limit` 或账号 `config.budget_limit`）暂停为 `quota_exceeded`（`error_code=budget_exhausted` / `account_budget_exhausted`），必须由用户 `POST /api/tasks/{id}/budget-overrun` 批准才能继续。
+- 任务预算耗尽（`task.budget_limit`）暂停为 `quota_exceeded`（`error_code=budget_exhausted`），账号预算耗尽（`account.config.budget_limit`）暂停为 `account_budget_exhausted`。两者独立：任务范围审批（`scope=task`）只解除任务预算，账号预算必须用 `scope=account` 审批，不会因任务审批被绕过。预算暂停不会把账号本身标成 `quota_exceeded`，也不会伪造官方额度状态。
 - 低额度（≤15%）与额度块 14 天内到期通过 `quota_alert` 推送；同一状态只推一次。
+
+## 6.2 扩展中心：MCP 服务器（真实握手，不做假连接）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/extensions/summary` | 扩展能力如实汇总：`{mcp:{state:"available", supported_transports:["stdio"], server_count, connected_count, note}, skills:{state:"available", read_only:false, note, capabilities:{...}}, connectors:{state:"available", note, kinds}}`。`skills` 报告内置技能只读可读 + 托管技能支持安装/导入/导出/更新/回滚/卸载/写入/启用范围；`connectors` 报告凭据授权、真实连接测试与工具查询（工具执行注入尚未接入任务链路） |
+| `GET /api/extensions/mcp` | `{servers: MCPServer[], supported_transports:["stdio"], note}`；每个服务器附加 `source_name`/`source_state`（未绑定来源时为空字符串） |
+| `POST /api/extensions/mcp` | 201，注册服务器：`{name?, label, description?, transport:"stdio", command:[argv...], args?[], cwd?, env?:{KEY:值}, allowed_tools?[], enabled?, source_id?}`。`name` 缺省由 label 生成（`^[a-z0-9][a-z0-9_-]{1,39}$`，重复 409）；`command` 必须是 argv 数组（不接受 shell 字符串）。名称匹配 `TOKEN\|KEY\|SECRET\|PASSWORD\|PASSWD\|CREDENTIAL\|AUTH` 的 env 值写入本机加密 `SecretStore`，接口只回 `env_keys`，从不回显值或引用。新注册状态为 `unknown`，**不会自动连接**。绑定 `source_id` 且 `enabled=true` 时由后端执行来源启用门禁（见 §6.4）：未审核来源返回 400（`detail` 说明原因；取得有效 `source.enable` 审批后放行并写审计事件），`disabled`/`risk` 来源硬拒绝 |
+| `POST /api/extensions/mcp/test` | 保存前试连：`{command, args?, cwd?, env?}` → 真实启动一次并完成 MCP 握手，返回 `{status, protocol_version, server_info, tools[], error, detail, note}`，不保存配置 |
+| `GET /api/extensions/mcp/{id}` | `MCPServer` 公共视图（同 `public_server`，附加 `source_name`/`source_state`） |
+| `PATCH /api/extensions/mcp/{id}` | 更新 `label/description/command/args/cwd/env/allowed_tools/enabled/source_id` 中任意字段（`env` 整体替换，传 `null`/空对象清空；`source_id=null` 解除绑定）；修改命令/env 后状态重置为 `unknown`，需重新 `check`；启用（或绑定来源后保持启用）时同样执行来源启用门禁，被拒返回 400 |
+| `DELETE /api/extensions/mcp/{id}` | 删除服务器并清理其 secret 引用 → `{deleted:true, server_id, name}` |
+| `POST /api/extensions/mcp/{id}/check` | 真实连接检查：spawn → `initialize` → `notifications/initialized` → `tools/list`；成功落库 `status="connected"`、`protocol_version`、`server_info`、`tools[]`；失败落库 `status="error"`、`last_error`（脱敏）并清空 `tools`；非 stdio 传输返回 `status="unsupported"`。返回 `{server, status, checked, error}` |
+| `GET /api/extensions/mcp/{id}/config` | 公开配置片段（不含密钥值）：`{name, transport, server:{command,args,cwd?,env?:[变量名]}, codex_toml, note}`，`codex_toml` 为 `[mcp_servers.<name>]` 的 Codex `config.toml` 片段（`env` 仅列变量名） |
+
+**MCPServer 公共视图**：`{id, name, label, description, transport, command, args, cwd, env_keys[], allowed_tools[], enabled, status: unknown|connected|error|unsupported, status_detail, protocol_version, server_info, tools:[{name, description, schema?}], source_id: int|null, last_checked_at, last_error, created_at, updated_at}`。
+
+**角色绑定与 Codex 注入**
+
+- 角色 `allowed_tools` 中写 `mcp:<server>` 或 `mcp:<server>:<tool>` / `mcp:<server>:<prefix*>` 即声明使用该服务器；只有 `enabled=true`、`status="connected"` 且来源门禁通过（未绑定来源，或绑定来源为 `trusted_builtin`/`reviewed`，或处于可审批状态且存在有效 `source.enable` 审批）的服务器才会被注入。
+- 引擎 `_with_mcp_context(role, context)` 在每次执行前把 `mcp_servers` 说明写入任务卡片（只列可用/状态），并把 `mcp_names` 与 `mcp_config{name:{command,args,cwd,env,filtered_tools}}` 放入 `TaskRequest.context`；Codex 适配器在 `thread/start`、`thread/resume`、`turn/start` 的官方 `config` 字段里注入 `mcp_servers.<name>`（`command = 当前 Python`，`args = ["-m","app.services.mcp_client","--server",<name>]`，经 `mcp_client --server` 转发到真实服务器并解析本机密钥）。
+- 未检查/已禁用/连接失败/来源未审核或已停用的服务器只在任务卡片里标注状态，不会被注入（`context_for` 输出「来源未审核或已停用，暂不可用」）；其它平台适配器只在任务卡片做如实文字说明，不伪造调用能力。
+- 发送给 Codex 的 `env` 仅在引擎自有的数据库连接上解析本机密钥；公开 API / 序列化对象不解析。
+
+## 6.3 能力中心：专家、Skills 与开发工具
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/experts/categories` | 12 个专家分类（`key,label,description,templates[],has_template,note`）+ 工具词表 `tools[]`。无模板分类 `has_template=false` 并在 `note` 说明原因 |
+| `GET /api/experts?category=&query=&favorite=` | `{experts[], templates, custom, team_roles, categories[], note}`。内置模板 6 个（`ROLE_TEMPLATES`），自定义专家即 `roles` 表真实角色；`Expert` 字段：`id, kind: template\|team_role\|custom, role_id, team_id, team_name, template_key, name, title, description, categories[], category_labels[], allowed_tools[], permissions, reasoning_level, budget_limit, max_concurrency, source: builtin_template\|role, builtin, favorite, mcp_servers[], system_prompt, version` |
+| `POST /api/experts` | 201 创建自定义专家（真实 `Role` 行 + 写入 v1 `RoleVersion` 快照）。无团队时 400；`category` 非法 400；`template_key` 非法归一为 `custom` |
+| `PATCH /api/experts/{expert_id}` | 更新 `name/title/description/category/system_prompt/allowed_tools/permissions/reasoning_level/budget_limit/max_concurrency`，可选 `note` 作为版本备注；`permissions` 浅合并；`version+1` 并写入 `RoleVersion` 快照。内置模板（非 `role-` 前缀）400 |
+| `POST /api/experts/{expert_id}/duplicate` | 201 复制模板或角色为新的自定义角色（名称加「（副本）」，写入 v1 `RoleVersion`），无团队 400 |
+| `DELETE /api/experts/{expert_id}` | 仅允许删除非内置 `role-*` → `{deleted:true, expert_id}`；模板/内置角色 400 |
+| `GET /api/experts/{expert_id}/versions` | `{role_id, current_version, versions:[{id, version, note, created_at, snapshot}]}`（内置模板返回空列表 + `note`） |
+| `POST /api/roles/{role_id}/favorite` | `{favorite:bool}` → `{role_id, favorite}`（仅 `roles.favorite` 列；内置模板不可收藏） |
+| `GET /api/skills?category=&query=` | `{skills[], categories[]（7 类）, capabilities{...}, total, note}`。清单 = 内置本地技能（`managed=false, writable=false`，`status` 每次请求实时探测本机真实 `SKILL.md`：找到才 `installed`，否则 `external` 并说明未找到）+ 托管技能（`managed=true`，可写，带版本快照）。`note` 说明内置只读、托管可管理 |
+| `GET /api/skills/{skill_key}` | `{skill, capabilities}`，不存在 404 |
+| `GET /api/skills/{skill_key}/file?path=SKILL.md` | 只读读取技能目录内 UTF-8 文本文件：`{path, content, encoding:"utf-8", size, sha256}`。路径限制在技能目录内（穿越/绝对路径 400），非 UTF-8 或超过 1,000,000 字节 400，文件不存在 404，技能未安装 404 |
+| `GET /api/skills/{skill_key}/attachments` | `{skill_key, files:[{path, kind: skill_md\|script\|doc\|config\|asset, size, sha256}], total, note}`；仅列真实文件元数据，不执行脚本；技能未安装 404 |
+| `PUT /api/skills/{skill_key}/file` | 写入托管技能目录内文本文件（含 `SKILL.md`），请求 `{path, content, expected_sha256?}`；带 sha256 冲突检测与版本快照；内置/仓库/用户目录技能保持只读（不可写） |
+| `GET /api/skills/{skill_key}/versions` | 托管技能版本快照列表 |
+| `GET /api/skills/{skill_key}/diff?from=&to=` | 版本间差异（代码 / 依赖 / 权限） |
+| `POST /api/skills/install` | 201 从本机目录或 Git 仓库安装为托管技能（需含 `SKILL.md`） |
+| `POST /api/skills/import` | 201 上传 zip 导入为托管技能（拒绝越界路径） |
+| `GET /api/skills/{skill_key}/export` | 导出技能目录与元数据为 zip |
+| `POST /api/skills/{skill_key}/update` | 用新 zip 包或本机目录更新托管技能，旧版本保留快照 |
+| `POST /api/skills/{skill_key}/rollback` | 回滚到历史版本快照 |
+| `DELETE /api/skills/{skill_key}` | 卸载托管技能并解除专家启用绑定 |
+| `GET/PUT /api/skills/{skill_key}/scope` | 读取/设置技能启用范围 `{expert_ids[], project_ids[]}` |
+| `PUT /api/experts/{expert_id}/skills` | 专家-技能绑定 `{skills: string[]}`（同步写入角色 `allowed_tools` 的 `skill:<key>`） |
+| `GET /api/devtools` | 开发工具真实能力矩阵：`tools[]`（`state: available\|readonly\|guarded\|unavailable`，含 `endpoint`/`note`）、`mcp:{connected, note}`、`recent_tool_events[]`。当前 Git 写操作为 `guarded`、Python pdb 调试为 `available` |
+
+**工具词表（`GET /api/experts/categories` 的 `tools`）**：`read_files, write_files, write_docs, write_assets, run_tests, run_commands, propose_plan, review, image_generation, write_tests, inspect_diff, report_findings, changelog`。覆盖 `ROLE_TEMPLATES.allowed_tools` 中全部真实取值（测试强制校验），并保留 MCP 命名空间 `mcp:<server>[:<tool>]` 与技能绑定 `skill:<key>`。
+
+**Skills 能力矩阵（`capabilities`）**：`read`、`read_file`、`attachments`、`edit_skill_md`、`install`、`import`、`export`、`update`、`rollback`、`uninstall`、`enable_scope` 均为 `available`（写入与管理仅作用于托管技能；内置/仓库/用户目录技能保持只读）。实现见 `services/skill_manager.py`，测试见 `tests/test_platform_ext.py` 与 `tests/test_security_policy.py`。
+
+## 6.5 第三阶段扩展接口（并行后端实现，摘要）
+
+以下接口由并行后端工作流实现并由 `backend/tests/test_platform_ext.py` 覆盖，详细字段以路由实现为准：
+
+- **扩展目录与安装**：`GET /api/extensions/catalog`、`POST /api/extensions/install`、`GET /api/extensions/installed`、`DELETE /api/extensions/installed/{id}`；安装前校验来源 `review_state`（未审核/风险来源拒绝启用，策略见 §6.4）。
+- **MCP 配置版本**：`GET /api/extensions/mcp/{id}/versions`、`GET /api/extensions/mcp/{id}/diff?from=&to=`。
+- **连接器**：`GET /api/connectors`、`POST /api/connectors/{kind}/authorize`、`POST /api/connectors/{kind}/test`、`GET /api/connectors/{kind}/tools`、`DELETE /api/connectors/{kind}/authorization`；凭据经 `SecretStore`，连接测试真实发起，工具执行注入尚未接入任务链路。
+- **来源版本与文件清单**：`GET /api/security/sources/{id}/versions`、`GET /api/security/sources/{id}/diff`、`POST /api/security/sources/{id}/rollback`、`GET /api/security/sources/{id}/files`。
+- **Git 写操作（受守卫，写审计日志）**：`POST /api/projects/{id}/git/stage`、`/commit`、`/push`、`/pr`。
+- **Python pdb 调试桥**：`POST /api/projects/{id}/debug/start`、`/debug/command`、`/debug/stop`、`GET /api/projects/{id}/debug/session`。
+
+## 6.4 安全中心：可信来源、审计日志与操作审批
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/security/overview` | 安全总览：`state_counts{trusted_builtin, reviewed, pending, disabled, risk, unknown}`、`source_count/pending_count/risk_count/unknown_count`、`sources/pending_sources/risk_sources[]`、`mcp_unverified[]`、`mcp_disabled[]`、`approval_counts{pending, approved, rejected, expired}`、`pending_approvals[]`、`recent_events[]`（最近 50 条）、`review_states`、`honesty{signature, scan, trust_basis}` |
+| `GET /api/security/sources` | `{sources[], states}` |
+| `POST /api/security/sources` | 201 登记来源（默认 `review_state=pending`、`signature_state=unknown`、`scan_state=not_run`）；同名 409；非法状态 400 |
+| `PATCH /api/security/sources/{id}` | 更新 `review_state/note/locked/pinned_version/scan_state/scan_detail/permissions`；非法状态 400；写审计事件 |
+| `POST /api/security/sources/{id}/approve` | `pending/unknown/risk → reviewed` 并更新 `reviewed_at`；`trusted_builtin`、已 `reviewed`、`disabled`（已锁定）均返回 400 并说明原因 |
+| `POST /api/security/sources/{id}/disable` | 紧急停用：`review_state=disabled` 且 `locked=true` |
+| `POST /api/security/sources/{id}/revoke` | 撤销信任：`review_state=unknown`、`locked=false` |
+| `POST /api/security/sources/{id}/quarantine` | 隔离处置：立即置 `disabled` + `locked=true`，写 `severity=danger` 审计事件；`trusted_builtin` 400 |
+| `GET /api/security/events?kind=&severity=&query=&limit=&before_id=` | SQL 侧过滤与分页：`{events[], total（过滤后总数）, has_more, next_before_id}`；`limit` 1–500；`query` 对 `subject/action/detail` 做字面 LIKE 匹配（`%`/`_` 已转义） |
+| `GET /api/security/events/export?format=csv\|json&kind=&severity=&query=&limit=` | 导出过滤后的审计事件（已脱敏）：`format=json`（默认）返回 `{exported_at, count, events[]}`；`format=csv` 返回带 BOM 的 CSV（列：`id,at,kind,severity,actor,subject,action,detail,scope,outcome,extra`，对 `= + - @` 开头单元格加 `'` 前缀防公式注入）。其他 `format` 400 |
+| `POST /api/security/events` | 201 追加审计事件；`detail` 在写入与读取时均经 `redact` 脱敏（`sk-*`、`Bearer`、`ghp_*`、`AKIA*`、`xox*-`、`AIza*`、JWT、私钥块、`password=`/`api_key=` 等） |
+| `GET /api/security/approvals?state=&action=&limit=` | `{approvals[], total, actions[], states[]}`；`state` 支持 `pending/approved/rejected/expired`（已过期的 approved 显示为 `expired`） |
+| `POST /api/security/approvals` | 201 发起操作审批：`{action, target, scope?, risk?, requested_permission?, reason?, expires_at?}`。`action` 取值 `source.enable\|mcp.enable\|extension.install\|tool.run`；`target` 必填；`risk` 取值 `low\|medium\|high`；`expires_at` 必须晚于当前时间；非法参数 400。写 `approval.request` 审计事件 |
+| `POST /api/security/approvals/{id}/decide` | 决策：`{approved: bool, note?, decided_by?}` → `state=approved\|rejected`；已处理 409；已过期 409 并置 `expired`；写 `approval.approve`/`approval.reject` 审计事件 |
+
+**来源启用门禁（后端强制，`services/policy.py`）**
+
+- `trusted_builtin` / `reviewed`：允许启用；
+- `pending` / `unknown`：默认拒绝（400，`code=approval_required`）；仅当存在针对该来源的**有效** `source.enable` 审批（`state=approved`、`target` 等于来源名、`scope=global` 或匹配、未过期）时放行，并写一条 `source.enable` 审计事件记录所用审批编号；
+- `disabled` / `risk`：硬拒绝（即使有审批也不放行），需先解除锁定/解决风险并重新审核。
+- 审批匹配、权限交集 `permission_gaps(granted, required)` / `intersect_permissions(granted, requested)`（支持 `*` 与 `files.*` 通配）均为纯函数，见 `services/policy.py` 与 `backend/tests/test_security_policy.py`。
+
+**前端待同步文案（前端工作流处理）**：`AuditLog.tsx` 中「过滤在 Python 侧执行 · 最多读取最近 400 条」已过时（现为 SQL 过滤 + `before_id` 分页）；`SkillsPanel.tsx` 的 SKILL.md 预览可改为调用 `GET /api/skills/{key}/file`；`ApprovalDialog.tsx` 可改为调用 `/api/security/approvals`；`SourceTable.tsx` 可增加「隔离」按钮（`POST /api/security/sources/{id}/quarantine`）。
+
+---
+
+## 6.5 平台扩展：托管技能、连接器、扩展目录、Git 写操作与调试
+
+> 2026-12-30 补齐。数据目录结构：`<QF_DATA_DIR>/skills/<key>/`（托管技能）、`skill_history/<key>/v<n>-<id>/`（版本快照）、`extensions/<name>/`（托管扩展）、`tmp/`（安装/导入临时目录）。新增表：`skill_records`、`skill_versions`、`skill_scopes`、`mcp_versions`、`trusted_source_versions`、`connectors`、`extension_installs`。
+
+### 6.5.1 托管技能（/api/skills）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/skills/install` | 201 安装托管技能：`{source_dir?, url?, ref?, key?, name?, category?, license?, dependencies?, permissions?, note?}`（`source_dir` 与 `url` 二选一；url 支持 http(s)/ssh/git@/file，`git clone --depth 1`）。目录必须含 `SKILL.md`；`key` 默认取 `SKILL.md` front matter 的 `name` / `skill.json` / 目录名 slug；与内置或已有托管技能重名 409。写 v1 快照 |
+| `POST /api/skills/import?key=&name=&note=` | 201 以原始 zip 字节（`Content-Type: application/zip`）导入；拒绝绝对路径/`..`/多根目录（400），最大 10MB、≤250 文件；写 v1 快照 |
+| `PUT /api/skills/{key}/file` | 写入托管技能内文本文件：`{path, content, expected_sha256?}` → `{saved, path, sha256, size, version}`。仅托管技能可写（内置/用户目录 403）；`expected_sha256` 不一致或文件消失 409；路径隐藏/越界 400；写后自动生成新版本快照 |
+| `GET /api/skills/{key}/versions` | `{skill_key, managed, current_version, versions:[{version, note, created_at, files_count, total_bytes}], note?}` |
+| `GET /api/skills/{key}/diff?from_version=&to_version=` | 版本差异：`{from_version, to_version, summary, code_diff:[{path,status,binary,added,removed,lines}], dependency_diff:{added,removed}, permission_diff:{added,removed}}` |
+| `POST /api/skills/{key}/update?note=` | 以原始 zip 字节更新托管技能：替换文件、`version+1`、记录快照（旧版本保留）；元数据（name/dependencies/permissions）来自新包 `SKILL.md`/`skill.json` |
+| `POST /api/skills/{key}/rollback` | `{to_version}` → 恢复该版本快照内容并记录为新版本（`version+1`，note=`回滚到 vN`） |
+| `DELETE /api/skills/{key}` | 卸载托管技能：删除目录、版本记录、范围记录并移除所有角色 `allowed_tools` 中的 `skill:<key>` |
+| `GET /api/skills/{key}/export` | 下载 zip（`<key>/...` + `<key>/skill-meta.json`）；内置技能同样可导出 |
+| `GET /api/skills/{key}/scope` | `{skill_key, expert_ids, project_ids, effective_expert_ids, updated_at}` |
+| `PUT /api/skills/{key}/scope` | `{expert_ids, project_ids}` → 校验角色/项目存在，按勾选同步各角色 `allowed_tools` 中的 `skill:<key>` 并存储项目范围 |
+| `PUT /api/experts/{expert_id}/skills` | `{skills:[key]}` → 仅 `role-*` 专家；校验技能存在；用 `skill:<key>` 替换 `allowed_tools` 中既有 `skill:*` 项，其他工具保持不变 |
+
+`GET /api/skills` 现在合并内置只读技能与托管技能（托管项带 `managed:true, writable:true, current_version`）。`SKILLS_CAPABILITIES` 全部为 `available`；内置 / 用户目录技能仍为只读（`PUT .../file` 返回 403，提示先导出后导入为托管技能）。
+
+### 6.5.2 连接器（/api/connectors）
+
+支持 7 类连接器：`github`、`docs`、`search`、`research`、`design`（Figma）、`database`、`playwright`。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/connectors` | `{connectors:[{kind,label,category,description,auth_mode,status,authorized,needs_base_url,base_url,has_secret,token_label,last_checked_at,last_error,tools:[{name,description,permission}],note}], total, connected, note}` |
+| `POST /api/connectors/{kind}/authorize` | `{token?, base_url?}`：令牌写入 SecretStore（只保存引用）；`github/design/search` 需要 token；`docs/research/database` 允许无 token；local 类型（playwright）400 |
+| `POST /api/connectors/{kind}/test` | 真实探测：github → `GET https://api.github.com/user`；design → `GET https://api.figma.com/v1/me`；docs/search/research → `GET base_url`（可选 Bearer）；database → TCP 连通性（`host:port`，不执行 SQL）；playwright → 本地 Python 包/CLI 探测。返回 `{kind, ok, status: connected|error|available|unavailable, message, checked_at}` 并写 `connector.test` 审计事件 |
+| `GET /api/connectors/{kind}/tools` | `{kind, status, connected, tools:[...], note}`（工具为声明定义，未连接也可查看） |
+| `DELETE /api/connectors/{kind}/authorization` | 删除凭据并重置为 `unauthorized` |
+
+`extensions/summary.connectors` 为 `{state:"available", kinds:[...], note}`。
+
+### 6.5.3 扩展目录与安装（/api/extensions）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/extensions/catalog` | 目录来自可信来源：`{items:[{source_id,name,kind,url,publisher,version,...,review_state,installable,dependencies,permissions,installs,note}], total, installable_count, supported_kinds:["skill","mcp","extension","plugin"], kinds:[{key,label,hint}], note}`。仅 `reviewed` / `trusted_builtin` 为 `installable` |
+| `POST /api/extensions/install` | `{source, kind?, local_dir?, name?, mcp?}`：来源非 reviewed/trusted_builtin 一律 **403**；`skill` 需 `local_dir`（含 SKILL.md，转为托管技能并绑定 source_id）；`mcp` 需 `mcp:{label,command:[...],args?,cwd?,description?}`（注册并绑定 source_id）；`extension/plugin` 需 `local_dir`（复制到 `<data_dir>/extensions/<name>/`，≤200 文件 / 5MB） |
+| `GET /api/extensions/installed` | `{installed:[{id,name,kind,source_id,source_name,version,status,local_dir,files,installed_at,note}], total}` |
+| `DELETE /api/extensions/installed/{id}` | 卸载：技能类卸载托管技能、MCP 类删除服务器、扩展类删除托管目录与记录 |
+| `GET /api/extensions/mcp/{id}/versions` | MCP 配置快照（创建/更新时写入）：`{server_id, current_version, versions:[{version,note,created_at,snapshot}]}`（快照不含凭据值） |
+| `GET /api/extensions/mcp/{id}/diff?from_version=&to_version=` | 配置差异：`{from_version, to_version, summary, code_diff:[{path,field,status,added,removed,lines}], dependency_diff（工具列表变化）, permission_diff（allowed_tools 与来源绑定变化）}` |
+
+### 6.5.4 可信来源版本 / 回滚 / 本地文件清单（/api/security）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/security/sources/{id}/versions` | `{source_id, current_version, versions:[{version,note,created_at,snapshot}]}`；登记/更新/审核/停用/撤销/隔离/回滚都会写快照 |
+| `GET /api/security/sources/{id}/diff?from_version=&to_version=` | 元数据 / 依赖 / 声明权限差异（同 VersionDiff 结构） |
+| `POST /api/security/sources/{id}/rollback` | `{to_version}` → 仅恢复 `url/publisher/version/commit/checksum/signature/pinned_version/note/dependencies/permissions/scan_state/scan_detail`；**不改变 `review_state` / `locked`**（防止回滚绕过审核），写 `source.rollback` 审计事件 |
+| `GET /api/security/sources/{id}/files` | 本地目录来源（`file://`、本机绝对路径）或 `kind=skill` 且名称/地址对应已安装技能目录时列出文件元数据（≤200 个）；其他来源 400 并说明原因 |
+
+`PATCH /api/security/sources/{id}` 扩展可编辑 `url/publisher/version/commit/checksum/signature/dependencies`（便于元数据更新、差异比较与回滚）。
+
+### 6.5.5 Git 写操作（/api/projects/{id}/git）
+
+所有写操作均需 `confirm: true`（缺失返回 400 并要求确认），执行后写入安全审计日志（`git.stage` / `git.commit` / `git.push` / `git.pr`）；失败写入 `outcome=failed` 并返回真实 Git/gh 错误。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/projects/{id}/git/stage` | `{paths:[相对路径]}` → `git add -- <paths>`；绝对路径/`..`/盘符 400 |
+| `POST /api/projects/{id}/git/commit` | `{message, paths?, confirm}` → 可选先暂存 `paths`；无已暂存更改 400；返回 `{committed, sha, message, output}` |
+| `POST /api/projects/{id}/git/push` | `{remote?="origin", branch?, confirm}` → `git push remote branch`（180s 超时）；返回 `{pushed, remote, branch, output}` |
+| `POST /api/projects/{id}/git/pr` | `{title, body?, base?, head?, confirm}` → 调用本机 `gh pr create`；未安装 gh 或未登录返回 400 真实原因 |
+
+### 6.5.6 Python pdb 调试桥（/api/projects/{id}/debug）
+
+真实 `python -I -m pdb <script> [args]` 子进程（非 DAP）；脚本必须是项目目录内相对路径的 `.py` 文件；每个项目只保留最近一个会话（最多 4 个全局会话）。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/projects/{id}/debug/start` | `{script, args?}` → `{session_id, script, args, state: paused|running|exited, exit_code, output}` |
+| `POST /api/projects/{id}/debug/command` | `{session_id, command}` → 写入 pdb stdin 并等待提示符（≤4s）→ `{session_id, command, output, state, exit_code, prompt}` |
+| `POST /api/projects/{id}/debug/stop` | `{session_id?}` → 终止会话并返回 `{stopped}` |
+| `GET /api/projects/{id}/debug/session` | `{active, session|null}` |
+
+`GET /api/devtools` 中 `debug` 变为 `available`（note：Python pdb 调试会话），`git` 变为 `guarded`（写操作需确认并写审计）。
 
 ---
 
