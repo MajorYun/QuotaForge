@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -26,6 +27,9 @@ WORKSPACE_DIR = Path(tempfile.gettempdir()) / "quotaforge-pytest" / "projects" /
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
+# Child validation commands use the same interpreter as pytest, including on
+# Windows hosts where the python.exe app execution alias precedes the venv.
+os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
 os.environ["QF_DATA_DIR"] = str(DATA_DIR)
 os.environ["QF_WORKSPACE_DIR"] = str(WORKSPACE_DIR)
 os.environ["QF_SECRET_BACKEND"] = "vault"
@@ -53,7 +57,7 @@ MockAdapter._clear_checkpoint = lambda self, session_id: None  # type: ignore[me
 def _git(args: list[str]) -> str:
     import subprocess
 
-    res = subprocess.run(["git", *args], cwd=str(ROOT), capture_output=True, text=True)
+    res = subprocess.run(["git", *args], cwd=str(ROOT), capture_output=True, encoding="utf-8", errors="replace")
     return res.stdout if res.returncode == 0 else ""
 
 

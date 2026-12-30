@@ -200,7 +200,12 @@ async def test_reassign_candidates_and_approval_for_quota_blocked_task(client, t
         bad_row.status_detail = "额度已用尽"
         await db.commit()
 
-    # build a mock team/project/task through the normal API path first
+    # Keep the scheduler from consuming the pending task during either approval.
+    # The synthetic account must never reach the real Codex adapter.
+    async def hold_dispatch():
+        return []
+
+    monkeypatch.setattr(client.app_engine, "schedule_once", hold_dispatch)
     team = await create_team(client, name="配额团队")
     project = await create_project(client, tmp_path, "quota-proj", team["id"])
     plan = await generate_plan(client, project["id"], "实现一个待办模块")
@@ -236,7 +241,7 @@ async def test_reassign_candidates_and_approval_for_quota_blocked_task(client, t
     r = await client.post(f"/api/tasks/{task_id}/reassign", json={"account_id": good_id, "note": "主账号用尽，切换到备用"})
     assert r.status_code == 200, r.text
     detail = r.json()
-    assert detail["status"] in ("pending", "running", "rework", "blocked")
+    assert detail["status"] == "pending"
     async with SessionLocal() as db:
         role_row = await db.get(Role, await db.scalar(select(Task.role_id).where(Task.id == task_id)))
         assert role_row.account_id == good_id

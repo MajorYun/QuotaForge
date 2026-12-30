@@ -431,7 +431,7 @@ export const api = {
     request<McpServer>('PATCH', `/api/extensions/mcp/${serverId}`, payload),
   deleteMcpServer: (serverId: number) =>
     request<{ deleted: boolean; server_id: number; name: string }>('DELETE', `/api/extensions/mcp/${serverId}`),
-  testMcpServer: (payload: { command: string[]; args?: string[]; cwd?: string; env?: Record<string, string>; allowed_tools?: string[] }) =>
+  testMcpServer: (payload: { source_id: number | null; command: string[]; args?: string[]; cwd?: string; env?: Record<string, string>; allowed_tools?: string[] }) =>
     request<McpTestResult>('POST', '/api/extensions/mcp/test', payload, 90000),
   checkMcpServer: (serverId: number) =>
     request<{ server: McpServer; status: string; checked: boolean; error: string | null }>(

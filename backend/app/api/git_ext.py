@@ -347,7 +347,14 @@ async def git_commit(project_id: int, payload: GitCommitIn, db: AsyncSession = D
     code, out, err = await git_ops.run_git(["diff", "--cached", "--quiet"], cwd=project.path, check=False)
     if code == 0:
         raise HTTPException(status_code=400, detail="没有已暂存的更改，请先暂存文件")
-    code, out, err = await git_ops.run_git(["commit", "-m", message], cwd=project.path, check=False, timeout=120.0)
+    # Preserve configured authorship and use the application identity only on fresh installations.
+    identity = []
+    for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        status, _, _ = await git_ops.run_git(["var", var], cwd=project.path, check=False)
+        if status:
+            identity = git_ops.IDENTITY
+            break
+    code, out, err = await git_ops.run_git([*identity, "commit", "-m", message], cwd=project.path, check=False, timeout=120.0)
     if code != 0:
         _git_audit(db, project, "git.commit", f"提交失败：{err or out}", outcome="failed", severity="warn")
         await db.commit()

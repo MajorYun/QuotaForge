@@ -369,7 +369,7 @@ async def test_source_versions_diff_rollback_and_files(client, tmp_path):
 async def test_mcp_versions_and_diff(client):
     r = await client.post(
         "/api/extensions/mcp",
-        json={"name": "ver-srv", "label": "Ver", "command": [sys.executable, FAKE], "args": ["ok"]},
+        json={"enabled": False, "name": "ver-srv", "label": "Ver", "command": [sys.executable, FAKE], "args": ["ok"]},
     )
     assert r.status_code == 201, r.text
     sid = r.json()["id"]

@@ -25,7 +25,7 @@ from tests.helpers import (
 
 
 def git(project_path: Path, *args: str) -> str:
-    out = subprocess.run(["git", *args], cwd=str(project_path), capture_output=True, text=True, timeout=30)
+    out = subprocess.run(["git", *args], cwd=str(project_path), capture_output=True, encoding="utf-8", errors="replace", timeout=30)
     assert out.returncode == 0, f"git {args} failed: {out.stderr}"
     return out.stdout
 
@@ -143,7 +143,7 @@ async def test_full_e2e_happy_path(client, project_tmp, tmp_path):
     src_file = project_path / dev["deliverables"][0]
     check = subprocess.run(
         [__import__("sys").executable, "-m", "py_compile", str(src_file)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, encoding="utf-8", errors="replace", timeout=30,
     )
     assert check.returncode == 0, check.stderr
     assert not list((project_path / ".quotaforge" / "worktrees").glob("task-*")) or all(

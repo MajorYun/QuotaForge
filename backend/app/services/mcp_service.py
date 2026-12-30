@@ -161,8 +161,10 @@ async def _resolve_source(db: AsyncSession, source_id: int | None) -> TrustedSou
     return row
 
 
-async def _enforce_source_enable(db: AsyncSession, source: TrustedSource) -> None:
+async def _enforce_source_enable(db: AsyncSession, source: TrustedSource | None) -> None:
     """Backend-enforced gate: unverified sources need approval; disabled/risk are hard-blocked."""
+    if source is None:
+        raise McpError("必须先绑定来源", "source_required", 403)
     decision = policy.source_enable_decision(source)
     if decision["allowed"]:
         return
@@ -202,7 +204,7 @@ def _source_sync(conn: Any, source_id: int | None) -> TrustedSource | None:
 def _source_allowed_sync(conn: Any, row: MCPServer) -> bool:
     """Fail-closed source gate for engine-owned sync connections (dangling binding = unusable)."""
     if not row.source_id:
-        return True
+        return False
     src = _source_sync(conn, row.source_id)
     if src is None:
         return False
@@ -394,7 +396,7 @@ async def create_server(db: AsyncSession, payload: dict[str, Any]) -> MCPServer:
         raise McpError(f"服务器名已存在：{name}", "duplicate_name", 409)
     enabled = bool(payload.get("enabled", True))
     source = await _resolve_source(db, payload.get("source_id"))
-    if enabled and source is not None:
+    if enabled:
         await _enforce_source_enable(db, source)
     env = _clean_env(payload.get("env"), None)
     row = MCPServer(
@@ -439,8 +441,7 @@ async def update_server(db: AsyncSession, row: MCPServer, payload: dict[str, Any
     target_enabled = bool(payload["enabled"]) if payload.get("enabled") is not None else bool(row.enabled)
     if target_enabled:
         source = await _resolve_source(db, new_source_id)
-        if source is not None:
-            await _enforce_source_enable(db, source)
+        await _enforce_source_enable(db, source)
     if source_touched:
         row.source_id = new_source_id
     if payload.get("enabled") is not None:
@@ -452,7 +453,7 @@ async def update_server(db: AsyncSession, row: MCPServer, payload: dict[str, Any
         row.config = cfg
     # Changing how the server is launched invalidates the previous handshake result; the
     # user must run ``check`` again instead of trusting a stale ``connected`` status.
-    if any(payload.get(key) is not None for key in ("command", "args", "cwd", "env", "clear_env")):
+    if source_touched or any(payload.get(key) is not None for key in ("allowed_tools", "command", "args", "cwd", "env", "clear_env")):
         row.status = "unknown"
         row.status_detail = "配置已变更，需要重新连接检查"
         row.tools = []
@@ -635,8 +636,11 @@ def _prepare_launch(command: list[str], args: list[str], cwd: str | None,
     return [resolved_launcher, *args], base_env
 
 
-async def run_check(row: MCPServer) -> tuple[str, dict[str, Any]]:
+async def run_check(db: AsyncSession, row: MCPServer) -> tuple[str, dict[str, Any]]:
     """Spawn the server, handshake and list tools. Always real, never optimistically successful."""
+    if not row.enabled:
+        raise McpError("已禁用的服务器不可试连", "server_disabled", 403)
+    await _enforce_source_enable(db, await _resolve_source(db, row.source_id))
     from .mcp_client import McpClientError, StdioSession
 
     command = list(row.command or [])
@@ -666,7 +670,7 @@ async def run_check(row: MCPServer) -> tuple[str, dict[str, Any]]:
 
 async def check_server(db: AsyncSession, row: MCPServer) -> MCPServer:
     """Run a real check and persist what was actually observed."""
-    status, result = await run_check(row)
+    status, result = await run_check(db, row)
     row.last_checked_at = utcnow()
     if status == "connected":
         row.status = "connected"

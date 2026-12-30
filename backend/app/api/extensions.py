@@ -57,6 +57,7 @@ class MCPServerUpdate(BaseModel):
 
 
 class MCPTestBody(BaseModel):
+    source_id: Optional[int] = None
     command: list[str] = Field(min_length=1, max_length=40)
     args: list[str] = Field(default_factory=list, max_length=40)
     cwd: str = Field(default="", max_length=500)
@@ -143,18 +144,21 @@ async def create_mcp_server(payload: MCPServerCreate, db: AsyncSession = Depends
 
 
 @router.post("/extensions/mcp/test")
-async def test_mcp_server(payload: MCPTestBody):
+async def test_mcp_server(payload: MCPTestBody, db: AsyncSession = Depends(get_db)):
     """Check a candidate configuration before saving it (spawns the server once)."""
     try:
         env = mcp_service._clean_env(payload.env, None)
     except McpError as exc:
         _raise(exc)
     probe = MCPServer(
-        name="probe", label="probe", description="", transport="stdio",
+        source_id=payload.source_id, name="probe", label="probe", description="", transport="stdio",
         command=[str(c) for c in payload.command], args=[str(a) for a in payload.args],
         cwd=payload.cwd or "", config={"env": env}, allowed_tools=[], enabled=True,
     )
-    status, result = await mcp_service.run_check(probe)
+    try:
+        status, result = await mcp_service.run_check(db, probe)
+    except McpError as exc:
+        _raise(exc)
     tools = mcp_service.sanitize_tool_list(result.get("tools")) if status == "connected" else []
     return {
         "status": status,
@@ -202,7 +206,10 @@ async def delete_mcp_server(server_id: int, db: AsyncSession = Depends(get_db), 
 async def check_mcp_server(server_id: int, db: AsyncSession = Depends(get_db), bus=Depends(get_bus)):
     """Real connection check: spawn + MCP initialize + tools/list; persists observed state."""
     row = await _server_or_404(db, server_id)
-    row = await mcp_service.check_server(db, row)
+    try:
+        row = await mcp_service.check_server(db, row)
+    except McpError as exc:
+        _raise(exc)
     _publish(bus, row)
     return {"server": mcp_service.public_server(row), "status": row.status,
             "checked": row.status == "connected", "error": row.last_error or None}

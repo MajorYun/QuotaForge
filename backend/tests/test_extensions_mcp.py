@@ -35,7 +35,8 @@ async def test_extensions_summary_reports_only_real_capabilities(client):
 
 
 async def test_mcp_server_create_check_and_tools_are_real(client):
-    r = await client.post("/api/extensions/mcp/test", json={"command": [sys.executable, FAKE, "ok"], "args": []})
+    source_id = await reviewed_source(client)
+    r = await client.post("/api/extensions/mcp/test", json={"source_id": source_id, "command": [sys.executable, FAKE, "ok"], "args": []})
     assert r.status_code == 200, r.text
     probe = r.json()
     assert probe["status"] == "connected", probe
@@ -46,7 +47,7 @@ async def test_mcp_server_create_check_and_tools_are_real(client):
     assert "bad name!" not in names
     assert all(isinstance(t.get("description"), str) for t in probe["tools"])
 
-    r = await client.post("/api/extensions/mcp", json={
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "label": "Fake MCP",
         "command": [sys.executable, FAKE],
         "args": ["ok"],
@@ -75,12 +76,13 @@ async def test_mcp_server_create_check_and_tools_are_real(client):
     assert again["mcp"]["connected_count"] == 1
 
     # a second server with a conflicting name is rejected
-    r = await client.post("/api/extensions/mcp", json={"name": "fake-mcp", "label": "dup", "command": [sys.executable]})
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id, "name": "fake-mcp", "label": "dup", "command": [sys.executable]})
     assert r.status_code == 409
 
 
 async def test_mcp_check_clears_when_launch_changes(client):
-    r = await client.post("/api/extensions/mcp", json={
+    source_id = await reviewed_source(client)
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "mut-srv", "label": "Mut", "command": [sys.executable, FAKE], "args": ["ok"],
     })
     sid = r.json()["id"]
@@ -101,7 +103,8 @@ async def test_mcp_check_clears_when_launch_changes(client):
 
 
 async def test_mcp_secret_env_is_not_echoed_and_reaches_server(client):
-    r = await client.post("/api/extensions/mcp", json={
+    source_id = await reviewed_source(client)
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "secret-srv",
         "label": "Secret server",
         "command": [sys.executable, FAKE, "ok"],
@@ -142,7 +145,8 @@ async def test_mcp_secret_env_is_not_echoed_and_reaches_server(client):
 
 
 async def test_mcp_failed_check_reports_error_and_clears_tools(client):
-    r = await client.post("/api/extensions/mcp", json={
+    source_id = await reviewed_source(client)
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "broken-srv", "label": "Broken", "command": [sys.executable, FAKE], "args": ["broken"],
     })
     assert r.status_code == 201, r.text
@@ -158,7 +162,7 @@ async def test_mcp_failed_check_reports_error_and_clears_tools(client):
     assert "boom" in data["server"]["last_error"] or "退出" in data["server"]["last_error"]
 
     # an executable that does not exist is an honest error, not a fake success
-    r = await client.post("/api/extensions/mcp", json={
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "nope-srv", "label": "Missing", "command": ["definitely-not-a-real-binary-qf"],
     })
     assert r.status_code == 201
@@ -168,18 +172,19 @@ async def test_mcp_failed_check_reports_error_and_clears_tools(client):
 
 
 async def test_mcp_validation_and_unsupported_transport(client):
-    r = await client.post("/api/extensions/mcp", json={"label": "bad", "command": []})
+    source_id = await reviewed_source(client)
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id, "label": "bad", "command": []})
     assert r.status_code == 422
-    r = await client.post("/api/extensions/mcp", json={"name": "BAD NAME", "label": "bad", "command": ["python"]})
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id, "name": "BAD NAME", "label": "bad", "command": ["python"]})
     assert r.status_code == 422
-    r = await client.post("/api/extensions/mcp", json={
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "http-srv", "label": "HTTP", "transport": "http", "command": ["python", "-m", "x"],
     })
     assert r.status_code == 422
     assert "stdio" in r.json()["detail"]
-    r = await client.post("/api/extensions/mcp", json={"label": "no label?"})
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id, "label": "no label?"})
     assert r.status_code == 422
-    probe = await client.post("/api/extensions/mcp/test", json={"command": [sys.executable, FAKE, "ok"], "env": {"bad key": "1"}})
+    probe = await client.post("/api/extensions/mcp/test", json={"source_id": source_id, "command": [sys.executable, FAKE, "ok"], "env": {"bad key": "1"}})
     assert probe.status_code == 422
 
 
@@ -192,11 +197,12 @@ async def test_mcp_client_timeout_does_not_hang(client):
 
 
 async def test_mcp_config_filters_by_role_allowed_tools(client):
+    source_id = await reviewed_source(client)
     from sqlalchemy import create_engine
 
     from app.config import get_settings
 
-    r = await client.post("/api/extensions/mcp", json={
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "cfg-srv", "label": "Cfg", "command": [sys.executable, FAKE, "ok"],
         "allowed_tools": ["echo"],
     })
@@ -243,18 +249,19 @@ async def test_mcp_config_filters_by_role_allowed_tools(client):
 
 
 async def test_mcp_prompt_injection_only_uses_usable_servers(client):
+    source_id = await reviewed_source(client)
     """Engine context helper injects only enabled + checked servers; unknown/disabled ones are excluded."""
     team = await create_team(client, "MCP 团队", "normal")
     role_id = team["roles"][0]["id"]
 
     # registered but never checked -> unknown -> must not be injected
-    r = await client.post("/api/extensions/mcp", json={
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "prompt-srv", "label": "Prompt", "command": [sys.executable, FAKE, "ok"],
     })
     assert r.status_code == 201, r.text
     checked_id = r.json()["id"]
     await client.post(f"/api/extensions/mcp/{checked_id}/check")
-    r = await client.post("/api/extensions/mcp", json={
+    r = await client.post("/api/extensions/mcp", json={"source_id": source_id,
         "name": "unchecked-srv", "label": "Unchecked", "command": [sys.executable, FAKE, "ok"],
     })
     assert r.status_code == 201
@@ -361,3 +368,26 @@ async def test_budget_overrun_scope_task_vs_account(client, tmp_path):
     # invalid scope is rejected explicitly
     r = await client.post(f"/api/tasks/{task_id}/budget-overrun", json={"approved": True, "scope": "everything"})
     assert r.status_code == 400
+
+async def reviewed_source(client):
+    r = await client.post("/api/security/sources", json={"name": "fixture", "kind": "mcp"})
+    sid = r.json()["id"]
+    assert (await client.post(f"/api/security/sources/{sid}/approve")).status_code == 200
+    return sid
+
+
+async def test_mcp_untrusted_never_launches(client, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected launch")
+    monkeypatch.setattr("app.services.mcp_service._resolve_launcher", forbidden)
+    body = {"command": [sys.executable, FAKE], "label": "Probe"}
+    base = "/api/extensions/mcp"
+    assert (await client.post(base, json=body)).status_code == 403
+    assert (await client.post(base + "/test", json=body)).status_code == 403
+    source = await reviewed_source(client)
+    body["source_id"] = source
+    sid = (await client.post(base, json=body)).json()["id"]
+    assert (await client.patch(f"{base}/{sid}", json={"source_id": None})).status_code == 403
+    await client.post(f"/api/security/sources/{source}/disable")
+    assert (await client.post(f"{base}/{sid}/check")).status_code == 400
+    assert (await client.post(base + "/test", json=body)).status_code == 400

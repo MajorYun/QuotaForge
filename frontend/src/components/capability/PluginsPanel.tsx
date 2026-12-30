@@ -131,7 +131,7 @@ export function PluginsPanel({ embedded = false }: { embedded?: boolean }) {
   const testMutation = useMutation({
     mutationFn: () => api.testMcpServer((() => {
       const p = buildPayload()
-      return { command: p.command, args: p.args, cwd: p.cwd, env: p.env }
+      return { source_id: p.source_id, command: p.command, args: p.args, cwd: p.cwd, env: p.env }
     })()),
     onSuccess: (res) => {
       setTestResult({
@@ -409,7 +409,7 @@ export function PluginsPanel({ embedded = false }: { embedded?: boolean }) {
                           )}
                         </span>
                       ) : (
-                        <span className="text-text-muted">未绑定可信来源（不校验来源审核状态）</span>
+                        <span className="text-text-muted">未绑定可信来源，禁止试连与执行</span>
                       )}
                     </dd>
                   </div>
@@ -554,10 +554,10 @@ export function PluginsPanel({ embedded = false }: { embedded?: boolean }) {
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label className="label" htmlFor="mcp-source">
-                绑定可信来源（可选）
+                绑定可信来源（启用和试连时必选）
               </label>
               <select id="mcp-source" className="select" value={form.sourceId} onChange={(e) => setForm({ ...form, sourceId: e.target.value })}>
-                <option value="">不绑定（不校验来源审核状态）</option>
+                <option value="">暂不绑定（仅可禁用保存）</option>
                 {trustedSources.map((src) => (
                   <option key={src.id} value={src.id}>
                     {src.name} · {reviewStateLabel(src.review_state)}

@@ -202,7 +202,7 @@ async def test_permission_denied_artifact_short_circuit(client, project_tmp):
 
 
 def _git(cwd: Path, *args: str) -> str:
-    out = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=30)
+    out = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, encoding="utf-8", errors="replace", timeout=30)
     assert out.returncode == 0, f"git {args}: {out.stderr}"
     return out.stdout
 
