@@ -10,7 +10,7 @@
 - **后端**：核心闭环（平台/团队/项目/计划/任务/Worktree/验证/审计/审批合并/额度中心/用量/终端/Git 只读+写/MCP/能力中心/安全中心/托管技能/连接器/扩展目录/调试桥）已全部实现，共 **164 个 REST/WS 路由**、**29 张表**、**6 个 Alembic 迁移版本**、**142 项 pytest**（14 个测试文件）。
 - **前端**：**14 个路由页面 + 四区工作台 `/workbench`** 已实现，含 Graphite Forge 深浅主题、Monaco、xterm 终端、统一额度中心、能力中心、安全中心、平台扩展接入、Tauri 2 桌面壳与 Windows 便携版；**6 个 vitest 文件 61 项**、**3 个 Playwright 规格 8 条 E2E**。
 - **未完成主线**：真实 Codex/WorkBuddy 平台调用验证、连接器工具注入任务链路、任务级逐工具权限交集强制、签名校验流水线、English 界面、自动更新、托盘/通知、NSIS 安装包。
-- **仓库状态**：`HEAD` 为 `df5930b`，工作区有 **100 项未提交改动**（后端 33、前端 20、文档/截图 42、根文档 5）；远端 `origin/feat/desktop-workbench` 停在 `6194c19`（本地 `HEAD` 之上 1 个提交，是当次并行改动快照，与本地分叉）。尚未合并 `main`，未推送本轮成果。
+- **仓库状态**：已整理提交并推送至 `origin/feat/desktop-workbench`（2026-12-30 13:44）：后端 `211c2b0`、前端 `29bf86e`、文档 `924042d`、合并远端快照 `6194c19`（合并提交 `8a91d86`）、测试夹具去重 `0c8b0c4`；工作区干净，`.miora` 按约定不入库（本地 `.git/info/exclude` 排除）。尚未合并 `main`、未创建 PR。
 
 ---
 
@@ -19,7 +19,7 @@
 | 项 | 数值 |
 | --- | --- |
 | 分支 | `feat/desktop-workbench`（基线 `main` = `587bb78`） |
-| 本地 HEAD | `df5930b`；远端 `origin/feat/desktop-workbench` = `6194c19`（父提交 `df5930b`） |
+| 本地 HEAD | 整理提交链（`211c2b0` 后端 → `29bf86e` 前端 → `924042d` 文档 → `8a91d86` 合并远端 `6194c19` → `0c8b0c4` 测试夹具去重）；已推送 `origin/feat/desktop-workbench` |
 | 后端源码 | `backend/app/` 56 个 `.py`，约 17,600 行 |
 | 后端测试 | `backend/tests/` 19 个 `.py`，约 4,700 行，142 项 |
 | 迁移 | `backend/alembic/versions/` 6 个版本（最新 `9d4e6f8a1b23`） |
@@ -137,9 +137,9 @@
 
 | # | 事项 | 现状 | 建议 |
 | --- | --- | --- | --- |
-| 1 | 工作区未提交改动 | `git status` 100 项（后端 33、前端 20、docs 42、根文档 5），多工作流混写；HEAD 仍为 `df5930b` | 按归属拆分提交（后端能力/安全/平台扩展、前端第三阶段/平台接入、文档/截图、测试基建），或经确认做一次整合提交 |
-| 2 | 远端分叉 | `origin/feat/desktop-workbench` = `6194c19`（`df5930b` 之子提交，内容为并行改动快照，不含后续最新实现）；本地 HEAD 落后 1 个提交且有 100 项未提交改动 | 先本地提交整理后的工作区，再 `git pull --rebase`/`merge origin/feat/desktop-workbench` 解决分叉（禁止 `--force`）；确认后再推送 |
-| 3 | 分支合并 | 未合并 `main`，未创建 PR | 工作区整理提交后开 PR（分支 → `main`），正文附验证命令与已知限制 |
+| 1 | 工作区未提交改动 | **已处理**：100 项改动已按归属拆分为后端 `211c2b0`、前端 `29bf86e`、文档/截图 `924042d`，并推送 | 后续改动继续按 conventional commits 拆分提交 |
+| 2 | 远端分叉 | **已处理**：已合并 `origin/feat/desktop-workbench`（远端 `6194c19`）生成合并提交 `8a91d86`；合并带入的 `conftest.py` 重复辅助函数已在 `0c8b0c4` 去重 | 后续推送前先 `git fetch` 检查分叉（禁止 `--force`） |
+| 3 | 分支合并 | 未合并 `main`，未创建 PR | 在 GitHub 开 PR（`feat/desktop-workbench` → `main`），正文附验证命令与已知限制 |
 | 4 | 默认数据库演示数据 | `%USERPROFILE%\.quotaforge\quotaforge.db` 存在（12-30 10:23，含一次未隔离调试写入的来源/审计事件/`fake-tools` MCP 服务器） | 保留或清理由使用方决定；测试/巡检请使用 `QF_DATA_DIR` 隔离目录 |
 | 5 | 便携 zip 滞后 | `QuotaForge-0.5.0-win-x64-portable.zip`（12-29 14:29，32.1 MB）早于目录版（文件更新 12-30 12:29） | 从前端工作流重新打包 zip 或删除旧 zip 避免误用 |
 | 6 | 沙箱下的全量测试 | 单进程全量 `pytest` 仅 `test_platform_ext.py::test_skill_import_zip_slip_and_git_install` 受沙箱批量删除守卫影响失败；分文件 8/8 通过 | 使用 `--basetemp` 指向仓库外目录并分批/分文件运行；CI 环境无此沙箱限制 |
