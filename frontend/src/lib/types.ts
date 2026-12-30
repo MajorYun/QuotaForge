@@ -848,3 +848,609 @@ export interface TerminalWsFrame {
   project?: string
   shell_path?: string
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3: capability centre (experts, skills, plugins, devtools) + security
+// ---------------------------------------------------------------------------
+
+export type ExpertCategoryKey =
+  | 'product'
+  | 'architecture'
+  | 'frontend'
+  | 'backend'
+  | 'uiux'
+  | 'art'
+  | 'qa'
+  | 'security'
+  | 'ops'
+  | 'database'
+  | 'writing'
+  | 'research'
+
+export interface ExpertCategory {
+  key: string
+  label: string
+  description: string
+  templates: string[]
+  has_template: boolean
+  note: string
+}
+
+export interface ExpertToolKey {
+  key: string
+  label: string
+  description: string
+}
+
+export interface ExpertCategoriesResponse {
+  categories: ExpertCategory[]
+  tools: ExpertToolKey[]
+}
+
+export interface Expert {
+  id: string
+  kind: 'template' | 'team_role' | 'custom'
+  role_id: number | null
+  team_id: number | null
+  team_name: string | null
+  template_key: string
+  name: string
+  title: string
+  description: string
+  categories: string[]
+  category_labels: string[]
+  allowed_tools: string[]
+  permissions: Record<string, unknown>
+  reasoning_level: string
+  budget_limit: number | null
+  max_concurrency: number
+  source: 'builtin_template' | 'role'
+  builtin: boolean
+  favorite: boolean
+  system_prompt: string
+  version: number
+  mcp_servers?: string[]
+}
+
+export interface ExpertsResponse {
+  experts: Expert[]
+  templates: number
+  custom: number
+  team_roles: number
+  categories: string[]
+  note: string
+}
+
+export interface ExpertCreatePayload {
+  name: string
+  title?: string
+  description?: string
+  category: string
+  template_key?: string
+  system_prompt?: string
+  team_id?: number | null
+  allowed_tools?: string[]
+  permissions?: Record<string, unknown>
+  reasoning_level?: string
+  budget_limit?: number | null
+  max_concurrency?: number
+}
+
+export interface ExpertVersion {
+  version: number
+  note: string
+  created_at: string | null
+  snapshot: Record<string, unknown>
+}
+
+export interface ExpertVersionsResponse {
+  versions: ExpertVersion[]
+  note?: string
+}
+
+export interface SkillCategory {
+  key: string
+  label: string
+  description: string
+}
+
+export interface SkillCapability {
+  state: 'available' | 'unavailable' | string
+  note: string
+}
+
+export interface Skill {
+  key: string
+  name: string
+  category: string
+  summary: string
+  scenarios: string[]
+  example: string
+  source: string
+  source_ref: string
+  version: string
+  license: string
+  dependencies: string[]
+  platforms: string[]
+  status: 'installed' | 'external' | string
+  enabled: boolean
+  note: string
+  /** True for installed/imported managed skills (``<data_dir>/skills/<key>``); bundled skills stay read-only. */
+  managed?: boolean
+  writable?: boolean
+  current_version?: number | null
+}
+
+export interface SkillVersion {
+  version: number
+  note: string
+  created_at: string | null
+  files_count?: number
+  total_bytes?: number
+}
+
+export interface SkillVersionsResponse {
+  skill_key: string
+  managed: boolean
+  current_version: number | null
+  versions: SkillVersion[]
+  note?: string
+}
+
+export interface DiffLine {
+  type: 'add' | 'del' | 'same'
+  text: string
+}
+
+export interface DiffEntry {
+  path: string
+  field?: string
+  status: string
+  binary?: boolean
+  added: number
+  removed: number
+  lines: DiffLine[]
+}
+
+export interface VersionDiff {
+  from_version: number
+  to_version: number
+  summary: { files_changed?: number; fields_changed?: number; lines_added: number; lines_removed: number }
+  code_diff: DiffEntry[]
+  dependency_diff: { added: string[]; removed: string[] }
+  permission_diff: { added: string[]; removed: string[]; source_before?: number | null; source_after?: number | null }
+  note?: string
+}
+
+export interface SkillsResponse {
+  skills: Skill[]
+  categories: SkillCategory[]
+  capabilities: Record<string, SkillCapability>
+  total: number
+  note: string
+}
+
+/** GET /api/skills/{key}/file — read-only text file from the real local skill directory. */
+export interface SkillFileResponse {
+  path: string
+  content: string
+  encoding: string
+  size: number
+  sha256: string
+}
+
+export interface SkillAttachment {
+  path: string
+  kind: 'skill_md' | 'script' | 'doc' | 'config' | 'asset' | string
+  size: number
+  sha256: string
+}
+
+/** GET /api/skills/{key}/attachments — metadata only, never file contents. */
+export interface SkillAttachmentsResponse {
+  skill_key: string
+  files: SkillAttachment[]
+  total: number
+  note: string
+}
+
+export interface DevToolRow {
+  key: string
+  label: string
+  state: 'available' | 'readonly' | 'guarded' | 'unavailable' | string
+  endpoint?: string
+  note?: string
+}
+
+export interface DevToolsResponse {
+  tools: DevToolRow[]
+  mcp: { connected: number; note: string }
+  recent_tool_events: Array<{ id: number; task_id: number | null; type: string; message: string }>
+}
+
+export type SourceReviewState =
+  | 'trusted_builtin'
+  | 'reviewed'
+  | 'pending'
+  | 'disabled'
+  | 'risk'
+  | 'unknown'
+
+export interface TrustedSource {
+  id: number
+  name: string
+  kind: string
+  url: string
+  publisher: string
+  version: string
+  commit: string
+  checksum: string
+  signature: string
+  signature_state: string
+  review_state: SourceReviewState | string
+  reviewed_at: string | null
+  note: string
+  dependencies: string[]
+  permissions: string[]
+  locked: boolean
+  pinned_version: string
+  scan_state: string
+  scan_detail: string
+  updated_at: string | null
+}
+
+export interface SecurityEvent {
+  id: number
+  at: string | null
+  kind: string
+  severity: string
+  actor: string
+  subject: string
+  action: string
+  detail: string
+  scope: string
+  outcome: string
+  extra: string
+}
+
+export type ApprovalState = 'pending' | 'approved' | 'rejected' | 'expired' | string
+
+/** Operation approval grant; backend enforces exact (action, target, scope) matches. */
+export interface SecurityApproval {
+  id: number
+  action: string
+  target: string
+  scope: string
+  risk: string
+  requested_permission: string
+  reason: string
+  state: ApprovalState
+  decided_by: string
+  decided_at: string | null
+  note: string
+  expires_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface SecurityApprovalsResponse {
+  approvals: SecurityApproval[]
+  total: number
+  actions: string[]
+  states: string[]
+}
+
+export interface SecurityApprovalCreate {
+  action: string
+  target: string
+  scope?: string
+  risk?: string
+  requested_permission?: string
+  reason?: string
+  expires_at?: string | null
+}
+
+export interface SecurityApprovalDecide {
+  approved: boolean
+  note?: string
+  decided_by?: string
+}
+
+export interface SecurityOverview {
+  state_counts: Record<string, number>
+  source_count: number
+  pending_count: number
+  risk_count: number
+  unknown_count: number
+  sources: TrustedSource[]
+  pending_sources: TrustedSource[]
+  risk_sources: TrustedSource[]
+  mcp_unverified: Array<{ id: number; name: string; label: string; status: string; status_detail: string }>
+  mcp_disabled: Array<{ id: number; name: string; label: string; status: string }>
+  approval_counts?: Record<string, number>
+  pending_approvals?: SecurityApproval[]
+  recent_events: SecurityEvent[]
+  review_states: Record<string, string>
+  honesty: { signature: string; scan: string; trust_basis: string }
+}
+
+export interface SecuritySourceCreate {
+  name: string
+  kind?: string
+  url?: string
+  publisher?: string
+  version?: string
+  commit?: string
+  checksum?: string
+  signature?: string
+  review_state?: string
+  note?: string
+  dependencies?: string[]
+  permissions?: string[]
+  locked?: boolean
+  pinned_version?: string
+}
+
+export interface SecuritySourceUpdate {
+  review_state?: string
+  note?: string
+  locked?: boolean
+  pinned_version?: string
+  scan_state?: string
+  scan_detail?: string
+  permissions?: string[]
+}
+
+export interface SecurityEventsResponse {
+  events: SecurityEvent[]
+  total: number
+}
+
+export interface ExtensionSummary {
+  mcp: { state: string; supported_transports: string[]; server_count: number; connected_count: number; note: string }
+  skills: { state: string; note: string; read_only?: boolean; capabilities?: Record<string, SkillCapability> }
+  connectors: { state: string; note: string }
+}
+
+export interface McpTool {
+  name: string
+  description: string
+  input_schema?: unknown
+}
+
+export interface McpServer {
+  id: number
+  name: string
+  label: string
+  description: string
+  transport: string
+  command: string[]
+  args: string[]
+  cwd: string
+  env_keys: string[]
+  has_env: boolean
+  enabled: boolean
+  status: 'unknown' | 'connected' | 'error' | 'unsupported' | string
+  status_detail: string
+  protocol_version: string
+  server_info: Record<string, unknown>
+  tools: McpTool[]
+  allowed_tools: string[]
+  source_id: number | null
+  /** Live fields attached by the backend's list/detail endpoints (empty when unbound). */
+  source_name?: string
+  source_state?: string
+  last_checked_at: string | null
+  last_error: string
+  created_at: string
+  updated_at: string
+}
+
+export interface McpServerCreate {
+  name?: string
+  label: string
+  description?: string
+  transport?: string
+  command: string[]
+  args?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  allowed_tools?: string[]
+  enabled?: boolean
+  source_id?: number | null
+}
+
+export interface McpTestResult {
+  status: string
+  protocol_version: string
+  server_info: Record<string, unknown>
+  tools: McpTool[]
+  error: string
+  detail: string
+  note: string
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 3 extension (2026-12-30): skill management, connectors, catalog, git/debug
+// ---------------------------------------------------------------------------
+export interface SkillInstallPayload {
+  source_dir?: string
+  url?: string
+  ref?: string
+  key?: string
+  name?: string
+  category?: string
+  license?: string
+  dependencies?: string[]
+  permissions?: string[]
+  note?: string
+}
+
+export interface SkillScope {
+  skill_key: string
+  expert_ids: number[]
+  project_ids: number[]
+  effective_expert_ids: number[]
+  updated_at: string | null
+}
+
+export interface McpVersion {
+  version: number
+  note: string
+  created_at: string | null
+  snapshot: Record<string, unknown>
+}
+
+export interface McpVersionsResponse {
+  server_id: number
+  current_version: number
+  versions: McpVersion[]
+}
+
+export interface SourceVersion {
+  version: number
+  note: string
+  created_at: string | null
+  snapshot: Record<string, unknown>
+}
+
+export interface SourceVersionsResponse {
+  source_id: number
+  current_version: number
+  versions: SourceVersion[]
+}
+
+export interface SourceFilesResponse {
+  source_id: number
+  name: string
+  root: string
+  files: SkillAttachment[]
+  total: number
+  note: string
+}
+
+export interface ConnectorTool {
+  name: string
+  description: string
+  permission: string
+}
+
+export interface Connector {
+  kind: string
+  label: string
+  category: string
+  description: string
+  auth_mode: string
+  status: string
+  authorized: boolean
+  needs_base_url: boolean
+  base_url: string
+  has_secret: boolean
+  token_label: string
+  last_checked_at: string | null
+  last_error: string
+  tools: ConnectorTool[]
+  note: string
+}
+
+export interface ConnectorsResponse {
+  connectors: Connector[]
+  total: number
+  connected: number
+  note: string
+}
+
+export interface ConnectorTestResult {
+  kind: string
+  ok: boolean
+  status: string
+  message: string
+  checked_at: string | null
+}
+
+export interface ExtensionCatalogItem {
+  source_id: number
+  name: string
+  kind: string
+  url: string
+  publisher: string
+  version: string
+  commit: string
+  checksum: string
+  review_state: string
+  installable: boolean
+  dependencies: string[]
+  permissions: string[]
+  signature_state: string
+  installs: number
+  note: string
+}
+
+export interface ExtensionCatalogResponse {
+  items: ExtensionCatalogItem[]
+  total: number
+  installable_count: number
+  supported_kinds: string[]
+  kinds: Array<{ key: string; label: string; hint: string }>
+  note: string
+}
+
+export interface ExtensionInstallRecord {
+  id: number
+  name: string
+  kind: string
+  source_id: number | null
+  source_name: string
+  version: string
+  status: string
+  local_dir: string
+  files: Array<{ path: string; size: number }>
+  installed_at: string | null
+  note: string
+}
+
+export interface GitStageResult {
+  staged: boolean
+  paths: string[]
+}
+
+export interface GitCommitResult {
+  committed: boolean
+  sha: string
+  message: string
+  output: string
+}
+
+export interface GitPushResult {
+  pushed: boolean
+  remote: string
+  branch: string
+  output: string
+}
+
+export interface GitPrResult {
+  created: boolean
+  title: string
+  output: string
+}
+
+export interface DebugSessionView {
+  session_id: string
+  project_id: number
+  script: string
+  args: string[]
+  state: 'paused' | 'running' | 'exited' | string
+  exit_code: number | null
+  started_at: number
+  output: string
+}
+
+export interface DebugCommandResult {
+  session_id: string
+  command: string
+  output: string
+  state: string
+  exit_code: number | null
+  prompt: string
+}

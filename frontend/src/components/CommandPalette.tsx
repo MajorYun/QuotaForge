@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
+  Blocks,
   Boxes,
   Cable,
   CornerDownLeft,
@@ -17,6 +18,7 @@ import {
   Puzzle,
   Search,
   Settings,
+  ShieldCheck,
   Sparkles,
   SquareCheckBig,
   Sun,
@@ -87,7 +89,9 @@ export function CommandPalette() {
   const items = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = []
     const go = (to: string) => () => {
-      navigate(to)
+      // Split query string so routes under a <Route path> still match (react-router navigate('/capabilities?tab=x') resolves relative).
+      const [pathname, search] = to.split('?')
+      navigate({ pathname, search: search ? `?${search}` : '' })
       close()
     }
     const nav: Array<[string, string, LucideIcon, string]> = [
@@ -102,6 +106,9 @@ export function CommandPalette() {
       ['统一额度中心', '/quota', Gauge, 'quota credit codex workbuddy 额度 积分 窗口'],
       ['用量与资源', '/usage', Gauge, 'usage quota 用量 额度'],
       ['扩展中心', '/extensions', Puzzle, 'mcp skills connector extension 扩展 技能 连接器'],
+      ['能力中心 · 专家管理', '/capabilities?tab=experts', Blocks, 'capability experts skills plugins devtools 能力中心 专家 技能 插件 开发工具'],
+      ['能力中心 · 开发工具', '/capabilities?tab=devtools', Blocks, 'capability devtools 开发工具 能力矩阵'],
+      ['安全中心', '/security', ShieldCheck, 'security audit trusted source permission 安全 审计 可信来源 权限'],
       ['交付中心', '/delivery', PackageCheck, 'delivery approve merge artifact 交付 审批 合并'],
       ['设置', '/settings', Settings, 'settings 设置'],
     ]

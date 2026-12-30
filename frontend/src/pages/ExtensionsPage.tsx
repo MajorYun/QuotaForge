@@ -8,6 +8,7 @@ import { EmptyState, SectionTitle } from '../components/ui/primitives'
 
 interface ExtensionSlot {
   key: string
+  implemented?: boolean
   title: string
   description: string
   icon: typeof Blocks
@@ -21,36 +22,39 @@ interface ExtensionSlot {
 const SLOTS: ExtensionSlot[] = [
   {
     key: 'mcp',
+    implemented: true,
     title: 'MCP 服务器',
     description: '为 Agent 接入外部工具与数据源（Model Context Protocol）。',
     icon: Blocks,
-    backend: '后端尚未提供 MCP 服务器注册与连接接口（无 /api/mcp 等路由）。',
-    note: '前端不提供“添加 MCP 服务器”的假按钮，也不展示虚构的已连接服务器。',
-    whatYouCanDo: '在「AI 团队」中为角色配置允许使用的工具（allowed_tools）；MCP 接入需等待后端接口。',
-    link: '/team',
-    linkLabel: '前往 AI 团队',
+    backend: 'MCP 服务器（stdio）已由后端提供：注册、真实握手检查、启用/停用、可用工具与导出配置（/api/extensions/mcp）。',
+    note: '未检查前状态保持 unknown，不显示为已连接；HTTP/SSE 传输不支持。',
+    whatYouCanDo: '在「能力中心 → 插件与连接器」注册并检查 MCP 服务器，再在专家 allowed_tools 中加入 mcp:<name> 或 mcp:<name>:tool*。',
+    link: '/capabilities?tab=plugins',
+    linkLabel: '前往能力中心 · 插件',
   },
   {
     key: 'skills',
+    implemented: true,
     title: 'Skills 技能包',
     description: '可复用的角色技能与提示词模板，供 Agent 按需调用。',
     icon: Sparkles,
-    backend: '后端尚未提供 Skill 安装、发现或执行接口。',
-    note: '当前与技能最接近的真实能力是「角色模板」与角色的系统提示词，可在 AI 团队中查看与编辑。',
-    whatYouCanDo: '在「AI 团队」中基于角色模板创建角色并配置系统提示词、推理强度与权限。',
-    link: '/team',
-    linkLabel: '查看角色模板',
+    backend: 'Skills 清单、SKILL.md 原文与附件只读可用；托管技能支持安装（本机目录 / Git）、zip 导入导出、更新、回滚、卸载、写入 SKILL.md（带 sha256 冲突检测与版本快照）与启用范围（/api/skills/...）。',
+    note: '仓库 / 用户目录的内置技能保持只读，导出后可重新导入为托管技能再编辑；写入前请核对来源与脚本内容。',
+    whatYouCanDo: '在「能力中心 → Skills」安装 / 导入托管技能、编辑 SKILL.md、比较版本差异与回滚、配置按专家 / 项目的启用范围。',
+    link: '/capabilities?tab=skills',
+    linkLabel: '前往能力中心 · Skills',
   },
   {
     key: 'connectors',
+    implemented: true,
     title: '连接器',
-    description: '连接代码托管、工单或其他外部服务的能力。',
+    description: '连接代码托管、工单或其他外部服务的能力（GitHub / 文档 / 搜索 / 科研数据 / 设计 / 数据库 / Playwright）。',
     icon: Cable,
-    backend: '后端尚未提供连接器授权与 OAuth 回调接口；平台账号接入在「平台与账号」中完成。',
-    note: '现有真实集成仅为平台账号（Codex / WorkBuddy / OpenAI 兼容 / 模拟平台），不伪造第三方连接器。',
-    whatYouCanDo: '在「平台与账号」中添加或检查平台账号与凭据。',
-    link: '/providers',
-    linkLabel: '前往平台与账号',
+    backend: '连接器支持凭据授权（SecretStore）、真实连接测试与声明工具查询（/api/connectors）；OAuth 浏览器回调仍未实现，使用 Token 授权。',
+    note: '连接测试执行真实探测（官方 API / HTTP / TCP / 本地运行时）；失败时显示「故障」，不伪称已连接。工具定义可查询，实际注入任务执行链路仍需集成。',
+    whatYouCanDo: '在「能力中心 → 插件与连接器 → 连接器 · 扩展目录」授权、连接测试、查看工具并撤销凭据。',
+    link: '/capabilities?tab=plugins',
+    linkLabel: '前往能力中心 · 连接器',
   },
 ]
 
@@ -102,7 +106,7 @@ export function ExtensionsPage() {
           扩展中心
         </h1>
         <p className="mt-1 max-w-[820px] text-[12px] leading-relaxed text-text-muted">
-          MCP、Skills、连接器与项目规则。前端只接入后端真实存在的接口；尚未提供接口的能力会如实标注「需要后端接口」，不展示假开关或假数据。
+          扩展能力总览与项目规则。MCP 服务器、Skills、插件与开发工具的完整交互已迁入「能力中心」；前端只接入后端真实存在的接口，尚未提供接口的能力如实标注「需要后端接口」，不展示假开关或假数据。
         </p>
       </div>
 
@@ -112,9 +116,9 @@ export function ExtensionsPage() {
           <div className="flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-warn-soft px-3.5 py-3">
             <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
             <div className="min-w-0 text-[12px] leading-relaxed text-text">
-              <div className="font-medium text-text">扩展能力需要后端接口</div>
+              <div className="font-medium text-text">扩展能力已迁移到「能力中心」，本页保留为扩展总览与项目规则入口</div>
               <div className="mt-0.5 text-text-muted">
-                MCP 服务器管理、Skills 安装与执行、连接器授权都需要后端提供对应的 API、存储与权限模型。目前后端没有这些接口，因此本页只展示能力说明与当前可用的替代入口，不提供任何无法生效的操作。
+                MCP 服务器（stdio，含来源绑定与配置版本差异）、Skills（托管技能安装 / 导入导出 / 更新回滚 / SKILL.md 编辑 / 启用范围）、连接器（凭据授权 / 连接测试 / 工具查询）、扩展目录安装、Git 写操作（暂存 / 提交 / 推送 / PR）与 Python pdb 调试会话均已由后端提供；OAuth 浏览器回调仍未实现，连接器使用 Token 授权。详情见能力中心与安全中心。
               </div>
             </div>
           </div>
@@ -138,7 +142,7 @@ export function ExtensionsPage() {
                   <div className="flex items-center gap-2">
                     <Icon size={15} className={isActive ? 'text-accent-strong' : 'text-text-faint'} />
                     <span className="text-[13px] font-semibold text-text">{slot.title}</span>
-                    <span className="ml-auto rounded-[4px] border border-dashed border-border-strong px-1.5 py-[1px] text-[10px] text-text-faint">需要后端接口</span>
+                    <span className={clsx('ml-auto rounded-[4px] border px-1.5 py-[1px] text-[10px]', slot.implemented ? 'border-[color-mix(in_srgb,var(--success)_40%,transparent)] text-success' : 'border-dashed border-border-strong text-text-faint')}>{slot.implemented ? '能力中心可用（部分）' : '需要后端接口'}</span>
                   </div>
                   <div className="text-[11.5px] leading-relaxed text-text-muted">{slot.description}</div>
                 </button>
@@ -155,7 +159,7 @@ export function ExtensionsPage() {
                 <div className="flex items-center gap-2">
                   <Icon size={16} className="text-accent-strong" />
                   <h2 className="text-[14px] font-semibold text-text">{slot.title}</h2>
-                  <span className="rounded-[4px] border border-dashed border-border-strong px-1.5 py-[1px] text-[10px] text-text-faint">需要后端接口</span>
+                  <span className={clsx('rounded-[4px] border px-1.5 py-[1px] text-[10px]', slot.implemented ? 'border-[color-mix(in_srgb,var(--success)_40%,transparent)] text-success' : 'border-dashed border-border-strong text-text-faint')}>{slot.implemented ? '部分可用' : '需要后端接口'}</span>
                 </div>
                 <div className="mt-2.5 grid gap-2.5 md:grid-cols-3">
                   <div className="rounded-[7px] border border-border bg-bg p-3">

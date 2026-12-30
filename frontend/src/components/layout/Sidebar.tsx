@@ -1,6 +1,7 @@
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity,
+  Blocks,
   Boxes,
   Cable,
   FolderKanban,
@@ -14,6 +15,7 @@ import {
   Plus,
   Puzzle,
   Settings,
+  ShieldCheck,
   SquareCheckBig,
   UsersRound,
   type LucideIcon,
@@ -40,6 +42,8 @@ const WORKSPACE_NAV: NavItem[] = [
 
 const RESOURCE_NAV: NavItem[] = [
   { to: '/team', label: 'AI 团队', icon: UsersRound },
+  { to: '/capabilities', label: '能力中心', icon: Blocks },
+  { to: '/security', label: '安全中心', icon: ShieldCheck },
   { to: '/providers', label: '平台与账号', icon: Cable },
   { to: '/quota', label: '额度中心', icon: Gauge },
   { to: '/usage', label: '用量与资源', icon: Gauge },

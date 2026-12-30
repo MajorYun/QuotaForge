@@ -5,11 +5,33 @@ import type {
   CommandRunResult,
   CommandValidateResult,
   DashboardData,
+  DevToolsResponse,
+  Expert,
+  ExpertCategoriesResponse,
+  ExpertCreatePayload,
+  ExpertsResponse,
+  ExpertVersion,
+  ExtensionSummary,
   GitCommitDetail,
   GitDiffData,
   GitLogData,
   GitStatusData,
   HealthInfo,
+  Connector,
+  ConnectorTestResult,
+  ConnectorsResponse,
+  DebugCommandResult,
+  DebugSessionView,
+  ExtensionCatalogResponse,
+  ExtensionInstallRecord,
+  GitCommitResult,
+  GitPrResult,
+  GitPushResult,
+  GitStageResult,
+  McpServer,
+  McpServerCreate,
+  McpTestResult,
+  McpVersionsResponse,
   ModelInfo,
   Plan,
   Project,
@@ -23,13 +45,33 @@ import type {
   Role,
   RoleTemplate,
   RoleVersion,
+  SecurityApproval,
+  SecurityApprovalCreate,
+  SecurityApprovalDecide,
+  SecurityApprovalsResponse,
+  SecurityEvent,
+  SecurityEventsResponse,
+  SecurityOverview,
+  SecuritySourceCreate,
+  SecuritySourceUpdate,
   SettingsResponse,
+  Skill,
+  SkillAttachmentsResponse,
+  SkillFileResponse,
+  SkillInstallPayload,
+  SkillScope,
+  SkillsResponse,
+  SkillVersionsResponse,
+  SourceFilesResponse,
+  SourceVersionsResponse,
+  VersionDiff,
   Task,
   TaskDetail,
   TaskEvent,
   TaskRun,
   Team,
   TerminalInfo,
+  TrustedSource,
   UsageRecord,
   UsageSummary,
 } from './types'
@@ -96,6 +138,62 @@ async function request<T>(method: string, path: string, body?: unknown, timeoutM
       throw new ApiError(408, '请求超时，本地后端未在规定时间内响应')
     }
     throw new ApiError(0, '无法连接本地后端服务（127.0.0.1:8765），请确认后端已启动')
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+async function requestRawJson<T>(path: string, init: RequestInit, timeoutMs = 30000): Promise<T> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(`${API_BASE}${path}`, { ...init, signal: controller.signal })
+    const text = await response.text()
+    let data: any = null
+    if (text) {
+      try {
+        data = JSON.parse(text)
+      } catch {
+        data = text
+      }
+    }
+    if (!response.ok) {
+      const detail =
+        (data && typeof data === 'object' && (data.detail || data.message)) ||
+        (typeof data === 'string' && data) ||
+        `请求失败（HTTP ${response.status}）`
+      throw new ApiError(response.status, typeof detail === 'string' ? detail : JSON.stringify(detail))
+    }
+    return data as T
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new ApiError(408, '请求超时，本地后端未在规定时间内响应')
+    }
+    throw new ApiError(0, '无法连接本地后端服务（127.0.0.1:8765），请确认后端已启动')
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+async function downloadBinary(path: string, timeoutMs = 30000): Promise<{ blob: Blob; filename: string | null }> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(`${API_BASE}${path}`, { signal: controller.signal })
+    if (!response.ok) {
+      let detail = `下载失败（HTTP ${response.status}）`
+      try {
+        const data = await response.json()
+        if (data?.detail) detail = data.detail
+      } catch {
+        /* ignore */
+      }
+      throw new ApiError(response.status, detail)
+    }
+    const cd = response.headers.get('content-disposition') || ''
+    const match = /filename="?([^";]+)"?/i.exec(cd)
+    return { blob: await response.blob(), filename: match ? match[1] : null }
   } finally {
     window.clearTimeout(timer)
   }
@@ -275,6 +373,167 @@ export const api = {
   // ---- settings ----
   settings: () => request<SettingsResponse>('GET', '/api/settings'),
   updateSettings: (payload: Record<string, unknown>) => request<SettingsResponse>('PATCH', '/api/settings', payload),
+
+  // ---- phase 3: capability centre (experts / skills / devtools) ----
+  expertCategories: () => request<ExpertCategoriesResponse>('GET', '/api/experts/categories'),
+  experts: (query: { category?: string; query?: string; favorite?: boolean } = {}) =>
+    request<ExpertsResponse>('GET', withQuery('/api/experts', query)),
+  createExpert: (payload: ExpertCreatePayload) => request<Expert>('POST', '/api/experts', payload),
+  updateExpert: (expertId: string, payload: Record<string, unknown>) =>
+    request<Expert>('PATCH', `/api/experts/${encodeURIComponent(expertId)}`, payload),
+  duplicateExpert: (expertId: string) =>
+    request<Expert>('POST', `/api/experts/${encodeURIComponent(expertId)}/duplicate`, {}),
+  deleteExpert: (expertId: string) =>
+    request<{ deleted: boolean; expert_id: string }>('DELETE', `/api/experts/${encodeURIComponent(expertId)}`),
+  expertVersions: (expertId: string) =>
+    request<{ versions: ExpertVersion[]; note?: string }>('GET', `/api/experts/${encodeURIComponent(expertId)}/versions`),
+  setRoleFavorite: (roleId: number, favorite: boolean) =>
+    request<{ role_id: number; favorite: boolean }>('POST', `/api/roles/${roleId}/favorite`, { favorite }),
+
+  skills: (query: { category?: string; query?: string } = {}) =>
+    request<SkillsResponse>('GET', withQuery('/api/skills', query)),
+  skill: (skillKey: string) => request<{ skill: Skill; capabilities: SkillsResponse['capabilities'] }>('GET', `/api/skills/${encodeURIComponent(skillKey)}`),
+  skillFile: (skillKey: string, path = 'SKILL.md') =>
+    request<SkillFileResponse>('GET', withQuery(`/api/skills/${encodeURIComponent(skillKey)}/file`, { path })),
+  skillAttachments: (skillKey: string) =>
+    request<SkillAttachmentsResponse>('GET', `/api/skills/${encodeURIComponent(skillKey)}/attachments`),
+  devtools: () => request<DevToolsResponse>('GET', '/api/devtools'),
+
+  // ---- phase 3: security centre ----
+  securityOverview: () => request<SecurityOverview>('GET', '/api/security/overview'),
+  securitySources: () => request<{ sources: TrustedSource[]; states: Record<string, string> }>('GET', '/api/security/sources'),
+  createSecuritySource: (payload: SecuritySourceCreate) => request<TrustedSource>('POST', '/api/security/sources', payload),
+  updateSecuritySource: (sourceId: number, payload: SecuritySourceUpdate) =>
+    request<TrustedSource>('PATCH', `/api/security/sources/${sourceId}`, payload),
+  approveSecuritySource: (sourceId: number) => request<TrustedSource>('POST', `/api/security/sources/${sourceId}/approve`, {}),
+  disableSecuritySource: (sourceId: number) => request<TrustedSource>('POST', `/api/security/sources/${sourceId}/disable`, {}),
+  revokeSecuritySource: (sourceId: number) => request<TrustedSource>('POST', `/api/security/sources/${sourceId}/revoke`, {}),
+  quarantineSecuritySource: (sourceId: number) =>
+    request<TrustedSource>('POST', `/api/security/sources/${sourceId}/quarantine`, {}),
+  securityEvents: (query: { kind?: string; severity?: string; query?: string; limit?: number; before_id?: number } = {}) =>
+    request<SecurityEventsResponse>('GET', withQuery('/api/security/events', query)),
+  /** Server-side CSV export; the response body already carries the UTF-8 BOM produced by the backend. */
+  exportSecurityEventsCsv: (query: { kind?: string; severity?: string; query?: string; limit?: number } = {}) =>
+    request<string>('GET', withQuery('/api/security/events/export', { ...query, format: 'csv' }), undefined, 30000),
+  appendSecurityEvent: (payload: Record<string, unknown>) => request<SecurityEvent>('POST', '/api/security/events', payload),
+  securityApprovals: (query: { state?: string; action?: string; limit?: number } = {}) =>
+    request<SecurityApprovalsResponse>('GET', withQuery('/api/security/approvals', query)),
+  createSecurityApproval: (payload: SecurityApprovalCreate) =>
+    request<SecurityApproval>('POST', '/api/security/approvals', payload),
+  decideSecurityApproval: (approvalId: number, payload: SecurityApprovalDecide) =>
+    request<SecurityApproval>('POST', `/api/security/approvals/${approvalId}/decide`, payload),
+
+  // ---- phase 3: extensions / MCP (provided by the parallel backend workflow) ----
+  extensionsSummary: () => request<ExtensionSummary>('GET', '/api/extensions/summary'),
+  mcpServers: () => request<{ servers: McpServer[]; supported_transports: string[]; note: string }>('GET', '/api/extensions/mcp'),
+  createMcpServer: (payload: McpServerCreate) => request<McpServer>('POST', '/api/extensions/mcp', payload),
+  updateMcpServer: (serverId: number, payload: Record<string, unknown>) =>
+    request<McpServer>('PATCH', `/api/extensions/mcp/${serverId}`, payload),
+  deleteMcpServer: (serverId: number) =>
+    request<{ deleted: boolean; server_id: number; name: string }>('DELETE', `/api/extensions/mcp/${serverId}`),
+  testMcpServer: (payload: { command: string[]; args?: string[]; cwd?: string; env?: Record<string, string>; allowed_tools?: string[] }) =>
+    request<McpTestResult>('POST', '/api/extensions/mcp/test', payload, 90000),
+  checkMcpServer: (serverId: number) =>
+    request<{ server: McpServer; status: string; checked: boolean; error: string | null }>(
+      'POST',
+      `/api/extensions/mcp/${serverId}/check`,
+      {},
+      90000,
+    ),
+  mcpServerConfig: (serverId: number) =>
+    request<{ name: string; transport: string; server: Record<string, unknown>; codex_toml: string; note: string }>(
+      'GET',
+      `/api/extensions/mcp/${serverId}/config`,
+    ),
+  mcpVersions: (serverId: number) => request<McpVersionsResponse>('GET', `/api/extensions/mcp/${serverId}/versions`),
+  mcpDiff: (serverId: number, from: number, to: number) =>
+    request<VersionDiff>('GET', withQuery(`/api/extensions/mcp/${serverId}/diff`, { from_version: from, to_version: to })),
+
+  // ---- phase 3 extension: skill management / versions / diff / scope ----
+  skillVersions: (skillKey: string) =>
+    request<SkillVersionsResponse>('GET', `/api/skills/${encodeURIComponent(skillKey)}/versions`),
+  skillDiff: (skillKey: string, from: number, to: number) =>
+    request<VersionDiff>('GET', withQuery(`/api/skills/${encodeURIComponent(skillKey)}/diff`, { from_version: from, to_version: to })),
+  writeSkillFile: (skillKey: string, payload: { path: string; content: string; expected_sha256?: string | null }) =>
+    request<{ saved: boolean; path: string; sha256: string; size: number; version: number }>(
+      'PUT',
+      `/api/skills/${encodeURIComponent(skillKey)}/file`,
+      payload,
+    ),
+  installSkill: (payload: SkillInstallPayload) => request<Skill>('POST', '/api/skills/install', payload, 130000),
+  importSkillZip: (data: ArrayBuffer, params: { key?: string; name?: string; note?: string } = {}) =>
+    requestRawJson<Skill>(withQuery('/api/skills/import', { key: params.key, name: params.name, note: params.note }), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: data,
+    }, 60000),
+  exportSkillZip: (skillKey: string) => downloadBinary(`/api/skills/${encodeURIComponent(skillKey)}/export`),
+  updateSkillZip: (skillKey: string, data: ArrayBuffer, note?: string) =>
+    requestRawJson<Skill>(withQuery(`/api/skills/${encodeURIComponent(skillKey)}/update`, { note }), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: data,
+    }, 60000),
+  rollbackSkill: (skillKey: string, toVersion: number) =>
+    request<Skill>('POST', `/api/skills/${encodeURIComponent(skillKey)}/rollback`, { to_version: toVersion }),
+  uninstallSkill: (skillKey: string) =>
+    request<{ uninstalled: boolean; skill_key: string }>('DELETE', `/api/skills/${encodeURIComponent(skillKey)}`),
+  skillScope: (skillKey: string) => request<SkillScope>('GET', `/api/skills/${encodeURIComponent(skillKey)}/scope`),
+  setSkillScope: (skillKey: string, payload: { expert_ids: number[]; project_ids: number[] }) =>
+    request<SkillScope>('PUT', `/api/skills/${encodeURIComponent(skillKey)}/scope`, payload),
+  setExpertSkills: (expertId: string, skills: string[]) =>
+    request<{ expert_id: string; skills: string[]; allowed_tools: string[] }>(
+      'PUT',
+      `/api/experts/${encodeURIComponent(expertId)}/skills`,
+      { skills },
+    ),
+
+  // ---- phase 3 extension: extension catalog / guarded install ----
+  extensionCatalog: () => request<ExtensionCatalogResponse>('GET', '/api/extensions/catalog'),
+  installExtension: (payload: { source: string; kind?: string; local_dir?: string; name?: string; mcp?: Record<string, unknown> }) =>
+    request<{ installed: boolean; kind: string; record: ExtensionInstallRecord }>('POST', '/api/extensions/install', payload, 60000),
+  installedExtensions: () => request<{ installed: ExtensionInstallRecord[]; total: number }>('GET', '/api/extensions/installed'),
+  uninstallExtension: (installId: number) =>
+    request<{ uninstalled: boolean; id: number }>('DELETE', `/api/extensions/installed/${installId}`),
+
+  // ---- phase 3 extension: connectors ----
+  connectors: () => request<ConnectorsResponse>('GET', '/api/connectors'),
+  authorizeConnector: (kind: string, payload: { token?: string; base_url?: string }) =>
+    request<Connector>('POST', `/api/connectors/${encodeURIComponent(kind)}/authorize`, payload),
+  testConnector: (kind: string) => request<ConnectorTestResult>('POST', `/api/connectors/${encodeURIComponent(kind)}/test`, {}, 30000),
+  connectorTools: (kind: string) =>
+    request<{ kind: string; status: string; connected: boolean; tools: Array<{ name: string; description: string; permission: string }>; note: string }>(
+      'GET',
+      `/api/connectors/${encodeURIComponent(kind)}/tools`,
+    ),
+  revokeConnector: (kind: string) => request<Connector>('DELETE', `/api/connectors/${encodeURIComponent(kind)}/authorization`),
+
+  // ---- phase 3 extension: source versions / rollback / local file inventory ----
+  sourceVersions: (sourceId: number) => request<SourceVersionsResponse>('GET', `/api/security/sources/${sourceId}/versions`),
+  sourceDiff: (sourceId: number, from: number, to: number) =>
+    request<VersionDiff>('GET', withQuery(`/api/security/sources/${sourceId}/diff`, { from_version: from, to_version: to })),
+  rollbackSource: (sourceId: number, toVersion: number) =>
+    request<TrustedSource>('POST', `/api/security/sources/${sourceId}/rollback`, { to_version: toVersion }),
+  sourceFiles: (sourceId: number) => request<SourceFilesResponse>('GET', `/api/security/sources/${sourceId}/files`),
+
+  // ---- phase 3 extension: guarded git writes ----
+  gitStage: (projectId: number, paths: string[]) => request<GitStageResult>('POST', `/api/projects/${projectId}/git/stage`, { paths }),
+  gitCreateCommit: (projectId: number, payload: { message: string; paths?: string[]; confirm: boolean }) =>
+    request<GitCommitResult>('POST', `/api/projects/${projectId}/git/commit`, payload, 130000),
+  gitPush: (projectId: number, payload: { remote?: string; branch?: string; confirm: boolean }) =>
+    request<GitPushResult>('POST', `/api/projects/${projectId}/git/push`, payload, 190000),
+  gitPr: (projectId: number, payload: { title: string; body?: string; base?: string; head?: string; confirm: boolean }) =>
+    request<GitPrResult>('POST', `/api/projects/${projectId}/git/pr`, payload, 130000),
+
+  // ---- phase 3 extension: Python pdb debug bridge ----
+  debugStart: (projectId: number, payload: { script: string; args?: string[] }) =>
+    request<DebugSessionView>('POST', `/api/projects/${projectId}/debug/start`, payload, 30000),
+  debugCommand: (projectId: number, payload: { session_id: string; command: string }) =>
+    request<DebugCommandResult>('POST', `/api/projects/${projectId}/debug/command`, payload, 30000),
+  debugStop: (projectId: number, payload: { session_id?: string }) =>
+    request<{ stopped: number }>('POST', `/api/projects/${projectId}/debug/stop`, payload),
+  debugSession: (projectId: number) =>
+    request<{ active: boolean; session: DebugSessionView | null }>('GET', `/api/projects/${projectId}/debug/session`),
 }
 
 /** WebSocket URL for the PTY terminal bridge of one project. */

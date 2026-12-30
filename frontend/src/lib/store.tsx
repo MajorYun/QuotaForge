@@ -150,6 +150,10 @@ const INVALIDATION_MAP: Record<string, string[]> = {
   quota_update: ['quota-center', 'quota-detail', 'quota-snapshots', 'accounts', 'dashboard'],
   quota_alert: ['quota-center', 'quota-detail', 'accounts', 'dashboard'],
   settings_update: ['settings'],
+  // capability centre + security centre: invalidated when the backend broadcasts changes
+  mcp_update: ['mcp-servers', 'extensions-summary', 'devtools', 'security-overview'],
+  security_update: ['security-overview', 'security-sources', 'security-events'],
+  role_update: ['experts', 'teams', 'expert-categories'],
 }
 
 export function AppStateProvider({ children }: { children: ReactNode }) {

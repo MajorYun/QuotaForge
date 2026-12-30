@@ -5,6 +5,8 @@ import { WorkbenchShell } from './components/workbench/WorkbenchShell'
 import { QuotaCenterPage } from './pages/quota/QuotaCenterPage'
 import { ExtensionsPage } from './pages/ExtensionsPage'
 import { DeliveryPage } from './pages/DeliveryPage'
+import { CapabilityCenterPage } from './pages/capability/CapabilityCenterPage'
+import { SecurityPage } from './pages/SecurityPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { ProjectsPage } from './pages/ProjectsPage'
 import { TeamPage } from './pages/TeamPage'
@@ -69,6 +71,9 @@ export function App() {
           <Route path="settings" element={<SettingsPage />} />
           <Route path="quota" element={<QuotaCenterPage />} />
           <Route path="extensions" element={<ExtensionsPage />} />
+          <Route path="capabilities" element={<CapabilityCenterPage />} />
+          <Route path="capability" element={<Navigate to="/capabilities" replace />} />
+          <Route path="security" element={<SecurityPage />} />
           <Route path="delivery" element={<DeliveryPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>

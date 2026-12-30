@@ -225,3 +225,218 @@ export function useProjectTaskList(projectId: number | null) {
     staleTime: 3000,
   })
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3: capability centre + security centre queries
+// ---------------------------------------------------------------------------
+export function useExpertCategories() {
+  return useQuery({
+    queryKey: ['expert-categories'],
+    queryFn: api.expertCategories,
+    staleTime: 60000,
+  })
+}
+
+export function useExperts(query: { category?: string; query?: string; favorite?: boolean } = {}) {
+  return useQuery({
+    queryKey: ['experts', query.category ?? null, query.query ?? null, !!query.favorite],
+    queryFn: () => api.experts(query),
+    staleTime: 5000,
+  })
+}
+
+export function useSkills(query: { category?: string; query?: string } = {}) {
+  return useQuery({
+    queryKey: ['skills', query.category ?? null, query.query ?? null],
+    queryFn: () => api.skills(query),
+    staleTime: 15000,
+  })
+}
+
+export function useSkill(skillKey: string | null) {
+  return useQuery({
+    queryKey: ['skill', skillKey],
+    queryFn: () => api.skill(skillKey as string),
+    enabled: !!skillKey,
+    staleTime: 15000,
+  })
+}
+
+export function useSkillFile(skillKey: string | null, path = 'SKILL.md') {
+  return useQuery({
+    queryKey: ['skill-file', skillKey, path],
+    queryFn: () => api.skillFile(skillKey as string, path),
+    enabled: !!skillKey,
+    staleTime: 15000,
+    retry: false,
+  })
+}
+
+export function useSkillAttachments(skillKey: string | null) {
+  return useQuery({
+    queryKey: ['skill-attachments', skillKey],
+    queryFn: () => api.skillAttachments(skillKey as string),
+    enabled: !!skillKey,
+    staleTime: 15000,
+    retry: false,
+  })
+}
+
+export function useDevtools() {
+  return useQuery({
+    queryKey: ['devtools'],
+    queryFn: api.devtools,
+    staleTime: 10000,
+  })
+}
+
+export function useSecurityOverview() {
+  return useQuery({
+    queryKey: ['security-overview'],
+    queryFn: api.securityOverview,
+    staleTime: 5000,
+  })
+}
+
+export function useSecuritySources() {
+  return useQuery({
+    queryKey: ['security-sources'],
+    queryFn: api.securitySources,
+    staleTime: 5000,
+  })
+}
+
+export function useSecurityEvents(query: { kind?: string; severity?: string; query?: string; limit?: number } = {}) {
+  return useQuery({
+    queryKey: ['security-events', query.kind ?? null, query.severity ?? null, query.query ?? null, query.limit ?? null],
+    queryFn: () => api.securityEvents(query),
+    staleTime: 5000,
+  })
+}
+
+export function useSecurityApprovals(query: { state?: string; action?: string; limit?: number } = {}) {
+  return useQuery({
+    queryKey: ['security-approvals', query.state ?? null, query.action ?? null, query.limit ?? null],
+    queryFn: () => api.securityApprovals(query),
+    staleTime: 5000,
+  })
+}
+
+export function useExtensionsSummary() {
+  return useQuery({
+    queryKey: ['extensions-summary'],
+    queryFn: api.extensionsSummary,
+    staleTime: 10000,
+  })
+}
+
+export function useMcpServers() {
+  return useQuery({
+    queryKey: ['mcp-servers'],
+    queryFn: api.mcpServers,
+    staleTime: 5000,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 extension (2026-12-30): skill management, connectors, catalog, git/debug
+// ---------------------------------------------------------------------------
+export function useSkillVersions(skillKey: string | null) {
+  return useQuery({
+    queryKey: ['skill-versions', skillKey],
+    queryFn: () => api.skillVersions(skillKey as string),
+    enabled: !!skillKey,
+    staleTime: 3000,
+  })
+}
+
+export function useSkillDiff(skillKey: string | null, from: number | null, to: number | null) {
+  return useQuery({
+    queryKey: ['skill-diff', skillKey, from, to],
+    queryFn: () => api.skillDiff(skillKey as string, from as number, to as number),
+    enabled: !!skillKey && from !== null && to !== null,
+    staleTime: 5000,
+    retry: false,
+  })
+}
+
+export function useSkillScope(skillKey: string | null) {
+  return useQuery({
+    queryKey: ['skill-scope', skillKey],
+    queryFn: () => api.skillScope(skillKey as string),
+    enabled: !!skillKey,
+    staleTime: 3000,
+  })
+}
+
+export function useMcpVersions(serverId: number | null) {
+  return useQuery({
+    queryKey: ['mcp-versions', serverId],
+    queryFn: () => api.mcpVersions(serverId as number),
+    enabled: serverId !== null,
+    staleTime: 3000,
+  })
+}
+
+export function useMcpDiff(serverId: number | null, from: number | null, to: number | null) {
+  return useQuery({
+    queryKey: ['mcp-diff', serverId, from, to],
+    queryFn: () => api.mcpDiff(serverId as number, from as number, to as number),
+    enabled: serverId !== null && from !== null && to !== null,
+    staleTime: 5000,
+    retry: false,
+  })
+}
+
+export function useSourceVersions(sourceId: number | null) {
+  return useQuery({
+    queryKey: ['source-versions', sourceId],
+    queryFn: () => api.sourceVersions(sourceId as number),
+    enabled: sourceId !== null,
+    staleTime: 3000,
+  })
+}
+
+export function useSourceDiff(sourceId: number | null, from: number | null, to: number | null) {
+  return useQuery({
+    queryKey: ['source-diff', sourceId, from, to],
+    queryFn: () => api.sourceDiff(sourceId as number, from as number, to as number),
+    enabled: sourceId !== null && from !== null && to !== null,
+    staleTime: 5000,
+    retry: false,
+  })
+}
+
+export function useSourceFiles(sourceId: number | null) {
+  return useQuery({
+    queryKey: ['source-files', sourceId],
+    queryFn: () => api.sourceFiles(sourceId as number),
+    enabled: sourceId !== null,
+    staleTime: 10000,
+    retry: false,
+  })
+}
+
+export function useConnectors() {
+  return useQuery({
+    queryKey: ['connectors'],
+    queryFn: api.connectors,
+    staleTime: 5000,
+  })
+}
+
+export function useExtensionCatalog() {
+  return useQuery({
+    queryKey: ['extension-catalog'],
+    queryFn: api.extensionCatalog,
+    staleTime: 5000,
+  })
+}
+
+export function useInstalledExtensions() {
+  return useQuery({
+    queryKey: ['extensions-installed'],
+    queryFn: api.installedExtensions,
+    staleTime: 5000,
+  })
+}

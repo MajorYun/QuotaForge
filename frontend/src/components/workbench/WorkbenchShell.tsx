@@ -13,6 +13,7 @@ import { RightPanel } from './RightPanel'
 import { WorkbenchTabs } from './WorkbenchTabs'
 import { StatusBar } from '../layout/StatusBar'
 import { OfflineBanner } from '../ui/primitives'
+import { Toaster } from '../ui/Toaster'
 
 /** Quick-open (Ctrl+P / Ctrl+Shift+O) inside the workbench: jump to a task session or an artifact file. */
 function QuickOpen({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -251,6 +252,7 @@ export function WorkbenchShell() {
       <StatusBar />
 
       <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} />
+      <Toaster />
     </div>
   )
 }

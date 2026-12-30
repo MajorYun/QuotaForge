@@ -9,6 +9,8 @@ const ROUTE_TITLE: Record<string, string> = {
   '/': '控制中心',
   '/projects': '项目工作台',
   '/team': 'AI 团队',
+  '/capabilities': '能力中心',
+  '/security': '安全中心',
   '/providers': '平台与账号',
   '/tasks': '任务',
   '/collab': '实时协作台',

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import {
   AlertTriangle,
@@ -7,6 +8,7 @@ import {
   FileDiff,
   FolderOpen,
   GitBranch,
+  GitPullRequest,
   Info,
   ListTree,
   PanelRightClose,
@@ -29,6 +31,8 @@ import {
 import { TASK_STATUS_META } from '../../lib/status'
 import { formatRelative } from '../../lib/format'
 import { DiffView } from '../DiffView'
+import { ConfirmDialog, Modal } from '../ui/Modal'
+import { api, errorMessage } from '../../lib/api'
 import { RoleGlyph } from '../RoleGlyph'
 import { EmptyState, TaskStatusBadge } from '../ui/primitives'
 import { roleKeyForTask } from '../../lib/taskUtils'
@@ -288,7 +292,15 @@ function PlanCard({ plan, tasks, onSelectTask }: { plan: Plan; tasks: Task[]; on
 // Changes tab
 // ---------------------------------------------------------------------------
 function ChangesTab() {
-  const { selectedProjectId, setSelectedTaskId, bumpWorkspaceRefresh, workspaceRefreshTick: _tick } = useAppState()
+  const { selectedProjectId, setSelectedTaskId, bumpWorkspaceRefresh, workspaceRefreshTick: _tick, toast } = useAppState()
+  const queryClient = useQueryClient()
+  const [commitMsg, setCommitMsg] = useState('')
+  const [gitBusy, setGitBusy] = useState<string | null>(null)
+  const [confirmGit, setConfirmGit] = useState<'commit' | 'push' | null>(null)
+  const [prOpen, setPrOpen] = useState(false)
+  const [prTitle, setPrTitle] = useState('')
+  const [prBody, setPrBody] = useState('')
+  const [prBusy, setPrBusy] = useState(false)
   const { data: project } = useProject(selectedProjectId)
   const { data: tasks = [], refetch: refetchTasks, isFetching: tasksFetching } = useProjectTasks(selectedProjectId)
   const [mode, setMode] = useState<'worktree' | 'tasks'>('tasks')
@@ -474,6 +486,73 @@ function ChangesTab() {
                   </div>
                 </div>
               )}
+              <div className="space-y-2 border-t border-border px-2.5 py-2.5">
+                <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-text-faint">
+                  <GitPullRequest size={10} />
+                  写操作（显式确认 + 写入安全审计日志）
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!!gitBusy || allEntries.length === 0}
+                    onClick={async () => {
+                      if (selectedProjectId === null || allEntries.length === 0) return
+                      setGitBusy('stage')
+                      try {
+                        await api.gitStage(selectedProjectId, allEntries.map((e) => e.path))
+                        toast('success', '已暂存全部更改', `${allEntries.length} 个文件`)
+                        await status.refetch()
+                        void queryClient.invalidateQueries({ queryKey: ['git-log', selectedProjectId] })
+                      } catch (err) {
+                        toast('error', '暂存失败', errorMessage(err))
+                      } finally {
+                        setGitBusy(null)
+                      }
+                    }}
+                  >
+                    <CheckCircle2 size={11} />
+                    {gitBusy === 'stage' ? '暂存中…' : '暂存全部更改'}
+                  </button>
+                  <button type="button" className="btn btn-xs" disabled={!!gitBusy || !st?.branch || st.branch.startsWith('(')} onClick={() => setConfirmGit('push')}>
+                    <GitBranch size={11} />
+                    推送
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!!gitBusy}
+                    onClick={() => {
+                      setPrTitle('')
+                      setPrBody('')
+                      setPrOpen(true)
+                    }}
+                  >
+                    <GitPullRequest size={11} />
+                    创建 PR
+                  </button>
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    className="input h-7 min-w-0 flex-1 text-[11.5px]"
+                    placeholder="提交说明（git commit -m）"
+                    aria-label="提交说明"
+                    value={commitMsg}
+                    onChange={(e) => setCommitMsg(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    disabled={!commitMsg.trim() || !!gitBusy}
+                    onClick={() => setConfirmGit('commit')}
+                  >
+                    提交
+                  </button>
+                </div>
+                <p className="text-[10.5px] leading-relaxed text-text-faint">
+                  暂存 / 提交 / 推送 / PR 由后端要求 confirm=true 并写入安全审计日志（git.stage / git.commit / git.push / git.pr）；推送与 PR 失败时返回真实 Git / GitHub CLI 错误，不会伪称成功。
+                </p>
+              </div>
               {log.data && (
                 <div className="border-t border-border px-2.5 py-2">
                   <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-text-faint">最近提交</div>
@@ -494,15 +573,122 @@ function ChangesTab() {
               )}
               <div className="border-t border-border p-2">
                 <UnsupportedNote>
-                  Git 面板为只读：展示分支、状态、差异与历史。提交、推送、创建 PR、解决冲突等写操作需要后端接口，前端不伪造这些按钮。
+                  冲突消解仍需在本机 Git 工具中完成；推送与 PR 的结果取决于本机凭据、远程仓库与 GitHub CLI（gh），失败时界面显示后端返回的真实错误。
                 </UnsupportedNote>
               </div>
             </>
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmGit === 'commit'}
+        title="提交工作区更改？"
+        description={`将执行 git commit -m "${commitMsg.trim().slice(0, 80)}"；已暂存的更改会写入本地仓库并追加 git.commit 审计日志。`}
+        confirmLabel="提交"
+        loading={gitBusy === 'commit'}
+        onCancel={() => setConfirmGit(null)}
+        onConfirm={async () => {
+          if (selectedProjectId === null) return
+          setConfirmGit(null)
+          setGitBusy('commit')
+          try {
+            const res = await api.gitCreateCommit(selectedProjectId, { message: commitMsg.trim(), confirm: true })
+            toast('success', '已提交', `${res.sha} · ${commitMsg.trim().slice(0, 60)}`)
+            setCommitMsg('')
+            await status.refetch()
+            void log.refetch()
+            void queryClient.invalidateQueries({ queryKey: ['git-log', selectedProjectId] })
+          } catch (err) {
+            toast('error', '提交失败', errorMessage(err))
+          } finally {
+            setGitBusy(null)
+          }
+        }}
+      />
+      <ConfirmDialog
+        open={confirmGit === 'push'}
+        title="推送当前分⽀到远程仓库？"
+        description="将执行 git push（默认 origin 与当前分支）；这是对外部仓库的写操作，会追加 git.push 审计日志，失败时返回真实 Git 错误。"
+        confirmLabel="推送"
+        loading={gitBusy === 'push'}
+        onCancel={() => setConfirmGit(null)}
+        onConfirm={async () => {
+          if (selectedProjectId === null) return
+          setConfirmGit(null)
+          setGitBusy('push')
+          try {
+            const branch = st?.branch && !st.branch.startsWith('(') ? st.branch : undefined
+            const res = await api.gitPush(selectedProjectId, { branch, confirm: true })
+            toast('success', '推送成功', `${res.remote}/${res.branch}`)
+            await status.refetch()
+            void log.refetch()
+          } catch (err) {
+            toast('error', '推送失败', errorMessage(err))
+          } finally {
+            setGitBusy(null)
+          }
+        }}
+      />
+      <Modal
+        open={prOpen}
+        onClose={() => setPrOpen(false)}
+        title="创建 Pull Request（GitHub CLI）"
+        description="调用本机 gh pr create 在当前项目目录创建 PR；未安装 gh 或未登录时会返回真实错误。"
+        className="max-w-[540px]"
+        footer={
+          <>
+            <button type="button" className="btn btn-ghost" onClick={() => setPrOpen(false)} disabled={prBusy}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={prBusy || !prTitle.trim()}
+              onClick={async () => {
+                if (selectedProjectId === null) return
+                setPrBusy(true)
+                try {
+                  const res = await api.gitPr(selectedProjectId, {
+                    title: prTitle.trim(),
+                    body: prBody,
+                    base: project?.base_branch ?? undefined,
+                    confirm: true,
+                  })
+                  toast('success', 'PR 已创建', res.output.split('\n')[0] || res.title)
+                  setPrOpen(false)
+                } catch (err) {
+                  toast('error', '创建 PR 失败', errorMessage(err))
+                } finally {
+                  setPrBusy(false)
+                }
+              }}
+            >
+              {prBusy ? '创建中…' : '创建 PR'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div>
+            <label className="label" htmlFor="git-pr-title">
+              PR 标题 <span className="text-danger">*</span>
+            </label>
+            <input id="git-pr-title" className="input mt-1" value={prTitle} onChange={(e) => setPrTitle(e.target.value)} placeholder="例如：feat: 状态栏键盘导航" />
+          </div>
+          <div>
+            <label className="label" htmlFor="git-pr-body">
+              描述
+            </label>
+            <textarea id="git-pr-body" className="textarea mt-1 min-h-[80px] text-[12px]" value={prBody} onChange={(e) => setPrBody(e.target.value)} placeholder="变更说明、验证方式…" />
+          </div>
+          {project?.base_branch && <div className="text-[11px] text-text-faint">目标分支：{project.base_branch}</div>}
+        </div>
+      </Modal>
+
     </div>
   )
+
 }
 
 // ---------------------------------------------------------------------------
