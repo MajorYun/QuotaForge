@@ -61,7 +61,7 @@
 ### M5 完整 UI 优化、安全加固、自动化测试与发布文档 — 后端 ✅ / 前端由独立工作流负责
 
 - [x] 安全加固（凭据、命令守卫、路径穿越、脱敏、安全合并、CSP sandbox、nosniff）
-- [x] pytest 单元 + 集成 + 端到端全部通过（M0–M5 基线 57 项；第二阶段新增额度模型/服务/工作台扩展后收集约 105 项）
+- [x] pytest 单元 + 集成 + 端到端全部通过（M0–M5 基线 57 项；第二阶段新增额度模型/服务/工作台扩展后收集约 105 项；MCP 扩展中心 10 项 + 能力/安全 7 项，当前收集 122 项）
 - [x] 真实 uvicorn + WebSocket 端到端冒烟通过
 - [x] README / ARCHITECTURE / SECURITY / ROADMAP / 中文部署说明 / API 契约 / 示例配置 / MIT LICENSE
 - [x] GitHub Actions CI（后端测试矩阵 + 前端构建/测试）
@@ -75,12 +75,21 @@
 - [x] Codex 官方额度：App Server `account/rateLimits/read`、`account/rateLimits/updated` 稀疏推送深合并并落库广播、5 小时/周窗口与重置时间、点数与重置权益，套餐以官方 `planType` 为准不硬编码
 - [x] WorkBuddy 积分：解析 `_meta.codebuddy.ai/sessionCost` 会话积分；余额无官方接口 → 未知 + 手动补录（`PUT /api/accounts/{id}/quota/blocks`）
 - [x] 同步触发点：启动、任务/审计结束、App Server 推送、手动刷新（`POST /api/quota/sync`、`POST /api/accounts/{id}/quota/sync`）；不做高频轮询
-- [x] 调度与预算：按 `account_priority` 评分；账号/任务预算耗尽暂停（`quota_exceeded`）；超预算须用户批准（`POST /api/tasks/{id}/budget-overrun`）
+- [x] 调度与预算：按 `account_priority` 评分；账号/任务预算耗尽暂停（`quota_exceeded`）；超预算须用户批准（`POST /api/tasks/{id}/budget-overrun`，`scope=task|account` 区分任务/账号预算，账号预算只能由 `scope=account` 解除）
 - [x] 合法重新分配：`GET /api/tasks/{id}/reassign-candidates` + `POST /api/tasks/{id}/reassign`，仅同平台、目标账号可用且未耗尽，拒绝跨平台
 - [x] 低额度/即将到期提醒：`quota_alert`（同一状态只推一次）；`quota_update` 同步事件
 - [x] 额度中心 API：`GET /api/quota/center|filters|detail|snapshots`、`GET /api/quota/blocks`；额度中心/四区工作台/扩展/交付前端页面与终端 WS、Git 历史只读接口
 - [x] 测试：额度模型纯函数、额度服务同步/快照/重分配/超预算审批、额度 WS 事件、工作台扩展端点
 - 验证：`tests/test_quota_model.py`、`tests/test_quota_service.py`、`tests/test_workbench_ext.py` 等通过；真实 Codex / WorkBuddy 账号本机未登录/未安装 CLI，未做真实验证
+
+### M6.1 扩展中心：MCP 服务器注册与真实握手 — ✅ 后端完成
+
+- [x] `/api/extensions/summary|mcp|mcp/test|mcp/{id}|mcp/{id}/check|mcp/{id}/config`；`mcp_update` WS 事件
+- [x] 真实 stdio JSON-RPC 握手（`initialize` → `notifications/initialized` → `tools/list`），失败如实报错并清空工具列表；注册状态初始 `unknown`，不乐观标记
+- [x] 密钥类 env（TOKEN/KEY/SECRET/PASSWORD/CREDENTIAL/AUTH）写入加密存储，接口只回 `env_keys`；公开配置只给 `codex_toml` 与变量名
+- [x] 角色 `allowed_tools` 的 `mcp:<server>[:<tool|prefix*>]` 绑定；仅 `enabled` + `connected` 注入任务卡片与 Codex `config.mcp_servers.<name>`
+- [x] `skills` / `connectors` 如实标记 `unavailable`，不伪造
+- 验证：`tests/test_extensions_mcp.py`（10 项：真实握手、配置变更重置、密钥不外显、失败/超时、角色过滤、提示注入、预算 scope）通过
 
 ## 后续计划（M6+ 候选）
 

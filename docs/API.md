@@ -65,6 +65,7 @@
 | `team_update` | `{team_id, deleted?}` |
 | `project_update` | `{project_id, deleted?}` |
 | `plan_update` | `{plan_id, project_id}` |
+| `mcp_update` | `{server_id, name, status}` —— MCP 服务器注册/更新/删除/连接检查结果变化后发布；`status` 为 `unknown\|connected\|error\|unsupported\|deleted` |
 | `artifact` | `{artifact: Artifact}` |
 | `settings_update` | `{runtime}` |
 
@@ -254,8 +255,8 @@
 | `POST /api/tasks/{id}/merge` | 冲突处理后重试合并 |
 | `POST /api/tasks/{id}/reject` | `{note}` 用户验收驳回：还有重试次数 → `rework`（反馈写入任务），否则 `cancelled` 并清理工作区 |
 | `GET /api/tasks/{id}/reassign-candidates` | 合法重新分配候选：`{task_id, task_status, error_code, candidates:[{account_id, label, status, remaining, unit, quota_source, next_reset_at, expiring, used_before, score, reason, status_detail}], note}`。**仅列出同一平台下其他 `active/unknown` 且未耗尽的账号**，按 `account_priority` 评分排序；不会跨平台，也不会绕过平台额度限制 |
-| `POST /api/tasks/{id}/reassign` | `{account_id, note?}` 用户批准的同平台重新分配：仅当任务处于 `quota_exceeded/blocked/pending/paused` 时可调用；目标账号必须在同一平台、状态可用且未耗尽，否则 409（跨平台返回 409 `invalid_account`）；成功后角色账号切换、写入 `Approval(action="reassign")` 与 `reassign` 任务事件并重新排队 → `Task` |
-| `POST /api/tasks/{id}/budget-overrun` | `{approved: bool, note?}` 用户对超预算继续执行的审批：记录 `Approval(action="overrun_approve"\|"overrun_reject")`，把决定写入 `task.audit_report.budget_overrun_approved` 与账号 `config.budget_overrun_approved`；`approved=true` 且任务因 `budget_exhausted`/`account_budget_exhausted` 暂停时恢复为 `pending`，并写入 `budget_overrun` 任务事件 → `Task` |
+| `POST /api/tasks/{id}/reassign` | `{account_id, note?}` 用户批准的同平台重新分配：仅当任务处于 `quota_exceeded/blocked/pending/paused` 时可调用；目标账号必须在同一平台、状态可用且未耗尽，否则 409（跨平台返回 409 `invalid_account`；绑定平台已禁用返回 409 `provider_disabled`）；成功后角色账号切换、写入 `Approval(action="reassign")` 与 `reassign` 任务事件并重新排队 → `Task` |
+| `POST /api/tasks/{id}/budget-overrun` | `{approved: bool, note?, scope?: "task"\|"account"}`（默认 `task`）超预算审批：记录 `Approval(action="overrun_approve"\|"overrun_reject")`（账号范围时 action 追加 `_account` 后缀），写入 `task.audit_report.budget_overrun_approved` / `budget_overrun_scope`；仅 `scope="account"` 时才写账号 `config.budget_overrun_approved`（影响绑定该账号的其它任务）。`approved=true` 且任务因 `budget_exhausted`/`account_budget_exhausted` 暂停时恢复为 `pending`，由调度器在下一拍按剩余阻塞（任务预算或账号预算）重新判定；写入带 `scope` 的 `budget_overrun` 任务事件 → `Task`；非法 `scope` 返回 400 |
 
 **Task 对象（核心字段）**
 ```json
@@ -350,8 +351,31 @@
 ### 调度与预算相关约束
 
 - 调度前按 `account_priority`（`services/quota_model.py`）对可用账号评分；账号额度耗尽时该账号下所有未完成任务暂停为 `quota_exceeded`，不会跨平台绕过，只能通过 `GET /tasks/{id}/reassign-candidates` + `POST /tasks/{id}/reassign` 在同一平台其他可用账号间合法重新分配。
-- 任务预算耗尽（`budget_limit` 或账号 `config.budget_limit`）暂停为 `quota_exceeded`（`error_code=budget_exhausted` / `account_budget_exhausted`），必须由用户 `POST /api/tasks/{id}/budget-overrun` 批准才能继续。
+- 任务预算耗尽（`task.budget_limit`）暂停为 `quota_exceeded`（`error_code=budget_exhausted`），账号预算耗尽（`account.config.budget_limit`）暂停为 `account_budget_exhausted`。两者独立：任务范围审批（`scope=task`）只解除任务预算，账号预算必须用 `scope=account` 审批，不会因任务审批被绕过。预算暂停不会把账号本身标成 `quota_exceeded`，也不会伪造官方额度状态。
 - 低额度（≤15%）与额度块 14 天内到期通过 `quota_alert` 推送；同一状态只推一次。
+
+## 6.2 扩展中心：MCP 服务器（真实握手，不做假连接）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/extensions/summary` | 扩展能力如实汇总：`{mcp:{state:"available", supported_transports:["stdio"], server_count, connected_count, note}, skills:{state:"unavailable", note}, connectors:{state:"unavailable", note}}`。`skills`/`connectors` 目前明确标记为未实现，不伪造可用状态 |
+| `GET /api/extensions/mcp` | `{servers: MCPServer[], supported_transports:["stdio"], note}` |
+| `POST /api/extensions/mcp` | 201，注册服务器：`{name?, label, description?, transport:"stdio", command:[argv...], args?[], cwd?, env?:{KEY:值}, allowed_tools?[], enabled?}`。`name` 缺省由 label 生成（`^[a-z0-9][a-z0-9_-]{1,39}$`，重复 409）；`command` 必须是 argv 数组（不接受 shell 字符串）。名称匹配 `TOKEN\|KEY\|SECRET\|PASSWORD\|PASSWD\|CREDENTIAL\|AUTH` 的 env 值写入本机加密 `SecretStore`，接口只回 `env_keys`，从不回显值或引用。新注册状态为 `unknown`，**不会自动连接** |
+| `POST /api/extensions/mcp/test` | 保存前试连：`{command, args?, cwd?, env?}` → 真实启动一次并完成 MCP 握手，返回 `{status, protocol_version, server_info, tools[], error, detail, note}`，不保存配置 |
+| `GET /api/extensions/mcp/{id}` | `MCPServer` 公共视图（同 `public_server`） |
+| `PATCH /api/extensions/mcp/{id}` | 更新 `label/description/command/args/cwd/env/allowed_tools/enabled` 中任意字段（`env` 整体替换，传 `null`/空对象清空）；修改命令/env 后状态重置为 `unknown`，需重新 `check` |
+| `DELETE /api/extensions/mcp/{id}` | 删除服务器并清理其 secret 引用 → `{deleted:true, server_id, name}` |
+| `POST /api/extensions/mcp/{id}/check` | 真实连接检查：spawn → `initialize` → `notifications/initialized` → `tools/list`；成功落库 `status="connected"`、`protocol_version`、`server_info`、`tools[]`；失败落库 `status="error"`、`last_error`（脱敏）并清空 `tools`；非 stdio 传输返回 `status="unsupported"`。返回 `{server, status, checked, error}` |
+| `GET /api/extensions/mcp/{id}/config` | 公开配置片段（不含密钥值）：`{name, transport, server:{command,args,cwd?,env?:[变量名]}, codex_toml, note}`，`codex_toml` 为 `[mcp_servers.<name>]` 的 Codex `config.toml` 片段（`env` 仅列变量名） |
+
+**MCPServer 公共视图**：`{id, name, label, description, transport, command, args, cwd, env_keys[], allowed_tools[], enabled, status: unknown|connected|error|unsupported, status_detail, protocol_version, server_info, tools:[{name, description, schema?}], last_checked_at, last_error, created_at, updated_at}`。
+
+**角色绑定与 Codex 注入**
+
+- 角色 `allowed_tools` 中写 `mcp:<server>` 或 `mcp:<server>:<tool>` / `mcp:<server>:<prefix*>` 即声明使用该服务器；只有 `enabled=true` 且 `status="connected"` 的服务器才会被注入。
+- 引擎 `_with_mcp_context(role, context)` 在每次执行前把 `mcp_servers` 说明写入任务卡片（只列可用/状态），并把 `mcp_names` 与 `mcp_config{name:{command,args,cwd,env,filtered_tools}}` 放入 `TaskRequest.context`；Codex 适配器在 `thread/start`、`thread/resume`、`turn/start` 的官方 `config` 字段里注入 `mcp_servers.<name>`（`command = 当前 Python`，`args = ["-m","app.services.mcp_client","--server",<name>]`，经 `mcp_client --server` 转发到真实服务器并解析本机密钥）。
+- 未检查/已禁用/连接失败的服务器只在任务卡片里标注状态，不会被注入；其它平台适配器只在任务卡片做如实文字说明，不伪造调用能力。
+- 发送给 Codex 的 `env` 仅在引擎自有的数据库连接上解析本机密钥；公开 API / 序列化对象不解析。
 
 ---
 

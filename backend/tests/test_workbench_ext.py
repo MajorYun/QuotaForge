@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import uuid
 import subprocess
 import sys
 from pathlib import Path
@@ -171,8 +172,7 @@ async def test_pty_session_roundtrip():
     info = terminal_backend_info()
     if info["pty"] == "unavailable":
         pytest.skip("no PTY backend installed")
-    tmp = Path(__file__).resolve().parents[2] / ".tmp" / "pytest-data" / "pty-work"
-    shutil.rmtree(tmp, ignore_errors=True)
+    tmp = Path(__file__).resolve().parents[2] / ".tmp" / "pytest-data" / "runs" / "pty" / uuid.uuid4().hex[:8]
     tmp.mkdir(parents=True, exist_ok=True)
     session = make_session(str(tmp), str(tmp), platform="auto", cols=90, rows=24)
     bridge = PtyBridge(session)
@@ -256,7 +256,9 @@ async def test_terminal_ws_base64_roundtrip(client, monkeypatch):
         pytest.skip("no PTY backend installed")
 
     mock, _ = await get_mock(client)
-    project = await create_project(client, Path(__file__).resolve().parents[2] / ".tmp" / "pytest-data" / "ws-term", "终端协议", None)
+    project = await create_project(
+        client, Path(__file__).resolve().parents[2] / ".tmp" / "pytest-data" / "runs" / "ws-term" / uuid.uuid4().hex[:8],
+        "终端协议", None)
     pid = project["id"]
 
     sent: list[dict] = []

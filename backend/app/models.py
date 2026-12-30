@@ -336,6 +336,31 @@ class QuotaSnapshot(Base):
     data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
+class MCPServer(TimestampMixin, Base):
+    """Model Context Protocol server registry entry (stdio only; no fake connections)."""
+
+    __tablename__ = "mcp_servers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    transport: Mapped[str] = mapped_column(String(20), default="stdio", nullable=False)
+    command: Mapped[list] = mapped_column(JSON, default=list, nullable=False)  # argv array, never a shell string
+    args: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    cwd: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)  # {"env": {KEY: value|secret-ref}}
+    allowed_tools: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="unknown", nullable=False)  # unknown|connected|error|unsupported
+    status_detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    protocol_version: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    server_info: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    tools: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
 class AppSetting(Base):
     __tablename__ = "app_settings"
 

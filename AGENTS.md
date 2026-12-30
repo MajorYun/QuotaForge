@@ -35,11 +35,11 @@ backend/
     command_guard.py   # 验证命令白名单 / 脱敏环境 / 进程树清理
     secrets_store.py   # keyring / Fernet vault
     events.py          # 进程内事件总线（WebSocket）
-    api/               # providers, teams, projects, tasks, usage, quota, git_ext, terminal, ws
+    api/               # providers, teams, projects, tasks, usage, quota, extensions, git_ext, terminal, ws, capability, security
     providers/         # base.py、registry.py、mock.py、codex.py、codex_appserver.py、workbuddy.py、openai_compatible.py、_codex_core.py
-    services/          # engine、quota_service、quota_model、worktree、git_ops、planner、prompts、usage_calc、seed、terminal
-  alembic/             # 迁移（当前 2 个版本：初始 schema + quota_blocks_and_snapshots）
-  tests/               # pytest 105 项（收集数，含参数化）
+    services/          # engine、quota_service、quota_model、mcp_service、mcp_client、worktree、git_ops、planner、prompts、usage_calc、seed、terminal、capability、security_audit
+  alembic/             # 迁移（当前 4 个版本：初始 schema → quota_blocks_and_snapshots → mcp_servers(1494c4b3ba9f) → trusted_sources_security_audit_events(218ef69601ca)）
+  tests/               # pytest 122 项（收集数，含参数化）
 frontend/              # 独立前端工作流维护（React 18 + TS + Vite + Tailwind + Tauri 2）
 docs/                  # API.md / DEPLOYMENT.md / FRONTEND-DESKTOP.md / screenshots/
 scripts/               # start.ps1|sh、dev.ps1|sh、e2e_smoke.py、seed-demo.mjs、build-sidecar.mjs、desktop-acceptance.py、desktop-dialog-helper.py
@@ -118,7 +118,7 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 
 ## 6. 验证清单（交付前）
 
-1. `cd backend && python -m pytest -q` → 全绿（当前基线 **105 collected**，以实际运行结果为准；若本机安全沙箱拦截 `wmic`/`reg` 或系统临时目录清理，可分模块运行）。
+1. `cd backend && python -m pytest -q` → 全绿（当前基线 **122 collected**，以实际运行结果为准；若本机安全沙箱拦截 `wmic`/`reg` 或系统临时目录清理，可分模块运行）。
 2. 改动涉及引擎/额度/适配器时，跑 `test_quota_service.py`、`test_quota_model.py`、`test_e2e_flow.py`、`test_failure_scenarios.py`、`test_workbench_ext.py` 中相关项。
 3. 修改端点/序列化/WS 后：同步更新 `docs/API.md`（端点表、枚举、对象字段、WS type）。
 4. 修改启动/环境变量/依赖：同步 `.env.example`、`README.md`、`docs/DEPLOYMENT.md`、`backend/requirements.txt`。
@@ -132,7 +132,7 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 - 统一额度模型：`QuotaBlock` / `QuotaSnapshot`（`services/quota_model.py`）；`quota_source` 仅允许 `provider_reported`、`manual`、`estimated`、`simulated`。
 - Codex：官方 App Server JSON-RPC（`codex app-server`）→ `initialize`、`initialized`、`account/read`、`account/rateLimits/read`，监听 `account/rateLimits/updated`（稀疏推送用 `_deep_merge` 合并）；5h/周窗口由官方返回，不硬编码套餐；审批默认 `decline`（`config.approval_policy` 可调，fail-closed 不自动放行）。
 - WorkBuddy：`codebuddy -p --output-format stream-json`，`_meta.codebuddy.ai/sessionCost` 解析真实积分；没有官方余额查询接口 → 余额未知/手动补录，绝不编造。
-- Mock 平台不参与官方同步；账号级预算/额度耗尽暂停（`quota_exceeded`），用户批准后 `POST /tasks/{id}/budget-overrun` 才可继续。
+- Mock 平台不参与官方同步；账号级预算/额度耗尽暂停（`quota_exceeded`），用户批准后 `POST /tasks/{id}/budget-overrun` 才可继续。预算审批带 `scope`：`task`（默认）只解除该任务预算、绝不写账号开关；`account` 才写入 `account.config.budget_overrun_approved` 并解除账号预算；非法 scope 返回 400；账号预算检查在 `engine._budget_block`，任务/账号预算独立。
 - **禁止跨平台绕过限额**；耗尽后只能在同一平台内做合法重新分配：`GET /tasks/{id}/reassign-candidates` → `POST /tasks/{id}/reassign`。
 - 调度前按 `account_priority` 评分；同步触发点：启动（lifespan `quota_service.bootstrap`）、任务结束（`sync_after_run`）、App Server 推送（`persist_rate_limits_push`）、手动刷新（`POST /accounts/{id}/quota/sync`）。不做高频轮询。
 - 新增端点（已实现，详见 `docs/API.md` 需同步）：`GET /api/quota/center|filters|detail|snapshots`、`GET/PUT /api/accounts/{id}/quota[/blocks]`、`POST /api/accounts/{id}/quota/sync`、`POST /api/tasks/{id}/reassign`、`GET /api/tasks/{id}/reassign-candidates`、`POST /api/tasks/{id}/budget-overrun`；WS 事件 `quota_update`、`quota_alert`。
@@ -144,11 +144,19 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 - 审计：`reviewer` 角色独立调用，要求 JSON 结论；解析失败转人工验收，不臆断。
 - 未知/未验证能力：本机未登录 WorkBuddy 时返回 `auth_expired`；Codex 真实验证依赖本机登录与 `codex` CLI。
 
-### 7.3 当前已知限制
+### 7.3 扩展中心（MCP）
+- `/api/extensions/*` 只支持 stdio MCP；注册状态初始 `unknown`（不乐观），必须 `POST /api/extensions/mcp/{id}/check` 真实握手通过（`status=connected`）才会被注入。
+- 密钥类 env 走 `SecretStore`，任何接口不得回显值或引用（只回 `env_keys`）；`config` 导出只给 `codex_toml` 与变量名。
+- 角色 `allowed_tools` 用 `mcp:<server>` / `mcp:<server>:<tool>` / `mcp:<server>:<prefix*>` 声明；只有 `enabled` + `connected` 注入任务卡片与 Codex `config.mcp_servers.<name>`。
+- 修改 command/args/cwd/env 必须把状态重置为 `unknown` 并清空 `tools`；`skills`/`connectors` 如实 `unavailable`。
+- 连接检查会在本机真实启动子进程（等效执行注册命令）：测试只用 `tests/fake_mcp_server.py`，不要注册/运行不可信命令。
+
+### 7.4 当前已知限制
 - 真实 Codex/WorkBuddy 调用需在装有 CLI 且已登录的机器上验证；WorkBuddy 无官方余额 API。
 - NSIS 安装包未产出（便携版可用，见 `docs/FRONTEND-DESKTOP.md`）。
+- MCP 仅支持 stdio，不支持 HTTP/SSE 远程传输。
 - 本地单用户、无鉴权，仅监听 `127.0.0.1`；不可暴露公网。
-- `README.md`/`ARCHITECTURE.md`/`docs/API.md` 可能滞后于最新额度中心与 App Server 实现，改动相关代码时一并补齐。
+- 真实 Codex MCP 注入依赖 `codex` CLI 的 `mcp_servers` 配置字段；本机未安装 `codex`，仅通过配置结构断言验证，未做真实 Codex 调用。
 
 ---
 

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import git_ext, projects, providers, quota, tasks, teams, terminal, usage, ws
+from .api import extensions, git_ext, projects, providers, quota, tasks, teams, terminal, usage, ws
 from .config import get_settings
 from .db import SessionLocal, dispose_engine
 from .events import bus
@@ -101,6 +101,7 @@ def create_app() -> FastAPI:
     app.include_router(quota.router)
     app.include_router(git_ext.router)
     app.include_router(terminal.router)
+    app.include_router(extensions.router)
     app.include_router(ws.router)
 
     @app.get("/api/health")

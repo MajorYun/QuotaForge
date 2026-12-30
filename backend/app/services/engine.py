@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy import false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from . import git_ops
 from ..command_guard import ALLOWED_BINARIES, run_verify_command
@@ -44,7 +45,7 @@ from ..serializers import (
     task_to_dict,
     usage_to_dict,
 )
-from . import quota_model, quota_service
+from . import mcp_service, quota_model, quota_service
 from .usage_calc import aggregate_usage, compute_account_quota
 from .worktree import (
     artifact_kind,
@@ -55,6 +56,9 @@ from .worktree import (
 from ..utils import clip, iso, utcnow
 
 logger = logging.getLogger("quotaforge.engine")
+
+# Error codes produced by ``_budget_block`` (task/account budget pause, never official quota).
+_BUDGET_CODES = ("budget_exhausted", "account_budget_exhausted")
 
 
 class EngineError(RuntimeError):
@@ -319,6 +323,14 @@ class Engine:
             model = None
         return {"role": role, "account": account, "model": model, "provider": provider}
 
+    async def _provider_enabled(self, provider_id: int | None) -> bool:
+        """Use the live provider row from the database (in-memory hints can be stale)."""
+        if not provider_id:
+            return False
+        async with self.sf() as db:
+            row = await db.get(Provider, provider_id)
+            return bool(row is not None and row.enabled)
+
     async def _running_tasks(self, db: AsyncSession) -> list[Task]:
         ids = set(self._active.keys())
         res = await db.execute(select(Task).where(or_(Task.status.in_(["running", "auditing"]),
@@ -452,27 +464,12 @@ class Engine:
                                           status="quota_exceeded")
                         continue
                     await self._notify_quota(db, account, quota)
-                    if task.budget_limit is not None:
-                        spent = float(await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
-                                                      .where(UsageRecord.task_id == task.id)) or 0.0)
-                        if spent >= float(task.budget_limit):
-                            if not (task.audit_report or {}).get("budget_overrun_approved"):
-                                await self._block(db, task, "budget_exhausted",
-                                                  f"任务预算已用尽（已消耗 {spent:.2f} / 上限 {task.budget_limit}），"
-                                                  "请调整任务预算或分工；若确需继续，可提交超预算审批",
-                                                  status="quota_exceeded")
-                                continue
-                    account_budget = float((account.config or {}).get("budget_limit") or 0) or None
-                    if account_budget:
-                        acc_spent = float(await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
-                                                          .where(UsageRecord.account_id == account.id)) or 0.0)
-                        if acc_spent >= account_budget:
-                            if not (account.config or {}).get("budget_overrun_approved"):
-                                await self._block(db, task, "account_budget_exhausted",
-                                                  f"账号「{account.label}」预算已用尽（已消耗 {acc_spent:.2f} / 上限 {account_budget}），"
-                                                  "请调整账号预算或提交超预算审批",
-                                                  status="quota_exceeded")
-                                continue
+                    budget_block = await self._budget_block(db, task, account)
+                    if budget_block is not None:
+                        # Budget pauses are per task/account budget, not an official quota state:
+                        # do not mark the account itself as ``quota_exceeded`` here.
+                        await self._block(db, task, budget_block[0], budget_block[1], status="quota_exceeded")
+                        continue
 
                     running_now = [t for t in running if (t.id in self._active or t.id in running_ids) and t.id != task.id]
                     acc_running = sum(1 for t in running_now if t.assigned_account_id == account.id)
@@ -499,8 +496,36 @@ class Engine:
         await self._set_status(db, task, "failed", detail, error_code=code)
         await db.commit()
 
+    async def _budget_block(self, db: AsyncSession, task: Task, account: Account) -> tuple[str, str] | None:
+        """Return (error_code, detail) when the task/account budget blocks scheduling.
+
+        Task budget and account budget are independent: a task-scoped overrun approval lifts
+        only the task limit; the account limit is lifted only by an account-scoped approval.
+        """
+        report = task.audit_report or {}
+        overrun_approved = bool(report.get("budget_overrun_approved"))
+        if task.budget_limit is not None and not overrun_approved:
+            spent = float(await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
+                                          .where(UsageRecord.task_id == task.id)) or 0.0)
+            if spent >= float(task.budget_limit):
+                return ("budget_exhausted",
+                        f"任务预算已用尽（已消耗 {spent:.2f} / 上限 {task.budget_limit}），"
+                        "请调整任务预算或分工；若确需继续，可提交超预算审批")
+        account_budget = float((account.config or {}).get("budget_limit") or 0) or None
+        if account_budget:
+            acc_spent = float(await db.scalar(select(func.coalesce(func.sum(UsageRecord.credits), 0.0))
+                                              .where(UsageRecord.account_id == account.id)) or 0.0)
+            if acc_spent >= account_budget:
+                approved = (report.get("budget_overrun_approved") and report.get("budget_overrun_scope") == "account") \
+                    or (account.config or {}).get("budget_overrun_approved")
+                if not approved:
+                    return ("account_budget_exhausted",
+                            f"账号「{account.label}」预算已用尽（已消耗 {acc_spent:.2f} / 上限 {account_budget}），"
+                            "请调整账号预算，或提交账号范围（scope=account）的超预算审批")
+        return None
+
     async def _block(self, db: AsyncSession, task: Task, code: str, detail: str, status: str = "blocked") -> None:
-        if task.status == status and task.error_code == code:
+        if task.status == status and task.error_code == code and task.status_detail == detail:
             return
         await self._set_status(db, task, status, detail, error_code=code)
         await db.commit()
@@ -566,7 +591,7 @@ class Engine:
             project_path=project.path,
             branch=task.branch or "",
             base_commit=base_commit,
-            context=context,
+            context=self._with_mcp_context(role, context),
             session_id=session_id,
             scenario=scenario_hint or "normal",
             resume=bool(session_id),
@@ -574,6 +599,36 @@ class Engine:
             role_allowed_tools=list(role.allowed_tools or []),
             budget_limit=task.budget_limit,
         )
+
+    def _with_mcp_context(self, role: Role, context: dict) -> dict:
+        """Attach role-bound MCP context (usable servers only) without mutating the caller's dict.
+
+        Uses the engine's own session: the caller may hold an AsyncSession whose sync session
+        is bound to a different event loop, and MCP context must never break scheduling.
+        """
+        out = dict(context or {})
+        try:
+            with self._sync_engine.begin() as conn:
+                out.update(mcp_service.context_for(conn, role))
+                configs = mcp_service.codex_mcp_config(conn, role)
+            if configs:
+                out["mcp_names"] = [c["name"] for c in configs]
+                out["mcp_config"] = {c["name"]: c for c in configs}
+        except Exception:  # MCP context must never break scheduling
+            logger.exception("mcp context build failed")
+        return out
+
+    @property
+    def _sync_engine(self):
+        engine = getattr(self, "_sync_engine_cache", None)
+        if engine is None:
+            from sqlalchemy import create_engine
+
+            from ..config import get_settings
+
+            engine = create_engine(get_settings().sync_database_url(), pool_pre_ping=True)
+            self._sync_engine_cache = engine
+        return engine
 
     async def _dependency_summary(self, db: AsyncSession, task: Task) -> str:
         deps = list(task.depends_on or [])
@@ -1320,6 +1375,8 @@ class Engine:
                 raise EngineError("目标账号不存在", "not_found", 404)
             if new_account.provider_id != role.provider_id:
                 raise EngineError("只能重新分配到同一平台下的其他账号，不能跨平台绕过额度限制", "invalid_account", 409)
+            if not await self._provider_enabled(role.provider_id):
+                raise EngineError("绑定平台已被禁用，不能重新分配", "provider_disabled", 409)
             if old_account is not None and new_account.id == old_account.id:
                 raise EngineError("目标账号与当前绑定账号相同", "invalid_account", 409)
             if new_account.status not in ("active", "unknown"):
@@ -1341,30 +1398,47 @@ class Engine:
             self.notify()
             return task
 
-    async def approve_overrun(self, task_id: int, approved: bool = True, actor: str = "user", note: str = "") -> Task:
-        """Record a user decision on continuing a task/account past its budget."""
+    async def approve_overrun(self, task_id: int, approved: bool = True, actor: str = "user", note: str = "",
+                              scope: str = "task") -> Task:
+        """Record a user decision on continuing a task/account past its budget.
+
+        ``scope`` is ``"task"`` (default) or ``"account"``; an account-scoped approval marks
+        the bound account so other tasks bound to that account are not blocked by its budget
+        (and an account-budget block on the current task is released). Task-scoped approval
+        never touches the account flag, so it cannot lift the account budget for anything else.
+        """
+        if scope not in ("task", "account"):
+            raise EngineError("scope 仅支持 task 或 account", "invalid_request", 400)
         async with self.sf() as db:
             task = await db.get(Task, task_id)
             if task is None:
                 raise EngineError("任务不存在", "not_found", 404)
-            db.add(Approval(task_id=task.id, action="overrun_approve" if approved else "overrun_reject",
+            db.add(Approval(task_id=task.id,
+                            action=("overrun_approve" if approved else "overrun_reject")
+                            + ("_account" if scope == "account" else ""),
                             actor=actor, note=clip(note, 1000)))
             report = dict(task.audit_report or {})
             report["budget_overrun_approved"] = bool(approved)
+            report["budget_overrun_scope"] = scope
             report["budget_overrun_decided_at"] = iso(utcnow())
             task.audit_report = report
             bundle = await self._bundle(db, task)
             account = bundle["account"]
-            if account is not None:
+            if account is not None and scope == "account":
                 cfg = dict(account.config or {})
                 cfg["budget_overrun_approved"] = bool(approved)
                 account.config = cfg
-            if approved and task.status == "quota_exceeded" and task.error_code in ("budget_exhausted", "account_budget_exhausted"):
-                task.error_code = None
+            # Only a task actually paused by a budget check is touched here; quota_exhausted
+            # tasks from official quota sync stay as they are. A budget-paused task is always
+            # released to ``pending`` when the user approves: if the other budget (task vs
+            # account) still blocks, the scheduler will immediately re-block it with the
+            # accurate remaining blocker on its next tick.
+            if approved and task.status == "quota_exceeded" and task.error_code in _BUDGET_CODES:
                 await self._set_status(db, task, "pending", "用户已批准超预算继续执行")
             await self._emit(db, task, None, "budget_overrun",
-                             "用户批准超出预算继续执行" if approved else "用户未批准超预算",
-                             {"approved": approved, "actor": actor, "note": note},
+                             ("用户批准超出预算继续执行" if approved else "用户未批准超预算")
+                             + ("（范围：账号）" if scope == "account" else "（范围：任务）"),
+                             {"approved": approved, "actor": actor, "note": note, "scope": scope},
                              level="info" if approved else "warning")
             await db.commit()
             self.notify()

@@ -27,7 +27,7 @@ QuotaForge 把用户**合法取得**的不同平台订阅额度、赠送积分�
 
 **自动化验证结果（本机 Windows 11 / Python 3.13.14 / Git 2.55.0）**
 
-- 后端测试：`cd backend && python -m pytest -q` → 以实际运行为准（收集数约 105 项：原 57 项 + 第二阶段额度模型/服务/工作台扩展 48 项）
+- 后端测试：`cd backend && python -m pytest -q` → 以实际运行为准（当前收集 122 项：原 57 项 + 第二阶段额度/工作台扩展 48 项 + MCP 扩展中心 10 项 + 能力/安全 7 项）
 - 真实服务端到端冒烟：`python scripts/e2e_smoke.py` → 启动真实 `uvicorn`、真实 WebSocket 客户端收到 131 条消息、5 个任务全部完成审计并合入本地项目、主工作区干净、未配置远程 → **PASS**
 - 真实平台调用：**未验证**（环境未安装 `codex` / `codebuddy` CLI，也未配置真实第三方 API Key）。接入步骤见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)，连接检查会在「平台与账号」返回真实状态。
 
@@ -39,7 +39,8 @@ QuotaForge 把用户**合法取得**的不同平台订阅额度、赠送积分�
 - **AI 团队与角色**：内置技术总监 / 美术总监 / 开发工程师 / 测试工程师 / 代码审计员 / 文档与发布工程师六个可编辑、可复制、可版本化（含历史快照与恢复）的角色模板；提示词会真实作为系统提示词发送给执行角色。
 - **任务编排**：自然语言需求 → 技术总监生成结构化 DAG 计划（支持 OpenAI-compatible 模型规划，失败回退确定性规则规划）→ 用户确认 → 并行执行 → 真实命令验证 → 独立审计 → 有限返工 → 用户验收 → 合并。任务状态：`draft` 待规划、`pending` 待执行、`running` 运行中、`auditing` 待审计、`awaiting_approval` 待审批、`rework` 返工中、`quota_exceeded` 额度不足、`blocked` 阻塞（授权过期等）、`paused` 已暂停、`done` 已完成、`failed` 失败、`cancelled` 取消。
 - **额度优化与实时监督**：普通程序调度循环（无 LLM 轮询）；WebSocket 推送任务事件、状态、用量与额度同步/告警（`quota_update`、`quota_alert`）；统一额度中心（百分比窗口 / 积分 / tokens / 金额额度块 + 历史快照，Codex App Server 官方窗口与推送、WorkBuddy 会话积分解析与手动补录）；余额未知不显示为 0；Mock 与估算数据显式标记来源。
-- **合规重新分配与预算保护**：账号额度耗尽时同平台其他可用账号按 `account_priority` 给出候选，经用户批准后重新分配（禁止跨平台绕过）；任务/账号预算耗尽须用户批准超预算才能继续。
+- **合规重新分配与预算保护**：账号额度耗尽时同平台其他可用账号按 `account_priority` 给出候选，经用户批准后重新分配（禁止跨平台绕过）；任务/账号预算耗尽须用户批准超预算才能继续，审批需声明 `scope`：`task` 只解除该任务预算，`account` 才解除账号预算开关。
+- **扩展中心（MCP）**：`/api/extensions/*` 注册/启停 stdio MCP 服务器、真实握手（`initialize → initialized → tools/list`）列出工具、保存前试连、公开 `config.toml` 片段；密钥类 env 写入加密存储且接口只回变量名；角色 `allowed_tools` 用 `mcp:<server>[:<tool|prefix*>]` 声明绑定，只有 `enabled` 且 `connected` 的服务器才会在任务执行时注入（Codex 经 `config.mcp_servers.<name>` 官方字段）；Skills / 连接器如实标记为未实现。
 - **本地项目与成果**：新建 Git 仓库或导入已有本地仓库；每个可写任务使用独立 `git worktree` + 分支 `qf/task-<id>`；允许路径校验与越权回退；并行路径冲突检测；审批后 `--no-ff` 合入基准分支；冲突时中止合并并保留工作区；禁止自动 `git push`。
 - **安全**：凭据写入系统安全存储（keyring）或 Fernet 加密本地 vault，数据库仅保存引用；验证命令使用参数数组（无 shell）、二进制白名单、去除密钥的环境变量、超时与进程树清理；日志/事件/错误统一脱敏。
 
@@ -139,7 +140,7 @@ QuotaForge/
 ## 测试
 
 ```bash
-# 后端测试（单元 + 集成 + 端到端；当前约 105 项）
+# 后端测试（单元 + 集成 + 端到端；当前收集 122 项）
 cd backend
 python -m pytest -q
 
