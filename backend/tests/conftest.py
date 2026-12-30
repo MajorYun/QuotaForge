@@ -60,35 +60,8 @@ def _git(args: list[str]) -> str:
 def _cleanup_repo_task_dir() -> None:
     """Remove qf/task-* worktrees/branches leaked into the workspace repo by tests.
 
-    Test projects live under ``.tmp/pytest-data/...`` inside this git repository, so a
-    project that is not ``git init``-ed on its own inherits this repo as its git dir.
-    """
-    leaked = False
-    for line in _git(["worktree", "list", "--porcelain"]).splitlines():
-        if line.startswith("worktree ") and "pytest-data" in line:
-            leaked = True
-            _git(["worktree", "remove", "--force", line[len("worktree "):].strip()])
-    _git(["worktree", "prune"])
-    for br in _git(["branch", "--list", "qf/*", "--format=%(refname:short)"]).splitlines():
-        if br.strip():
-            leaked = True
-            _git(["branch", "-D", br.strip()])
-    if leaked:
-        _git(["worktree", "prune"])
-
-
-def _git(args: list[str]) -> str:
-    import subprocess
-
-    res = subprocess.run(["git", *args], cwd=str(ROOT), capture_output=True, text=True)
-    return res.stdout if res.returncode == 0 else ""
-
-
-def _cleanup_repo_task_dir() -> None:
-    """Remove qf/task-* worktrees/branches leaked into the workspace repo by tests.
-
-    Test projects live under ``.tmp/pytest-data/...`` inside this git repository, so a
-    project that is not ``git init``-ed on its own inherits this repo as its git dir.
+    Legacy guard: test projects now live outside the repository (``WORKSPACE_DIR``),
+    so this only cleans up leftovers from older runs in ``.tmp/pytest-data``.
     """
     leaked = False
     for line in _git(["worktree", "list", "--porcelain"]).splitlines():
