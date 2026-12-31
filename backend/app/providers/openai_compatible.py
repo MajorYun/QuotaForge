@@ -225,6 +225,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     await self.authorize_turn()
                 if cancel.is_set():
                     raise ProviderError("任务已取消", code="cancelled")
+                checkpoint = getattr(self, "dot_checkpoint", None)
+                updates = await checkpoint() if checkpoint else []
+                for seq, body in updates:
+                    messages.append({"role": "user", "content": f"Dot task clarification #{seq}: {body}"})
                 size = len(json.dumps(payload, ensure_ascii=False).encode())
                 # Conservative preflight; reconcile against actual usage after each turn.
                 if size > 96000 or remaining <= size + 128:
@@ -252,6 +256,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         packet = json.loads(raw)
                         if packet.get("error"):
                             raise ProviderError("模型流返回错误", code="provider_error")
+                        if updates and packet.get("choices"):
+                            await checkpoint([seq for seq, _ in updates])
+                            updates = []
                         usage = packet.get("usage") or usage
                         for choice in packet.get("choices") or []:
                             if choice.get("index", 0) != 0:

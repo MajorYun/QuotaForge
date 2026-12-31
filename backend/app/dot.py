@@ -14,7 +14,8 @@ from .config import get_settings
 ROUTE = "/api/dot"
 TEAM = ("roles", "accounts", "skills")
 DETAIL = ("usage", "events", "evidence", "file", "diff")
-OPS = (*TEAM, *DETAIL, "instruct", "replan", "projects", "teams", "tasks", "status", "draft", "review", "cancel", "revoke")
+CONTROL = ("adjust", "steer", "inbox", "schedule")
+OPS = (*CONTROL, *TEAM, *DETAIL, "instruct", "replan", "projects", "teams", "tasks", "status", "draft", "review", "cancel", "revoke")
 SERVICE = "QuotaForge.Dot.v1"
 
 
@@ -93,6 +94,11 @@ async def dispatch(db, engine, grants, write, op, args, accounts, shares):
         task = await db.scalar(query.where(Task.id == int(args[1])))
         if not task:
             raise PermissionError
+        if op in CONTROL:
+            from .services.dot_control import mailbox, schedule
+            if op in ("steer", "inbox"):
+                return await mailbox(db, task, op, args)
+            return await schedule(db, engine, task, op, args)
         if op in DETAIL:
             return await task_view(db, task, project, op, args, accounts, shares)
         if op == "status":
@@ -133,7 +139,7 @@ async def dispatch(db, engine, grants, write, op, args, accounts, shares):
     return dict(task=item["id"], plan=item["plan_id"], status=item["status"])
 
 
-def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=()):
+def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(), control=False):
     from fastapi import Request
     from fastapi.responses import JSONResponse
     from .db import SessionLocal
@@ -162,7 +168,7 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=())
             log.addHandler(handler)
             timer = asyncio.create_task(expire())
             try:
-                log.warning("dot enabled projects=%s write=%s ttl=%s", sorted(grants), write, ttl)
+                log.warning("dot enabled projects=%s write=%s control=%s ttl=%s", sorted(grants), write, control, ttl)
                 yield state
             finally:
                 timer.cancel()
@@ -202,7 +208,18 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=())
                 result = {"revoked": True}
             else:
                 async with SessionLocal() as db:
-                    result = await dispatch(db, app.state.engine, grants, write, op, args, accounts or {}, shares)
+                    engine = app.state.engine
+                    if op in CONTROL:
+                        from sqlalchemy import text
+                        if op in ("steer", "adjust") and not (write and control):
+                            raise PermissionError
+                        async with engine._mutex:
+                            await db.execute(text("BEGIN IMMEDIATE"))
+                            if time.monotonic() >= deadline:
+                                raise PermissionError
+                            result = await dispatch(db, engine, grants, write, op, args, accounts or {}, shares)
+                    else:
+                        result = await dispatch(db, engine, grants, write, op, args, accounts or {}, shares)
             code = 200
             return JSONResponse(result)
         except Exception as exc:
@@ -221,6 +238,7 @@ def main():
     parser.add_argument("args", nargs="*")
     parser.add_argument("--account", type=int, action="append", default=[])
     parser.add_argument("--share", action="append", default=[])
+    parser.add_argument("--control", action="store_true")
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--minutes", type=int, default=15, choices=range(1, 61), metavar="1..60")
     ns = parser.parse_args()
@@ -235,7 +253,7 @@ def main():
             sock.bind(("127.0.0.1", port))
             key = secrets.token_hex(32)
             install(app, snapshot(grants), ns.write, ns.minutes * 60, key, vault, port,
-                    account_scope(ns.account), set(ns.share))
+                    account_scope(ns.account), set(ns.share), ns.control)
             vault.set_password(SERVICE, str(port), key)
             try:
                 server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,

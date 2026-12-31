@@ -1,4 +1,5 @@
 """Real loopback, Windows vault, temporary Git and the built-in Mock provider."""
+from contextlib import asynccontextmanager
 import asyncio
 import json
 import secrets
@@ -35,7 +36,7 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
             shares = set()
             account = team["roles"][0]["account_id"]
             dot.install(app, dot.snapshot({pid: team["id"]}), write, 150, key, vault, port,
-                        dot.account_scope([account]) if write else {}, shares)
+                        dot.account_scope([account]) if write else {}, shares, control=write)
             server = uvicorn.Server(uvicorn.Config(app, lifespan="off", proxy_headers=False,
                                                     access_log=False, log_config=None))
             running = asyncio.create_task(server.serve(sockets=[sock]))
@@ -81,6 +82,9 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
                     result = await cli("status", pid, d["task"])
                     assert result["status"] == "awaiting_approval", result
                     t = d["task"]
+                    final = await cli("schedule", pid, t)
+                    await cli("adjust", pid, t, final["version"], 1, deny=True)
+                    assert (await cli("steer", pid, t, "late"))["state"] == "rejected"
                     assert (await cli("evidence", pid, t))["passed"]
                     assert (await cli("tasks", pid))[0]["depends_on"] == []
                     assert (await cli("usage", pid, t))[0]["account"] == account
@@ -103,6 +107,14 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
                     await cli("file", pid, t, ".env", deny=True)
                     instruction = await cli("instruct", pid, roles[0]["id"], "docs/plan.md", "Plan next")
                     assert instruction["status"] == "draft"
+                    target = instruction["task"]
+                    v = (await cli("schedule", pid, target))["version"]
+                    await cli("adjust", pid, target, v, 2, target, deny=True)
+                    await cli("adjust", pid, target, v, 2, t, deny=True)
+                    changed = await cli("adjust", pid, target, v, 2)
+                    assert changed["state"] == "pending_approval"
+                    await cli("adjust", pid, target, v, 3, deny=True)
+                    assert (await cli("schedule", pid, target))["changes"][0]["new"] == [2, []]
                     assert (await cli("replan", pid, t, "docs/new.md", "Revise"))["status"] == "draft"
                     review = await cli("review", pid, d["task"], "docs/review.md")
                     assert review["status"] == "draft"
@@ -120,3 +132,33 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
                 await running
                 if vault.get_password(dot.SERVICE, str(port)) == key:
                     vault.delete_password(dot.SERVICE, str(port))
+
+@asynccontextmanager
+async def live_controls(client, pid, tid):
+    import time
+    app = create_app()
+    app.state.engine = client.app_engine
+    key = secrets.token_hex(32)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        dot.install(app, dot.snapshot({pid: tid}), True, 120, key, None, port, control=True)
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", proxy_headers=False,
+                                                access_log=False, log_config=None))
+        running = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                await asyncio.sleep(.05)
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as c:
+                async def control(op, *args, deny=False):
+                    body = json.dumps(dict(op=op, args=list(map(str, (pid, *args))),
+                                          nonce=secrets.token_hex(16), time=time.time())).encode()
+                    r = await c.post("/api/dot", content=body, headers={"X-QF-Dot": dot.signature(key, body)})
+                    assert r.status_code == (403 if deny else 200), op
+                    return r.json()
+                yield control
+        finally:
+            server.should_exit = True
+            await running

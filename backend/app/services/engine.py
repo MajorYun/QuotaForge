@@ -814,6 +814,10 @@ class Engine:
                                 or runtime.task_denial(bound, live)):
                             raise PermissionError
                 adapter.authorize_turn = authorize_turn
+                from .dot_control import checkpoint
+                async def dot_checkpoint(accepted=None):
+                    return await checkpoint(self.sf, req.task_id, req.run_id, accepted)
+                adapter.dot_checkpoint = dot_checkpoint
             acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None, "session_id": resume_sid}
             error_info: dict | None = None
             try:

@@ -180,7 +180,48 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
             "provider_id": stub_provider["id"], "account_id": stub_account["id"], "model_id": stub_model["id"]})
         assert r.status_code == 200
     # Confirm the plan and verify via the normal scheduler.
-    await confirm_plan(client, plan["id"])
+    if with_tools:
+        import asyncio
+        import threading
+        from tests.test_dot import live_controls
+        entered, release = threading.Event(), threading.Event()
+        stub_server.state.control_gate = entered, release
+        target = plan["tasks"][1]["id"]
+        async with live_controls(client, project["id"], team["id"]) as control:
+            try:
+                schedule = await control("schedule", target)
+                first = plan["tasks"][0]["id"]
+                await control("adjust", first, schedule["version"], 2, target, deny=True)
+                await confirm_plan(client, plan["id"])
+                version = (await control("schedule", target))["version"]
+                await control("adjust", target, version, 3, deny=True)
+                change = await control("adjust", target, version, 3, first)
+                assert change["state"] == "applied"
+                assert await asyncio.to_thread(entered.wait, 25)
+                from unittest.mock import patch
+                import time
+                with patch("app.services.dot_control.now_seconds", return_value=time.time()-301):
+                    await control("steer", target, "Expired guidance")
+                assert (await control("inbox", target))[-1]["state"] == "timeout"
+                msg = await control("steer", target, "Keep the result deterministic")
+                assert msg["state"] == "queued"
+                assert (await control("inbox", target))[-1]["role"] == roles["developer"]["id"]
+                version = (await control("schedule", target))["version"]
+                await control("adjust", target, version, 4, first, deny=True)
+            finally:
+                release.set()
+            for _ in range(100):
+                item = (await control("inbox", target))[-1]
+                if item["state"] == "applied":
+                    break
+                await asyncio.sleep(.1)
+            assert item["state"] == "applied"
+            turns = [r["body"]["messages"] for r in stub_server.state.requests if r["body"].get("tools")]
+            assert "Expired guidance" not in str(turns)
+            assert turns[0][0] == turns[1][0]
+            assert turns[1][-1]["role"] == "user" and turns[1][-1]["content"].endswith("Keep the result deterministic")
+    else:
+        await confirm_plan(client, plan["id"])
     tasks = await wait_all_tasks(client, project["id"], ("awaiting_approval",), timeout=45)
     assert len(tasks) == 2
     for t in tasks:

@@ -116,6 +116,10 @@ class _Handler(BaseHTTPRequestHandler):
             events.append("data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
             if body.get("tools"):
                 previous = [m for m in messages if m["role"] == "tool"]
+                if not previous and hasattr(state, "control_gate"):
+                    entered, release = state.control_gate
+                    entered.set()
+                    release.wait(15)
                 files = [("write_file", {"path": "src/stub_mod.py", "content": "def ready(): return True\n"}),
                          ("read_file", {"path": "src/stub_mod.py"}),
                          ("verify", {"path": "src/stub_mod.py"}),
