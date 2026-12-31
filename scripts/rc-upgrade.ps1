@@ -53,5 +53,10 @@ if ($LASTEXITCODE) { throw 'Data lost' }
 python scripts/rc-bridge.py "$second\quotaforge-backend.exe"
 if ($LASTEXITCODE) { throw 'Bridge failed' }
 Invoke-Installer "$second\uninstall.exe"
+# NSIS relaunches the uninstaller from TEMP and the original process exits early.
+for ($i=0; $i -lt 60; $i++) {
+    if (!(Get-Identity) -and !(Test-Path "$second\quotaforge-desktop.exe")) { break }
+    Start-Sleep 1
+}
 if ((Get-Identity) -or (Test-Path "$second\quotaforge-desktop.exe")) { throw 'Uninstall failed' }
 Get-Content frontend/release/SHA256SUMS.txt
