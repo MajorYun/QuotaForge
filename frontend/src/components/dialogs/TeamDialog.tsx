@@ -17,8 +17,9 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
     const provider = providers.find(p => p.id === a.provider_id)
     return (provider?.models ?? []).map(m => ({
       id: a.id + '/' + m.id, account_id: a.id, model_id: m.id,
-      disabled: !provider?.enabled || !m.available || a.status !== 'active',
-      label: [a.label, m.display_name, m.supports_tools ? '工具' : '文本', a.status].join(' · '),
+      disabled: !provider?.enabled || !m.available || (a.status !== 'active' &&
+        !(provider.kind === 'openai_compatible' && a.status === 'unknown' && a.has_credential && m.source === 'manual')),
+      label: [a.label, m.display_name, m.supports_tools ? '工具' : '文本', a.status === 'unknown' ? '未验证，调用可能收费' : a.status].join(' · '),
     }))
   })
   const queryClient = useQueryClient()

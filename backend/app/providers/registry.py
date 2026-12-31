@@ -69,11 +69,11 @@ PROVIDER_KINDS = [
         "kind": "openai_compatible",
         "display_name": "OpenAI-compatible API",
         "is_mock": False,
-        "description": "用户自行配置的兼容 Chat Completions 的官方接口，适用于架构规划、审计与文档等文本任务；不直接修改仓库文件。",
+        "description": "用户自行配置的兼容 Chat Completions 的官方接口，适用于架构规划、审计与文档等文本任务；默认不修改文件，可显式授权受限工作树工具。",
         "auth_modes": ["api_key", "none"],
         "default_config": {"base_url": "", "include_usage": True},
         "config_fields": [
-            {"key": "base_url", "label": "Base URL（需包含 /v1）", "type": "text"},
+            {"key": "base_url", "label": "Base URL（按服务商填写）", "type": "text"},
             {"key": "default_model", "label": "默认模型", "type": "text"},
             {"key": "timeout_seconds", "label": "超时（秒）", "type": "number"},
         ],

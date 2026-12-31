@@ -104,11 +104,13 @@ async def test_openai_compatible_adapter_against_real_http_stub(stub_server):
 
 
 @pytest.mark.asyncio
-async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_server):
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_server, with_tools):
     # 1. configure an OpenAI-compatible provider + account with API key (stored in OS/vault store)
     r = await client.post("/api/providers", json={
         "kind": "openai_compatible", "name": "stub-oai", "display_name": "Stub 兼容接口",
-        "config": {"base_url": stub_server.base_url,
+        "config": {"base_url": stub_server.base_url, "workspace_tools": with_tools,
+                   "token_budget": 32000, "thinking": "enabled",
                    "pricing": {"input_per_mtok": 1.0, "output_per_mtok": 2.0}},
     })
     assert r.status_code == 201, r.text
@@ -173,7 +175,11 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
     r = await client.patch(f"/api/roles/{roles['architect']['id']}", json=mock_binding)
     assert r.status_code == 200, r.text
 
-    # 5. confirm → tasks execute on Mock, audit is performed by the stub model over HTTP
+    if with_tools:
+        r = await client.patch(f"/api/roles/{roles['developer']['id']}", json={
+            "provider_id": stub_provider["id"], "account_id": stub_account["id"], "model_id": stub_model["id"]})
+        assert r.status_code == 200
+    # Confirm the plan and verify via the normal scheduler.
     await confirm_plan(client, plan["id"])
     tasks = await wait_all_tasks(client, project["id"], ("awaiting_approval",), timeout=45)
     assert len(tasks) == 2
@@ -203,12 +209,22 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
     usage = (await client.get("/api/usage/summary")).json()
     groups = {g["group"]: {i["label"]: i for i in g["items"]} for g in usage["groups"]}
     assert "Stub 兼容接口" in groups["provider"]
-    assert groups["provider"]["Stub 兼容接口"]["tokens_total"] == 3 * 150
+    count = 8 if with_tools else 3
+    assert groups["provider"]["Stub 兼容接口"]["tokens_total"] == count * 150
+    if with_tools:
+        sent = [r["body"] for r in stub_server.state.requests if r["body"].get("tools")]
+        assert len(sent) == 5
+        msgs = sent[-1]["messages"]
+        assert msgs[2]["reasoning_content"] == "stub-thought"
+        assert "syntax passed" in [m["content"] for m in msgs if m["role"] == "tool"]
+        assert "+def ready()" in msgs[-1]["content"]
+        assert "stub-thought" not in str(tasks)
+        assert stub_server.api_key not in str(tasks)
     assert "代码审计员 · 混合团队" in groups["role"]
     audited_account = next(a for a in usage["accounts"] if a["account_id"] == stub_account["id"])
     assert audited_account["quota"]["unit"] == "usd"
-    assert audited_account["quota"]["used"] == pytest.approx(3 * 0.00018)
-    assert audited_account["quota"]["remaining"] == pytest.approx(5.0 - 3 * 0.00018)
+    assert audited_account["quota"]["used"] == pytest.approx(count * 0.00018)
+    assert audited_account["quota"]["remaining"] == pytest.approx(5.0 - count * 0.00018)
     assert audited_account["quota"]["source"] == "provider_reported"
     assert audited_account["quota"]["is_estimated"] is False
 
@@ -220,11 +236,14 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
     assert (project_path / "docs" / "stub-arch.md").is_file()
     assert (project_path / "src" / "stub_mod.py").is_file()
     detail = (await client.get(f"/api/tasks/{tasks[1]['id']}")).json()
-    # the developer task was executed by the Mock developer model, while its audit used the stub model
+    # Verify the actual executor and independent audit records.
     exec_runs = [r for r in detail["runs"] if r["phase"] == "execute"]
-    assert exec_runs[0]["model_id"] == dev_model_id
+    assert exec_runs[0]["model_id"] == (stub_model["id"] if with_tools else dev_model_id)
     assert detail["audit_report"]["model_key"] == "stub-auditor"
-    assert exec_runs[0]["model_id"] != stub_model["id"]
+    if with_tools:
+        assert (project_path / "src/stub_mod.py").read_text("utf8").strip() == "def ready(): return True"
+    else:
+        assert exec_runs[0]["model_id"] != stub_model["id"]
 
 
 @pytest.mark.asyncio
@@ -277,3 +296,87 @@ async def test_cli_providers_do_not_fabricate_capabilities_or_results(client, mo
         "provider_id": providers["codex"]["id"], "label": "Codex API 账号", "auth_mode": "api_key",
     })
     assert r.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_tool_paths_and_limits(tmp_path, stub_server):
+    import os
+    import subprocess
+    from app.providers.workspace_tools import Workspace
+
+    project = tmp_path / "source"
+    project.mkdir()
+    root = project / ".quotaforge/worktrees/task-8"
+    def git(*args):
+        subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+    git("init")
+    git("-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "--allow-empty", "-m", "init")
+    git("worktree", "add", "-b", "check", str(root))
+    req = TaskRequest(10, 8, 7, project_path=str(project), worktree_path=str(root),
+                      allowed_paths=["src/"], role_permissions={"edit_files": True, "allowed_paths":["src/lib/"]},
+                      role_allowed_tools=["read_files","write_files"], model_key="stub")
+    ws = Workspace(req)
+    (root / "src/lib").mkdir(parents=True)
+    outside = project / "outside.py"
+    outside.write_text("unchanged")
+    os.link(outside, root / "src/lib/link.py")
+    for path in ("../outside.py", "src/../outside.py", "src/lib/.git/config", "src/lib/a.py:ads",
+                 "src/lib/link.py", "src/b.py", str(outside)):
+        with pytest.raises(PermissionError):
+            ws.call("write_file", {"path":path, "content":"bad"})
+    if os.name != "nt":
+        (root / "src/lib/ext").symlink_to(project, target_is_directory=True)
+        with pytest.raises(PermissionError):
+            ws.call("read_file", {"path":"src/lib/ext/outside.py"})
+    assert outside.read_text() == "unchanged"
+    with pytest.raises(PermissionError):
+        ws.call("shell", {"path":"src/lib/a.py"})
+    with pytest.raises(PermissionError):
+        ws.call("verify", {"path":"src/lib/a.py"})
+    req.role_allowed_tools = ["read_files", "write_docs"]
+    with pytest.raises(PermissionError):
+        ws.call("write_file", {"path":"src/lib/a.py","content":"x"})
+    assert ws.call("write_file", {"path":"src/lib/a.md","content":"ok"}) == "written"
+    req.role_permissions["edit_files"] = False
+    with pytest.raises(PermissionError):
+        ws.call("write_file", {"path":"src/lib/a.py","content":"x"})
+    req.worktree_path = str(project)
+    with pytest.raises(PermissionError):
+        Workspace(req)
+
+
+@pytest.mark.asyncio
+async def test_key_rotation_and_endpoint_lock(client, stub_server):
+    url = stub_server.base_url
+    body = {"kind":"openai_compatible","name":"test-ds","display_name":"DeepSeek fixture"}
+    for bad in [{"base_url":"http://example.org"}, {"base_url":"https://user:password@example.org"},
+                {"api_key":"dummy"}, {"workspace_tools":True}, {"token_budget":-1}]:
+        assert (await client.post("/api/providers",json={**body,"config":bad})).status_code == 400
+    provider = (await client.post("/api/providers",json={**body,"config":{"base_url":url}})).json()
+    account = (await client.post("/api/accounts",json={"provider_id":provider["id"],"label":"DS",
+        "auth_mode":"api_key","credential":"dummy-wrong"})).json()
+    route = f"/api/accounts/{account['id']}"
+    assert not (await client.post(route+"/check")).json()["ok"]
+    changed = await client.patch(route,json={"credential":stub_server.api_key})
+    assert changed.status_code == 200 and stub_server.api_key not in changed.text
+    assert (await client.post(route+"/check")).json()["ok"]
+    assert (await client.patch(f"/api/providers/{provider['id']}",
+        json={"config":{"base_url":"https://example.org"}})).status_code == 409
+    assert not (await client.delete(route+"/credential")).json()["has_credential"]
+    assert not (await client.post(route+"/check")).json()["ok"]
+
+
+@pytest.mark.asyncio
+async def test_compatible_budget_and_cancellation(stub_server):
+    provider = _fake_provider(1, stub_server.base_url)
+    provider.config["token_budget"] = 1
+    adapter = OpenAICompatibleAdapter(provider, _fake_account(1, 1, SecretStore().set_secret(stub_server.api_key)))
+    req = TaskRequest(1, 1, 1, mode="audit", model_key="stub")
+    events = [e async for e in adapter.start_task(req)]
+    assert events[-1].data["code"] == "budget_exceeded"
+    stream = adapter.start_task(req)
+    ev = await anext(stream)
+    await adapter.cancel_task(ev.data["session_id"])
+    assert (await anext(stream)).data["code"] == "cancelled"
+    await stream.aclose()
+    assert not stub_server.state.requests

@@ -79,6 +79,8 @@ export function ProviderDialog({
       const base = String(cleaned.base_url || '').trim()
       if (base && !/^https?:\/\//i.test(base)) return setError('Base URL 必须以 http:// 或 https:// 开头，并包含 /v1（如适用）')
       cleaned.base_url = base
+      if (cleaned.timeout_seconds === '') cleaned.timeout_seconds = null
+      if (cleaned.workspace_tools && !cleaned.token_budget) return setError('启用前请设置单次运行 token 预算')
     }
     setSaving(true)
     try {
@@ -173,6 +175,37 @@ export function ProviderDialog({
         <div className="space-y-3 rounded-[6px] border border-border bg-bg p-3">
           <div className="text-[12px] font-medium text-text">连接配置</div>
           {(spec?.config_fields || []).length === 0 && <div className="text-[11.5px] text-text-faint">该平台没有额外配置项。</div>}
+          {spec?.kind === 'openai_compatible' && (
+            <div className="space-y-2 rounded-md border border-border p-3">
+              <button type="button" className="btn btn-sm" onClick={() => {
+                if (!provider) { setName('deepseek'); setDisplayName('DeepSeek API') }
+                setConfig({ base_url: 'https://api.deepseek.com', default_model: 'deepseek-flash',
+                  thinking: 'disabled', max_tokens: 2048, token_budget: 32000, workspace_tools: false, include_usage: true })
+              }}>使用 DeepSeek 官方预设</button>
+              <p className="hint">Chat Completions · deepseek-flash / deepseek-v4-pro。保存后添加账号，在密码框填写 API Key。可刷新模型或手动添加模型 ID，再逐角色绑定。实际费用与余额以服务商为准。</p>
+              <div className="grid grid-cols-3 gap-2">
+                <label className="label">思考模式
+                  <select className="select" value={String(config.thinking ?? '')} onChange={e => setConfigField('thinking', e.target.value)}>
+                    <option value="">服务商默认</option><option value="enabled">开启</option><option value="disabled">关闭</option>
+                  </select>
+                </label>
+                <label className="label">单轮输出上限
+                  <input className="input" type="number" min={1} max={8192} value={String(config.max_tokens ?? 2048)}
+                    onChange={e => setConfigField('max_tokens', Number(e.target.value))} />
+                </label>
+                <label className="label">单次运行 token 预算
+                  <input className="input" type="number" min={1} max={100000} value={String(config.token_budget ?? 32000)}
+                    onChange={e => setConfigField('token_budget', Number(e.target.value))} />
+                </label>
+              </div>
+              <label className="flex items-center gap-2 text-xs">
+                <input type="checkbox" checked={config.workspace_tools === true} onChange={e => setConfig(prev => ({
+                  ...prev, workspace_tools: e.target.checked, token_budget: prev.token_budget ?? 32000,
+                }))} />授权此平台按任务和角色范围读写工作树、查看差异和检查语法
+              </label>
+              <p className="hint">启用后允许将授权文件内容发给该端点。最多六轮，不允许模型直接执行 shell。预算按单次运行计算，重试和审计另计。更换端点前先移除密钥。</p>
+            </div>
+          )}
           {(spec?.config_fields || []).map((field) => (
             <div key={field.key} className="grid grid-cols-[190px_minmax(0,1fr)] items-center gap-3">
               <label className="text-[12px] text-text-muted" htmlFor={`prov-cfg-${field.key}`}>

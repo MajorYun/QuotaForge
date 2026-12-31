@@ -114,6 +114,24 @@ class _Handler(BaseHTTPRequestHandler):
                 events.append("data: " + json.dumps(
                     {"choices": [{"index": 0, "delta": {"content": text[i:i + step]}}]}, ensure_ascii=False))
             events.append("data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
+            if body.get("tools"):
+                previous = [m for m in messages if m["role"] == "tool"]
+                files = [("write_file", {"path": "src/stub_mod.py", "content": "def ready(): return True\n"}),
+                         ("read_file", {"path": "src/stub_mod.py"}),
+                         ("verify", {"path": "src/stub_mod.py"}),
+                         ("diff", {"path": "src/stub_mod.py"})]
+                if len(previous) < len(files):
+                    name, args = files[len(previous)]
+                    parts = json.dumps(args)
+                    events = []
+                    for i, arg in enumerate([parts[:6], parts[6:]]):
+                        item = {"index": 0, "function": {"arguments": arg}}
+                        if i == 0:
+                            item.update(id=f"call-{len(previous)}", type="function")
+                            item["function"]["name"] = name
+                        delta = {"tool_calls":[item], "reasoning_content":"stub-thought" if not i else ""}
+                        events.append("data: " + json.dumps({"choices":[{"delta":delta,
+                            "finish_reason":"tool_calls" if i else None}]}))
             if (body.get("stream_options") or {}).get("include_usage"):
                 events.append("data: " + json.dumps({"choices": [], "usage": {
                     "prompt_tokens": state.prompt_tokens, "completion_tokens": state.completion_tokens,
