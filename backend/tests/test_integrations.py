@@ -192,13 +192,29 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
                 schedule = await control("schedule", target)
                 first = plan["tasks"][0]["id"]
                 await control("adjust", first, schedule["version"], 2, target, deny=True)
-                await confirm_plan(client, plan["id"])
-                version = (await control("schedule", target))["version"]
-                await control("adjust", target, version, 3, deny=True)
-                change = await control("adjust", target, version, 3, first)
-                assert change["state"] == "applied"
-                assert await asyncio.to_thread(entered.wait, 25)
+                # Keep this task pending while testing the optimistic version. The
+                # scheduler may otherwise start the architect between the two HTTP calls.
                 from unittest.mock import patch
+                engine = client.app_engine
+                tick = engine.schedule_once
+                gate = asyncio.Event()
+
+                async def gated_tick():
+                    await gate.wait()
+                    return await tick()
+
+                with patch.object(engine, "schedule_once", gated_tick):
+                    async with engine._mutex:
+                        await confirm_plan(client, plan["id"])
+                    try:
+                        version = (await control("schedule", target))["version"]
+                        await control("adjust", target, version, 3, deny=True)
+                        change = await control("adjust", target, version, 3, first)
+                        assert change["state"] == "applied"
+                    finally:
+                        gate.set()
+                engine.notify()
+                assert await asyncio.to_thread(entered.wait, 25)
                 import time
                 with patch("app.services.dot_control.now_seconds", return_value=time.time()-301):
                     await control("steer", target, "Expired guidance")
