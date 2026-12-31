@@ -189,3 +189,5 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 ## Dot RC1
 
 Delegated execution changes require test_delegation.py alongside runtime and desktop bridge tests. Never exercise this path against a live profile.
+
+Windows 签名更新候选的部署和验收见 [SIGNED-UPDATES](docs/SIGNED-UPDATES.md)。

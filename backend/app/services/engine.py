@@ -140,6 +140,15 @@ class Engine:
         self._stopping = False
         self._loop_task = asyncio.create_task(self._loop(), name="qf-scheduler-loop")
 
+    async def reserve_update(self) -> bool:
+        """Refuse active work and prevent the scheduler from winning a subsequent race."""
+        async with self._mutex:
+            if self._active or self._stop.is_set():
+                return False
+            self._stop.set()
+            self._wake.set()
+            return True
+
     async def stop(self) -> None:
         self._stopping = True
         self._stop.set()

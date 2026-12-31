@@ -88,10 +88,12 @@ mod winjob {
     }
 }
 
+enum BackendEvent { Busy, Exit(Option<i32>) }
+
 #[derive(Default)]
 struct BackendState {
     session: Mutex<String>,
-    sidecar: Mutex<Option<(CommandChild, mpsc::Receiver<Option<i32>>)>>,
+    sidecar: Mutex<Option<(CommandChild, mpsc::Receiver<BackendEvent>)>>,
     dev_process: Mutex<Option<Child>>,
     #[cfg(target_os = "windows")]
     job: Mutex<Option<winjob::Job>>,
@@ -234,6 +236,9 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
                 CommandEvent::Stdout(line) if String::from_utf8_lossy(&line).trim() == "QF_SIDECAR_READY" => {
                     let _ = ready_tx.send(());
                 }
+                CommandEvent::Stdout(line) if String::from_utf8_lossy(&line).trim() == "QF_UPDATE_BUSY" => {
+                    let _ = exit_tx.send(BackendEvent::Busy);
+                }
                 CommandEvent::Stdout(line) | CommandEvent::Stderr(line) => {
                     append_log(&log_file, &format!("[backend] {}\n", String::from_utf8_lossy(&line)));
                 }
@@ -241,7 +246,7 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
                     append_log(&log_file, &format!("[backend] error: {err}\n"));
                 }
                 CommandEvent::Terminated(payload) => {
-                    let _ = exit_tx.send(payload.code);
+                    let _ = exit_tx.send(BackendEvent::Exit(payload.code));
                     append_log(&log_file, &format!("[backend] exited: {:?}\n", payload.code));
                 }
                 _ => {}
@@ -256,7 +261,7 @@ fn shutdown_backend(app: &tauri::AppHandle, state: &BackendState) {
     if let Some((mut child, exit_rx)) = state.sidecar.lock().unwrap().take() {
         log_line(app, "stopping bundled backend");
         if child.write(b"shutdown\n").is_ok()
-            && matches!(exit_rx.recv_timeout(Duration::from_secs(7)), Ok(Some(0)))
+            && matches!(exit_rx.recv_timeout(Duration::from_secs(7)), Ok(BackendEvent::Exit(Some(0))))
         {
             log_line(app, "sidecar graceful shutdown");
             return;
@@ -359,44 +364,8 @@ fn startup_enabled(enabled: Option<bool>) -> Result<bool, String> {
     Err("仅支持 Windows".into())
 }
 
-const UPDATE_KEY: Option<&str> = option_env!("QF_UPDATER_PUBLIC_KEY");
-const UPDATE_FEED: &str = "https://github.com/MajorYun/QuotaForge/releases/latest/download/latest.json";
-
-#[tauri::command]
-fn update_channel() -> bool {
-    cfg!(windows) && UPDATE_KEY.is_some_and(|key| !key.trim().is_empty())
-}
-
-#[tauri::command]
-async fn check_update(app: tauri::AppHandle, install: Option<String>) -> Result<Option<String>, String> {
-    use tauri_plugin_updater::UpdaterExt;
-    if !update_channel() {
-        return Err("此构建未配置更新公钥".into());
-    }
-    let handle = app.clone();
-    let updater = app.updater_builder()
-        .pubkey(UPDATE_KEY.unwrap().trim())
-        .endpoints(vec![Url::parse(UPDATE_FEED).unwrap()]).map_err(|e| e.to_string())?
-        .timeout(Duration::from_secs(60))
-        .on_before_exit(move || shutdown_backend(&handle, &handle.state::<BackendState>()))
-        .build().map_err(|e| e.to_string())?;
-    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    let url = &update.download_url;
-    if url.scheme() != "https" || url.host_str() != Some("github.com")
-        || !url.path().starts_with("/MajorYun/QuotaForge/releases/download/")
-    {
-        return Err("更新包来源不匹配".into());
-    }
-    if let Some(version) = install {
-        if version != update.version {
-            return Err("更新版本已变化，请重新检查".into());
-        }
-        update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
-    }
-    Ok(Some(update.version))
-}
+mod updates;
+use updates::*;
 
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -409,7 +378,7 @@ pub fn run() {
     };
     let app = builder
         .manage(BackendState::default())
-        .invoke_handler(tauri::generate_handler![reveal_path, startup_enabled, update_channel, check_update])
+        .invoke_handler(tauri::generate_handler![reveal_path, startup_enabled, updates::update_channel, updates::check_update])
         .setup(|app| {
             let handle = app.handle().clone();
             if let Some(icon) = app.default_window_icon() {
@@ -456,6 +425,10 @@ pub fn run() {
 
             let ready = wait_for_backend(Duration::from_secs(45));
             log_line(&handle, &format!("setup: backend ready = {ready}"));
+            if !cfg!(debug_assertions) && (!ready || !tauri::async_runtime::block_on(updates::healthy())) {
+                shutdown_backend(&handle, &state);
+                return Err("QuotaForge 后端健康检查失败，请确认前后端版本一致".into());
+            }
             if let Some(mut window) = app.get_webview_window("main") {
                 if !cfg!(debug_assertions) {
                     // Production loads the SPA from the loopback backend so API + WebSocket are same-origin.

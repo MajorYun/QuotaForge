@@ -40,18 +40,38 @@ def main() -> None:
         async def startup(self, sockets=None):
             await super().startup(sockets)
             if self.started:
+                self.loop = asyncio.get_running_loop()
                 print("QF_SIDECAR_READY", flush=True)
 
     server = DesktopServer(uvicorn.Config(app, host=host, port=port, log_level=level, access_log=False, proxy_headers=False, timeout_graceful_shutdown=2))
     if sys.argv[1:2] == ["--desktop"]:
+        server.updating = False
         def monitor_parent():
             for line in sys.stdin:
+                if line.strip() == "update":
+                    future = asyncio.run_coroutine_threadsafe(app.state.engine.reserve_update(), server.loop)
+                    if not future.result():
+                        print("QF_UPDATE_BUSY", flush=True)
+                        continue
+                    server.updating = True
+                    break
                 if line.strip() == "shutdown":
                     break
             server.should_exit = True
 
         threading.Thread(target=monitor_parent, daemon=True).start()
     server.run()
+    if server.updating:
+        import sqlite3
+        import uuid
+        from contextlib import closing
+        from app.config import get_settings
+        path = get_settings().data_dir / "quotaforge.db"
+        backup = path.with_name(f"pre-update-{uuid.uuid4().hex}.db")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as src, closing(sqlite3.connect(backup)) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise RuntimeError("Backup integrity check failed")
 
 
 if __name__ == "__main__":

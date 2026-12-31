@@ -9,12 +9,12 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-gpu'
 $old = "$root\v1.exe"
 Invoke-WebRequest 'https://github.com/MajorYun/QuotaForge/releases/download/v1.0.0/QuotaForge_1.0.0_x64-setup.exe' -OutFile $old
 if ((Get-FileHash $old).Hash -ne '4479a3a5084ea5f30a56e787faeb7b44a8f7294d0f1bd9b9c7e4458ad2e885b0') { throw 'V1 digest' }
-function Invoke-Installer($exe) {
-    $p = Start-Process -FilePath $exe -ArgumentList '/S' -WindowStyle Hidden -PassThru
+function Invoke-Installer($exe, $arguments = '/S') {
+    $p = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (!$p.WaitForExit(150000) -or $p.ExitCode) { throw 'Installer failed' }
 }
 function Get-Identity {
-    Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'QuotaForge 1'
+    Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -in @('QuotaForge 1', 'QuotaForge') }
 }
 function Test-Desktop($version) {
     $items = @(Get-Identity)
@@ -39,24 +39,50 @@ function Test-Desktop($version) {
     if (Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue) { throw 'Stale backend' }
     return $path
 }
-Invoke-Installer $old
-$first = Test-Desktop '1.0.0'
-$db = "$env:QF_DATA_DIR\quotaforge.db"
-if (!(Test-Path $db)) { throw 'No isolated database' }
-python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('create table rc_marker(id integer)'); db.execute('insert into rc_marker values(42)'); db.commit()" $db
-if ($LASTEXITCODE) { throw 'Fixture' }
-Invoke-Installer (Resolve-Path 'frontend/release/QuotaForge_1.1.0-rc.1_x64-setup.exe').Path
-$second = Test-Desktop '1.1.0-rc.1'
-if ($first -ne $second) { throw 'Location changed' }
-python -c "import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select id from rc_marker').fetchone()==(42,)" $db
-if ($LASTEXITCODE) { throw 'Data lost' }
-python scripts/rc-bridge.py "$second\quotaforge-backend.exe"
-if ($LASTEXITCODE) { throw 'Bridge failed' }
-Invoke-Installer "$second\uninstall.exe"
-# NSIS relaunches the uninstaller from TEMP and the original process exits early.
-for ($i=0; $i -lt 60; $i++) {
-    if (!(Get-Identity) -and !(Test-Path "$second\quotaforge-desktop.exe")) { break }
-    Start-Sleep 1
+
+$rc = "$root\rc1.exe"
+Invoke-WebRequest 'https://github.com/MajorYun/QuotaForge/releases/download/v1.1.0-rc.1/QuotaForge_1.1.0-rc.1_x64-setup.exe' -OutFile $rc
+if ((Get-FileHash $rc).Hash -ne 'd510fa84ae0affe6dcdb39a3c47f706fedf47f1c44503b52f1a0e75f612aa4e2') { throw 'RC1 digest' }
+$setup = (Resolve-Path 'frontend/release/QuotaForge_1.1.0-rc.2_x64-setup.exe').Path
+$first = 'D:\Work\QuotaForge'
+$folders = @([Environment]::GetFolderPath('DesktopDirectory'), [Environment]::GetFolderPath('Programs'))
+$ws = New-Object -ComObject WScript.Shell
+foreach ($base in @('1.0.0','1.1.0-rc.1','clean')) {
+    $env:QF_DATA_DIR = "$root\data-$base"
+    $db = "$env:QF_DATA_DIR\quotaforge.db"
+    if ($base -ne 'clean') {
+        $previous = if ($base -eq '1.0.0') { $old } else { $rc }
+        Invoke-Installer $previous "/S /D=$first"
+        if ((Test-Desktop $base) -ne $first) { throw 'Custom location' }
+        foreach ($folder in $folders) {
+            $link = $ws.CreateShortcut("$folder\QuotaForge.lnk")
+            $link.TargetPath = "$first\quotaforge-desktop.exe"
+            $link.Save()
+        }
+        python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('create table rc_marker(id integer)'); db.execute('insert into rc_marker values(42)'); db.commit()" $db
+        if ($LASTEXITCODE) { throw 'Fixture' }
+    }
+    Invoke-Installer $setup
+    $second = Test-Desktop '1.1.0-rc.2'
+    if ((Get-Identity).DisplayName -ne 'QuotaForge') { throw 'Display name' }
+    foreach ($folder in $folders) {
+        if ((Test-Path "$folder\QuotaForge 1.lnk") -or $ws.CreateShortcut("$folder\QuotaForge.lnk").TargetPath -ne "$second\quotaforge-desktop.exe") { throw 'Shortcut migration' }
+    }
+    if ($base -ne 'clean') {
+        if ($first -ne $second) { throw 'Location changed' }
+        python -c "import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select id from rc_marker').fetchone()==(42,)" $db
+        if ($LASTEXITCODE) { throw 'Data lost' }
+    } else {
+        python scripts/rc-bridge.py "$second\quotaforge-backend.exe"
+        if ($LASTEXITCODE) { throw 'Bridge failed' }
+    }
+    Invoke-Installer "$second\uninstall.exe"
+    for ($i=0; $i -lt 60; $i++) {
+        if (!(Get-Identity) -and !(Test-Path "$second\quotaforge-desktop.exe")) { break }
+        Start-Sleep 1
+    }
+    if ((Get-Identity) -or (Test-Path "$second\quotaforge-desktop.exe") -or !(Test-Path $db)) { throw 'Uninstall failed' }
+    foreach ($folder in $folders) {
+        if (Test-Path "$folder\QuotaForge.lnk") { throw 'Stale shortcut' }
+    }
 }
-if ((Get-Identity) -or (Test-Path "$second\quotaforge-desktop.exe")) { throw 'Uninstall failed' }
-Get-Content frontend/release/SHA256SUMS.txt

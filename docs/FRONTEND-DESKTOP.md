@@ -481,3 +481,5 @@ npm run desktop:build      # 等价于 npx tauri build
 | `command-palette-security.png` / `light-command-palette-security.png` | `Ctrl+K` 命令面板搜索「安全中心」并深链跳转 |
 | `capabilities-connectors.png` / `light-capabilities-connectors.png` | **本轮新增**：插件与连接器页「连接器 · 扩展目录」视图：真实连接器状态（GitHub / 文档 / 搜索 / 科研数据 / Figma / 数据库 / Playwright 本地探测）、扩展目录（可安装 / 禁止安装）与已安装列表 |
 | `security-source-history.png` / `light-security-source-history.png` | **本轮新增**：来源版本、差异与回滚弹窗（版本快照表、双版本选择与差异） |
+
+更新机制与安装迁移以 [签名更新候选说明](SIGNED-UPDATES.md) 为准。
