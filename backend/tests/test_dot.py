@@ -32,7 +32,10 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
             monkeypatch.setattr(dot.get_settings(), "port", port)
-            dot.install(app, dot.snapshot({pid: team["id"]}), write, 60, key, vault, port)
+            shares = set()
+            account = team["roles"][0]["account_id"]
+            dot.install(app, dot.snapshot({pid: team["id"]}), write, 150, key, vault, port,
+                        dot.account_scope([account]) if write else {}, shares)
             server = uvicorn.Server(uvicorn.Config(app, lifespan="off", proxy_headers=False,
                                                     access_log=False, log_config=None))
             running = asyncio.create_task(server.serve(sockets=[sock]))
@@ -62,7 +65,11 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
                 assert [x["name"] for x in await cli("projects")] == ["sandbox"]
                 assert (await cli("teams"))[0]["name"] == "stub"
                 await cli("tasks", other, deny=True)
+                roles = await cli("roles", pid)
+                assert len(roles) == len(await cli("skills", pid)) == 6
                 if write:
+                    assert (await cli("accounts", pid))[0]["mock"]
+                    await cli("instruct", pid, 999999, "src/app.py", "test", deny=True)
                     await cli("draft", pid, "../outside.py", "test", deny=True)
                     d = await cli("draft", pid, "src/app.py", "Dot fixture")
                     assert (await cli("status", pid, d["task"]))["status"] == "draft"
@@ -73,10 +80,36 @@ async def test_dot_local(client, project_tmp, monkeypatch, capsys):
                     await wait_all_tasks(client, pid, ("awaiting_approval", "failed"), timeout=30)
                     result = await cli("status", pid, d["task"])
                     assert result["status"] == "awaiting_approval", result
+                    t = d["task"]
+                    assert (await cli("evidence", pid, t))["passed"]
+                    assert (await cli("tasks", pid))[0]["depends_on"] == []
+                    assert (await cli("usage", pid, t))[0]["account"] == account
+                    events = await cli("events", pid, t)
+                    assert events and all("message" not in e for e in events)
+                    await cli("file", pid, t, "../app.py", deny=True)
+                    await cli("file", pid, t, "src/app.py", deny=True)
+                    import hashlib
+                    path = project_tmp / "sandbox/.quotaforge/worktrees" / f"task-{t}/src/app.py"
+                    content = path.read_text("utf8")
+                    digest = hashlib.sha256(content.encode()).hexdigest()
+                    shares.add(f"file:{pid}:{t}:src/app.py:{digest}")
+                    assert (await cli("file", pid, t, "src/app.py"))["content"] == content
+                    run = (await client.get(f"/api/tasks/{t}/diff")).json()["diff"]
+                    assert run.startswith("diff --git a/src/app.py b/src/app.py")
+                    await cli("diff", pid, t, "src/app.py", deny=True)
+                    shares.add(f"diff:{pid}:{t}:src/app.py:{hashlib.sha256(run.encode()).hexdigest()}")
+                    assert (await cli("diff", pid, t, "src/app.py"))["content"] == run
+                    await cli("diff", other, t, "src/app.py", deny=True)
+                    await cli("file", pid, t, ".env", deny=True)
+                    instruction = await cli("instruct", pid, roles[0]["id"], "docs/plan.md", "Plan next")
+                    assert instruction["status"] == "draft"
+                    assert (await cli("replan", pid, t, "docs/new.md", "Revise"))["status"] == "draft"
                     review = await cli("review", pid, d["task"], "docs/review.md")
                     assert review["status"] == "draft"
                     assert (await cli("cancel", pid, review["task"]))["status"] == "cancelled"
                 else:
+                    await cli("accounts", pid, deny=True)
+                    await cli("instruct", pid, roles[0]["id"], "src/app.py", "test", deny=True)
                     await cli("draft", pid, "src/app.py", "test", deny=True)
                 assert (await cli("revoke"))["revoked"]
                 assert not vault.get_password(dot.SERVICE, str(port))

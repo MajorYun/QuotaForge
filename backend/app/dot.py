@@ -12,7 +12,9 @@ import time
 from .config import get_settings
 
 ROUTE = "/api/dot"
-OPS = ("projects", "teams", "tasks", "status", "draft", "review", "cancel", "revoke")
+TEAM = ("roles", "accounts", "skills")
+DETAIL = ("usage", "events", "evidence", "file", "diff")
+OPS = (*TEAM, *DETAIL, "instruct", "replan", "projects", "teams", "tasks", "status", "draft", "review", "cancel", "revoke")
 SERVICE = "QuotaForge.Dot.v1"
 
 
@@ -40,14 +42,28 @@ def snapshot(grants):
         db_engine.dispose()
 
 
-async def dispatch(db, engine, grants, write, op, args):
+def account_scope(ids):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from .models import Account
+    engine = create_engine(get_settings().sync_database_url())
+    try:
+        with Session(engine) as db:
+            return {a.id: (a.provider_id, a.created_at) for a in
+                    db.query(Account).filter(Account.id.in_(ids))}
+    finally:
+        engine.dispose()
+
+
+async def dispatch(db, engine, grants, write, op, args, accounts, shares):
+    from .dot_views import task_view, team_view, safe_name
     from sqlalchemy import select
     from .api.projects import add_plan_task
     from .models import Plan, Project, Role, Task, Team
     from .schemas import TaskCreate
     from .secrets_store import redact
 
-    if op in ("draft", "review", "cancel") and not write:
+    if op in ("instruct", "replan", "draft", "review", "cancel") and not write:
         raise PermissionError
     rows = []
     listing = op in ("projects", "teams")
@@ -66,16 +82,22 @@ async def dispatch(db, engine, grants, write, op, args):
     if listing:
         return rows
     query = select(Task).where(Task.project_id == pid, Task.team_id == tid)
+    if op in TEAM:
+        return await team_view(db, op, pid, tid, accounts)
     if op == "tasks":
-        return [dict(task=t.id, status=t.status, plan=t.plan_id)
-                for t in await db.scalars(query.order_by(Task.id.desc()).limit(100))]
-    if op != "draft":
+        cursor = int(args[1]) if len(args) > 1 else 0
+        return [dict(task=t.id, status=t.status, plan=t.plan_id, role=t.role_id,
+                     depends_on=[i for i in (t.depends_on or []) if type(i) is int])
+                for t in await db.scalars(query.where(Task.id > cursor).order_by(Task.id).limit(100))]
+    if op not in ("draft", "instruct"):
         task = await db.scalar(query.where(Task.id == int(args[1])))
         if not task:
             raise PermissionError
+        if op in DETAIL:
+            return await task_view(db, task, project, op, args, accounts, shares)
         if op == "status":
             return dict(task=task.id, status=task.status, plan=task.plan_id,
-                        summary=redact(task.summary or "")[:1500],
+                        started=bool(task.started_at), finished=bool(task.finished_at),
                         test_report=bool(task.test_report), audit_report=bool(task.audit_report),
                         changes=bool(task.diff_stat), merged=bool(task.merged_at))
         if op == "cancel":
@@ -85,19 +107,22 @@ async def dispatch(db, engine, grants, write, op, args):
             await db.rollback()
             result = await engine.cancel_task(int(args[1]))
             return dict(task=result.id, status=result.status)
-        if op != "review" or task.status not in ("done", "awaiting_approval"):
+        if op == "review" and task.status in ("done", "awaiting_approval"):
+            title, path, role_key = f"Dot review request for task #{task.id}", args[2], "reviewer"
+        elif op == "replan":
+            path, role_key = args[2], "architect"
+            title = f"Replan task #{task.id}: {args[3]}"
+        else:
             raise PermissionError
-        title = f"Dot review request for task #{task.id}"
-        path = args[2]
-        role_key = "reviewer"
     else:
-        path, title = args[1:]
-        if not title.strip() or len(title) > 200 or redact(title) != title or not title.isprintable():
-            raise ValueError
+        path, title = args[-2:]
         role_key = "developer"
-    if len(path) > 180 or not re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+", path):
+    if not title.strip() or len(title) > 200 or redact(title) != title or not title.isprintable():
         raise ValueError
-    role = await db.scalar(select(Role).where(Role.team_id == tid, Role.template_key == role_key))
+    if not safe_name(path):
+        raise PermissionError
+    match = Role.id == int(args[1]) if op == "instruct" else Role.template_key == role_key
+    role = await db.scalar(select(Role).where(Role.team_id == tid, match))
     if not role:
         raise PermissionError
     plan = Plan(project_id=pid, team_id=tid, requirement=title, summary=title, planner="dot", status="draft")
@@ -108,7 +133,7 @@ async def dispatch(db, engine, grants, write, op, args):
     return dict(task=item["id"], plan=item["plan_id"], status=item["status"])
 
 
-def install(app, grants, write, ttl, key, vault, port):
+def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=()):
     from fastapi import Request
     from fastapi.responses import JSONResponse
     from .db import SessionLocal
@@ -177,7 +202,7 @@ def install(app, grants, write, ttl, key, vault, port):
                 result = {"revoked": True}
             else:
                 async with SessionLocal() as db:
-                    result = await dispatch(db, app.state.engine, grants, write, op, args)
+                    result = await dispatch(db, app.state.engine, grants, write, op, args, accounts or {}, shares)
             code = 200
             return JSONResponse(result)
         except Exception as exc:
@@ -194,6 +219,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("op", choices=("serve", *OPS))
     parser.add_argument("args", nargs="*")
+    parser.add_argument("--account", type=int, action="append", default=[])
+    parser.add_argument("--share", action="append", default=[])
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--minutes", type=int, default=15, choices=range(1, 61), metavar="1..60")
     ns = parser.parse_args()
@@ -207,7 +234,8 @@ def main():
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             sock.bind(("127.0.0.1", port))
             key = secrets.token_hex(32)
-            install(app, snapshot(grants), ns.write, ns.minutes * 60, key, vault, port)
+            install(app, snapshot(grants), ns.write, ns.minutes * 60, key, vault, port,
+                    account_scope(ns.account), set(ns.share))
             vault.set_password(SERVICE, str(port), key)
             try:
                 server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
