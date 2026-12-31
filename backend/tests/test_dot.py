@@ -1,0 +1,89 @@
+"""Real loopback, Windows vault, temporary Git and the built-in Mock provider."""
+import asyncio
+import json
+import secrets
+import socket
+import sys
+
+import httpx
+import pytest
+import uvicorn
+
+from app import dot
+from app.main import create_app
+from tests.helpers import create_project, create_team, wait_all_tasks
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows credential store")
+@pytest.mark.asyncio
+async def test_dot_local(client, project_tmp, monkeypatch, capsys):
+    from keyring.backends.Windows import WinVaultKeyring
+
+    team = await create_team(client, "stub")
+    pid = (await create_project(client, project_tmp, "sandbox", team["id"]))["id"]
+    other = (await create_project(client, project_tmp, "hidden", team["id"]))["id"]
+    assert (await client.post("/api/dot")).status_code in (404, 405)
+    for write in (False, True):
+        app = create_app()
+        app.state.engine = client.app_engine
+        vault = WinVaultKeyring()
+        key = secrets.token_hex(32)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            monkeypatch.setattr(dot.get_settings(), "port", port)
+            dot.install(app, dot.snapshot({pid: team["id"]}), write, 60, key, vault, port)
+            server = uvicorn.Server(uvicorn.Config(app, lifespan="off", proxy_headers=False,
+                                                    access_log=False, log_config=None))
+            running = asyncio.create_task(server.serve(sockets=[sock]))
+            vault.set_password(dot.SERVICE, str(port), key)
+
+            async def cli(*args, deny=False):
+                monkeypatch.setattr(sys, "argv", ["dot", *map(str, args)])
+                capsys.readouterr()
+                if deny:
+                    with pytest.raises(SystemExit):
+                        await asyncio.to_thread(dot.main)
+                    return
+                await asyncio.to_thread(dot.main)
+                return json.loads(capsys.readouterr().out)
+
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        await asyncio.sleep(.05)
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as c:
+                    assert (await c.post("/api/dot", content=b"{}")).status_code == 403
+                    import time
+                    body = json.dumps(dict(op="projects", args=[], nonce="once", time=time.time())).encode()
+                    headers = {"X-QF-Dot": dot.signature(key, body)}
+                    assert (await c.post("/api/dot", content=body, headers=headers)).status_code == 200
+                    assert (await c.post("/api/dot", content=body, headers=headers)).status_code == 403
+                assert [x["name"] for x in await cli("projects")] == ["sandbox"]
+                assert (await cli("teams"))[0]["name"] == "stub"
+                await cli("tasks", other, deny=True)
+                if write:
+                    await cli("draft", pid, "../outside.py", "test", deny=True)
+                    d = await cli("draft", pid, "src/app.py", "Dot fixture")
+                    assert (await cli("status", pid, d["task"]))["status"] == "draft"
+                    await cli("status", other, d["task"], deny=True)
+                    await cli("review", pid, d["task"], "docs/review.md", deny=True)
+                    r = await client.post(f"/api/plans/{d['plan']}/confirm")
+                    assert r.is_success, r.text[:250]
+                    await wait_all_tasks(client, pid, ("awaiting_approval", "failed"), timeout=30)
+                    result = await cli("status", pid, d["task"])
+                    assert result["status"] == "awaiting_approval", result
+                    review = await cli("review", pid, d["task"], "docs/review.md")
+                    assert review["status"] == "draft"
+                    assert (await cli("cancel", pid, review["task"]))["status"] == "cancelled"
+                else:
+                    await cli("draft", pid, "src/app.py", "test", deny=True)
+                assert (await cli("revoke"))["revoked"]
+                assert not vault.get_password(dot.SERVICE, str(port))
+                vault.set_password(dot.SERVICE, str(port), key)
+                await cli("projects", deny=True)
+            finally:
+                server.should_exit = True
+                await running
+                if vault.get_password(dot.SERVICE, str(port)) == key:
+                    vault.delete_password(dot.SERVICE, str(port))
