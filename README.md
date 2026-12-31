@@ -1,5 +1,7 @@
 # QuotaForge
 
+> [Windows V1 安装、桌面 Dot 授权与回滚](./docs/V1.md)。桌面客户端运行 "quotaforge-backend.exe --dot projects"。下文涉及 Python 的操作仅适用于源码环境。
+
 > 2026-12-30 更新见 [Windows 验收记录](docs/WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。
 
 > 开源、本地优先、多平台、多账号、多模型的 AI 团队协作与开发调度平台。

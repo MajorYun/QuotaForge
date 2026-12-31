@@ -1,3 +1,4 @@
+import { DotPanel } from './DotPanel'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Activity, ChevronRight, Moon, PanelRight, Search, Sun } from 'lucide-react'
 import clsx from 'clsx'
@@ -103,6 +104,7 @@ export function Topbar() {
           </span>
         </button>
 
+        <DotPanel />
         {activeTaskIds.length > 0 && (
           <button
             type="button"

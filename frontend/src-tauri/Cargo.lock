@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "quotaforge-desktop"
-version = "0.5.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2986,6 +2986,7 @@ dependencies = [
  "tauri-runtime",
  "tauri-runtime-wry",
  "tauri-utils",
+ "uuid",
  "windows-sys 0.59.0",
  "winreg",
 ]

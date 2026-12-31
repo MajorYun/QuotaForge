@@ -139,12 +139,12 @@ async def dispatch(db, engine, grants, write, op, args, accounts, shares):
     return dict(task=item["id"], plan=item["plan_id"], status=item["status"])
 
 
-def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(), control=False):
+def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(), control=False, desktop=False):
     from fastapi import Request
     from fastapi.responses import JSONResponse
     from .db import SessionLocal
 
-    deadline = time.monotonic() + ttl
+    deadline = 0 if desktop else time.monotonic() + ttl
     seen = set()
     # Alembic configures global logging during startup. Keep audit independent.
     from contextlib import asynccontextmanager
@@ -153,14 +153,65 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
     log = logging.Logger("qf.dot")
     lifespan = app.router.lifespan_context
 
+    def clear():
+        nonlocal deadline
+        deadline = 0
+        if key and vault.get_password(SERVICE, str(port)) == key:
+            vault.delete_password(SERVICE, str(port))
+
+    if desktop:
+        @app.post("/api/desktop/dot", include_in_schema=False)
+        async def manage(request: Request):
+            nonlocal key, deadline, grants, accounts, control, write, timer
+            try:
+                data = await request.json()
+                action = data["action"]
+                if action == "enable":
+                    if deadline > time.monotonic():
+                        return JSONResponse({"error":"already active"}, status_code=409)
+                    pairs = {int(p): int(t) for p,t in data["bindings"]}
+                    ids = list(map(int, data["accounts"]))
+                    minutes = int(data["minutes"])
+                    if not pairs or len(pairs)>100 or len(ids)>100 or minutes not in (5,15,30,60):
+                        raise ValueError
+                    scope = snapshot(pairs)
+                    allowed = account_scope(ids)
+                    if set(ids) != set(allowed):
+                        raise ValueError
+                    clear()
+                    key = secrets.token_hex(32)
+                    vault.set_password(SERVICE, str(port), key)
+                    grants, accounts = scope, allowed
+                    write = data["mode"] in ("write","control")
+                    control = data["mode"] == "control"
+                    seen.clear()
+                    deadline = time.monotonic() + minutes*60
+                    timer.cancel()
+                    timer = asyncio.create_task(expire())
+                    log.warning("desktop enabled projects=%s accounts=%s write=%s control=%s minutes=%s",
+                                sorted(grants), sorted(accounts), write, control, minutes)
+                elif action == "revoke":
+                    clear()
+                    log.warning("desktop revoked")
+                elif action != "status":
+                    raise ValueError
+                active = deadline > time.monotonic()
+                return {"active": active, "seconds": max(0,int(deadline-time.monotonic())),
+                        "projects": sorted(grants) if active else [], "accounts": sorted(accounts or {}) if active else [],
+                        "mode": "control" if control else "write" if write else "read"}
+            except (Exception, SystemExit):
+                return JSONResponse({"error":"invalid scope or unavailable vault"}, status_code=400)
+
+    timer = None
     async def expire():
         await asyncio.sleep(max(0, deadline - time.monotonic()))
-        if vault.get_password(SERVICE, str(port)) == key:
-            vault.delete_password(SERVICE, str(port))
-        log.warning("dot expired")
+        if deadline:
+            clear()
+            log.warning("dot expired")
 
     @asynccontextmanager
     async def audited(application):
+        nonlocal timer
         async with lifespan(application) as state:
             handler = RotatingFileHandler(get_settings().data_dir / "dot-audit.log",
                                           maxBytes=512000, backupCount=2, encoding="utf8")
@@ -168,9 +219,12 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
             log.addHandler(handler)
             timer = asyncio.create_task(expire())
             try:
-                log.warning("dot enabled projects=%s write=%s control=%s ttl=%s", sorted(grants), write, control, ttl)
+                if not desktop:
+                    log.warning("dot enabled projects=%s write=%s control=%s ttl=%s", sorted(grants), write, control, ttl)
                 yield state
             finally:
+                if desktop:
+                    clear()
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)
                 log.removeHandler(handler)
@@ -190,6 +244,7 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                     or time.monotonic() >= deadline or len(seen) >= 4096):
                 raise PermissionError
             body = await request.body()
+            session_key = key
             if time.monotonic() >= deadline or not hmac.compare_digest(signature(key, body), request.headers.get("x-qf-dot", "")):
                 raise PermissionError
             data = json.loads(body)
@@ -215,7 +270,7 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                             raise PermissionError
                         async with engine._mutex:
                             await db.execute(text("BEGIN IMMEDIATE"))
-                            if time.monotonic() >= deadline:
+                            if session_key != key or time.monotonic() >= deadline:
                                 raise PermissionError
                             result = await dispatch(db, engine, grants, write, op, args, accounts or {}, shares)
                     else:

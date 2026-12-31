@@ -1,5 +1,7 @@
 # Windows 本机 Dot 入口
 
+> [Windows V1 安装、桌面 Dot 授权与回滚](./V1.md)。桌面客户端运行 "quotaforge-backend.exe --dot projects"。下文涉及 Python 的操作仅适用于源码环境。
+
 源码版。仅供可信的 Windows 用户在同一台已连接的机器操作。默认桌面启动没有此接口。不要转发端口。命令需要已安装后端依赖的 Python 环境。
 
 先在 QF 创建项目和团队，核实项目 ID 与已绑定团队 ID。退出原 QF，避免两个调度器同时操作同一份数据库。进入 backend 目录，在同一用户、同一 QF_DATA_DIR、QF_PORT 配置下使用两个终端。默认端口 8765。示例项目 1 绑定团队 2，请替换为本机实际编号。
