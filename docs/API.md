@@ -566,3 +566,8 @@ curl -X POST http://127.0.0.1:8765/api/plans/1/confirm
 # 审批合并
 curl -X POST http://127.0.0.1:8765/api/tasks/1/approve -H "Content-Type: application/json" -d '{"note":"验收通过"}'
 ```
+
+
+## Dot RC1
+
+Desktop candidate only. Owner selects a time window (1–44640 minutes or timezone-aware start/end, maximum 31 days), project/team and accounts. Execution requires a separate opt-in on write/control. Use signed draft PROJECT src/new.py TITLE, schedule PROJECT TASK, then execute PROJECT TASK PLAN VERSION with that exact version. One new file per fresh draft. Two CLI launches reserved per task, no monetary guarantee. No merge, release, shell, MCP or paid API authority. Restart/revocation invalidates execution. Pending Windows isolation and provider enforcement validation. Do not use on production data.

@@ -184,3 +184,8 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 - `docs/FRONTEND-DESKTOP.md` — 前端与 Tauri 桌面端说明
 - `docs/PROJECT-STATUS.md` — 项目开发状态盘点（后端/前端已做与未做、仓库整理事项、优先级建议）
 - `ROADMAP.md`、`SECURITY.md`、`.env.example`、`examples/`
+
+
+## Dot RC1
+
+Delegated execution changes require test_delegation.py alongside runtime and desktop bridge tests. Never exercise this path against a live profile.

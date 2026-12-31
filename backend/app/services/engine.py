@@ -569,7 +569,7 @@ class Engine:
         tools = [t for t in role.allowed_tools or [] if not t.startswith(("skill:", "mcp:", "connector:"))]
         if mode != "execute":
             tools = [t for t in tools if t in ("read_files", "inspect_diff", "report_findings", "review")]
-        else:
+        elif not context.pop("_delegated", False):
             context = self._with_mcp_context(role, context, run_id)
             with self._sync_engine.begin() as conn:
                 context["skills"] = runtime.skill_context(conn, role, project.id)
@@ -736,6 +736,14 @@ class Engine:
             if denial:
                 await self._precheck_fail(db, task, "permission_denied", denial)
                 return
+            from . import delegation
+            try:
+                lease = await delegation.check(db,self,task,project)
+                if lease and (task.worktree_path or task.branch or task.started_at):
+                    raise PermissionError
+            except Exception:
+                await self._precheck_fail(db,task,"permission_denied","Dot execution grant invalid")
+                return
             base_commit = task.base_commit or project.base_commit
             if not base_commit:
                 try:
@@ -761,6 +769,8 @@ class Engine:
             feedback = list(task.feedback or [])
             attempt = task.retry_count + 1
             use_resume = bool(task.resume_requested and task.session_id)
+            if lease:
+                use_resume = False
             resume_sid = task.session_id if use_resume else None
             task.resume_requested = False
             if not use_resume:
@@ -786,6 +796,7 @@ class Engine:
             await db.commit()
 
             context = {
+                "_delegated": bool(lease),
                 "feedback": feedback,
                 "dependency_summary": deps_summary,
                 "attempt": attempt,
@@ -831,7 +842,8 @@ class Engine:
                         req.session_id = None
                         req.resume = False
                 if stream is None:
-                    stream = adapter.start_task(req)
+                    stream = (delegation.restricted(self,adapter,req,lease,acc)
+                              if lease else adapter.start_task(req))
                 async for ev in stream:
                     await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
                 if self._should_sync_quota(db, account, provider, acc):
@@ -1122,7 +1134,10 @@ class Engine:
         adapter = build_adapter(provider, account)
         acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None}
         try:
-            async for ev in adapter.start_task(req):
+            from . import delegation
+            lease = await delegation.check(db,self,task,project)
+            stream = delegation.restricted(self,adapter,req,lease,acc) if lease else adapter.start_task(req)
+            async for ev in stream:
                 await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
             if self._should_sync_quota(db, account, provider, acc):
                 await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)

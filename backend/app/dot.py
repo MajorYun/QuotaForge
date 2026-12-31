@@ -15,7 +15,7 @@ ROUTE = "/api/dot"
 TEAM = ("roles", "accounts", "skills")
 DETAIL = ("usage", "events", "evidence", "file", "diff")
 CONTROL = ("adjust", "steer", "inbox", "schedule")
-OPS = (*CONTROL, *TEAM, *DETAIL, "instruct", "replan", "projects", "teams", "tasks", "status", "draft", "review", "cancel", "revoke")
+OPS = ("execute", *CONTROL, *TEAM, *DETAIL, "instruct", "replan", "projects", "teams", "tasks", "status", "draft", "review", "cancel", "revoke")
 SERVICE = "QuotaForge.Dot.v1"
 
 
@@ -94,6 +94,8 @@ async def dispatch(db, engine, grants, write, op, args, accounts, shares):
         task = await db.scalar(query.where(Task.id == int(args[1])))
         if not task:
             raise PermissionError
+        if op == "execute":
+            return await engine.dot_lease.start(db,engine,task,project,args)
         if op in CONTROL:
             from .services.dot_control import mailbox, schedule
             if op in ("steer", "inbox"):
@@ -146,38 +148,70 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
 
     deadline = 0 if desktop else time.monotonic() + ttl
     seen = set()
+    starts, ends = 0, time.time()+ttl
+    lease = None
+
+
+    def current():
+        return starts <= time.time() < ends and time.monotonic() < deadline
+
+    def invalidate():
+        nonlocal lease
+        if lease:
+            old = lease
+            lease = None
+            for tid in old.started:
+                if tid in app.state.engine._active:
+                    asyncio.create_task(app.state.engine._interrupt_active(tid,"cancel"))
+            app.state.engine.dot_lease = None
     # Alembic configures global logging during startup. Keep audit independent.
     from contextlib import asynccontextmanager
     from logging.handlers import RotatingFileHandler
     import asyncio
     log = logging.Logger("qf.dot")
+    serial = asyncio.Lock()
     lifespan = app.router.lifespan_context
 
     def clear():
         nonlocal deadline
         deadline = 0
+        invalidate()
         if key and vault.get_password(SERVICE, str(port)) == key:
             vault.delete_password(SERVICE, str(port))
 
     if desktop:
         @app.post("/api/desktop/dot", include_in_schema=False)
         async def manage(request: Request):
+            data = await request.json()
+            async with serial:
+                return await manage_locked(data)
+
+        async def manage_locked(data):
+            from .services.delegation import window, stamp, Lease
+            nonlocal starts, ends, lease
             nonlocal key, deadline, grants, accounts, control, write, timer
             try:
-                data = await request.json()
                 action = data["action"]
                 if action == "enable":
                     if deadline > time.monotonic():
                         return JSONResponse({"error":"already active"}, status_code=409)
                     pairs = {int(p): int(t) for p,t in data["bindings"]}
                     ids = list(map(int, data["accounts"]))
-                    minutes = int(data["minutes"])
-                    if not pairs or len(pairs)>100 or len(ids)>100 or minutes not in (5,15,30,60):
+                    if type(data.get("execute",False)) is not bool:
+                        raise ValueError
+                    now = time.time()
+                    start,end = window(data,now)
+                    if not pairs or len(pairs)>100 or len(ids)>100:
                         raise ValueError
                     scope = snapshot(pairs)
                     allowed = account_scope(ids)
                     if set(ids) != set(allowed):
                         raise ValueError
+                    candidate = None
+                    if data.get("execute"):
+                        candidate = Lease(data,lambda: lease is candidate and current())
+                        async with SessionLocal() as db:
+                            await candidate.bind(db, list(pairs.values()), allowed)
                     clear()
                     key = secrets.token_hex(32)
                     vault.set_password(SERVICE, str(port), key)
@@ -185,18 +219,24 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                     write = data["mode"] in ("write","control")
                     control = data["mode"] == "control"
                     seen.clear()
-                    deadline = time.monotonic() + minutes*60
-                    timer.cancel()
+                    starts, ends = start,end
+                    lease = app.state.engine.dot_lease = candidate
+                    deadline = time.monotonic() + (ends-time.time())
+                    if timer:
+                        timer.cancel()
                     timer = asyncio.create_task(expire())
-                    log.warning("desktop enabled projects=%s accounts=%s write=%s control=%s minutes=%s",
-                                sorted(grants), sorted(accounts), write, control, minutes)
+                    log.warning("desktop enabled projects=%s accounts=%s mode=%s start=%s end=%s execute=%s",
+                                sorted(grants), sorted(accounts), data["mode"],stamp(starts),stamp(ends),bool(lease))
                 elif action == "revoke":
                     clear()
                     log.warning("desktop revoked")
                 elif action != "status":
                     raise ValueError
-                active = deadline > time.monotonic()
-                return {"active": active, "seconds": max(0,int(deadline-time.monotonic())),
+                active = deadline > time.monotonic() and time.time() < ends
+                return {"active": active, "scheduled": active and time.time()<starts,
+                        "start":stamp(starts), "end":stamp(ends), "execute":active and bool(lease),
+                        "tasks":lease.tasks if lease else 0,"requests":lease.calls if lease else 0,
+                        "seconds": max(0,int(deadline-time.monotonic())) if active else 0,
                         "projects": sorted(grants) if active else [], "accounts": sorted(accounts or {}) if active else [],
                         "mode": "control" if control else "write" if write else "read"}
             except (Exception, SystemExit):
@@ -204,7 +244,8 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
 
     timer = None
     async def expire():
-        await asyncio.sleep(max(0, deadline - time.monotonic()))
+        while time.monotonic()<deadline and time.time()<ends:
+            await asyncio.sleep(min(1,max(0,deadline-time.monotonic())))
         if deadline:
             clear()
             log.warning("dot expired")
@@ -234,6 +275,10 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
 
     @app.post(ROUTE, include_in_schema=False)
     async def dot(request: Request):
+        async with serial:
+            return await signed(request)
+
+    async def signed(request: Request):
         nonlocal deadline
         op, code, target = "invalid", 403, "-"
         try:
@@ -245,7 +290,7 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                 raise PermissionError
             body = await request.body()
             session_key = key
-            if time.monotonic() >= deadline or not hmac.compare_digest(signature(key, body), request.headers.get("x-qf-dot", "")):
+            if not current() or not hmac.compare_digest(signature(key, body), request.headers.get("x-qf-dot", "")):
                 raise PermissionError
             data = json.loads(body)
             nonce = data["nonce"]
@@ -258,23 +303,30 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
             if args and re.fullmatch("[0-9]{1,12}", args[0]):
                 target = args[0]
             if op == "revoke":
-                deadline = 0
-                vault.delete_password(SERVICE, str(port))
+                clear()
                 result = {"revoked": True}
             else:
                 async with SessionLocal() as db:
                     engine = app.state.engine
-                    if op in CONTROL:
+                    if op == "execute":
+                        if not lease or not write or len(args)!=4:
+                            raise PermissionError
+                    if op in CONTROL or op == "execute":
                         from sqlalchemy import text
                         if op in ("steer", "adjust") and not (write and control):
                             raise PermissionError
                         async with engine._mutex:
                             await db.execute(text("BEGIN IMMEDIATE"))
-                            if session_key != key or time.monotonic() >= deadline:
+                            if session_key != key or not current():
                                 raise PermissionError
                             result = await dispatch(db, engine, grants, write, op, args, accounts or {}, shares)
                     else:
                         result = await dispatch(db, engine, grants, write, op, args, accounts or {}, shares)
+                    if lease and op in ("draft","instruct"):
+                        from .models import Project,Task
+                        from .services.delegation import fingerprint
+                        t = await db.get(Task, result["task"])
+                        lease.drafts[t.id] = fingerprint(await db.get(Project,t.project_id),t)
             code = 200
             return JSONResponse(result)
         except Exception as exc:
