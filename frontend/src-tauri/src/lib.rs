@@ -90,6 +90,7 @@ mod winjob {
 
 #[derive(Default)]
 struct BackendState {
+    session: Mutex<String>,
     sidecar: Mutex<Option<(CommandChild, mpsc::Receiver<Option<i32>>)>>,
     dev_process: Mutex<Option<Child>>,
     #[cfg(target_os = "windows")]
@@ -205,8 +206,11 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
     } else {
         log_line(app, "no bundled frontend-dist directory was found next to the executable");
     }
-    let (mut rx, child) = sidecar.spawn().map_err(|e| format!("启动内置后端失败：{e}"))?;
+    let (mut rx, mut child) = sidecar.spawn().map_err(|e| format!("启动内置后端失败：{e}"))?;
     let log_file = log_path(app);
+    let secret = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    child.write(format!("{secret}\n").as_bytes()).map_err(|e| e.to_string())?;
+    *state.session.lock().unwrap() = secret;
     let pid = child.pid();
     log_line(app, &format!("sidecar spawned (pid={pid})"));
     #[cfg(target_os = "windows")]
@@ -395,10 +399,15 @@ async fn check_update(app: tauri::AppHandle, install: Option<String>) -> Result<
 }
 
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    let builder = if update_channel() {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
+    };
+    let app = builder
         .manage(BackendState::default())
         .invoke_handler(tauri::generate_handler![reveal_path, startup_enabled, update_channel, check_update])
         .setup(|app| {
@@ -451,7 +460,7 @@ pub fn run() {
                 if !cfg!(debug_assertions) {
                     // Production loads the SPA from the loopback backend so API + WebSocket are same-origin.
                     if ready {
-                        let url = format!("http://{BACKEND_HOST}:{BACKEND_PORT}/");
+                        let url = format!("http://{BACKEND_HOST}:{BACKEND_PORT}/?boot={}#qf={}", uuid::Uuid::new_v4().simple(), state.session.lock().unwrap());
                         if let Ok(parsed) = Url::parse(&url) {
                             match window.navigate(parsed) {
                                 Ok(_) => log_line(&handle, "window navigated to loopback SPA"),

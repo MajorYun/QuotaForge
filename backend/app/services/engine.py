@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from . import git_ops
-from ..command_guard import ALLOWED_BINARIES, run_verify_command
+from ..command_guard import ALLOWED_BINARIES, run_verify_command, parse_command, CommandResult
 from ..events import EventBus
 from ..models import (
     Account,
@@ -794,6 +794,30 @@ class Engine:
             req = self._request_of(task, project, role, account, model, run.id, "execute", attempt,
                                    wt_path, base_commit, context, resume_sid)
             adapter = build_adapter(provider, account)
+            if provider.kind == "openai_compatible":
+                # Re-read the current grant before each round and each tool, including after streamed usage.
+                async def authorize_turn():
+                    async with self.sf() as current:
+                        bound = await current.get(Role, role.id)
+                        live = await current.get(Task, task.id)
+                        service = await current.get(Provider, provider.id)
+                        login = await current.get(Account, account.id)
+                        selected = await current.get(ModelRecord, model.id)
+                        if (not bound or not live or not service or not service.enabled or not login or not selected
+                                or not selected.available or selected.model_key != model.model_key
+                                or login.status not in ("active", "unknown") or login.credential_ref != account.credential_ref
+                                or service.config != provider.config or live.status != "running"
+                                or live.role_id != role.id or live.worktree_path != wt_path
+                                or live.allowed_paths != req.allowed_paths or bound.allowed_tools != role.allowed_tools
+                                or bound.permissions != role.permissions or bound.model_id != model.id
+                                or bound.account_id != account.id or bound.provider_id != provider.id
+                                or runtime.task_denial(bound, live)):
+                            raise PermissionError
+                adapter.authorize_turn = authorize_turn
+                from .dot_control import checkpoint
+                async def dot_checkpoint(accepted=None):
+                    return await checkpoint(self.sf, req.task_id, req.run_id, accepted)
+                adapter.dot_checkpoint = dot_checkpoint
             acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None, "session_id": resume_sid}
             error_info: dict | None = None
             try:
@@ -886,6 +910,20 @@ class Engine:
                                                            "retryable": False}, feedback, acc)
                     await db.commit()
                     return
+                if provider.kind == "openai_compatible":
+                    # Never execute generated repository code, package scripts or a shadowed py_compile module.
+                    from ..providers.workspace_tools import Workspace
+                    try:
+                        await adapter.authorize_turn()
+                        argv = parse_command(cmd)
+                        if len(argv) != 4 or argv[:3] not in (["python", "-m", "py_compile"], ["python3", "-m", "py_compile"]) or not argv[3].endswith(".py"):
+                            raise PermissionError
+                        result = Workspace(req).call("verify", {"path": argv[3]})
+                        cmd_results.append(CommandResult(cmd, None, result == "syntax passed",
+                                                         "内置 Python 编译检查：" + result, 0).to_dict())
+                    except (PermissionError, ValueError, OSError):
+                        cmd_results.append(CommandResult(cmd, None, False, "兼容 API 只允许工作树内 Python 编译检查", 0).to_dict())
+                    continue
                 res = await run_verify_command(cmd, cwd=wt_path, timeout=verify_timeout,
                                                allowed=set(ALLOWED_BINARIES), extra_forbidden=extra_forbidden)
                 cmd_results.append(res.to_dict())
@@ -898,7 +936,7 @@ class Engine:
                 "commands": cmd_results,
                 "deliverables": {"expected": expected, "missing": missing, "ok": deliverables_ok},
                 "adapter_selfcheck": adapter_check,
-                "verified_real_commands": bool(cmd_results),
+                "verified_real_commands": bool(cmd_results) and provider.kind != "openai_compatible",
                 "checked_at": iso(utcnow()),
             }
             task.test_report = test_report

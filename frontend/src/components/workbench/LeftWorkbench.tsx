@@ -1,9 +1,5 @@
 import { useMemo, useState } from 'react'
-import { NavLink } from 'react-router-dom'
 import {
-  Activity,
-  Boxes,
-  Cable,
   ChevronDown,
   ChevronRight,
   FileCode2,
@@ -13,18 +9,11 @@ import {
   FolderKanban,
   FolderOpen,
   FolderPlus,
-  Gauge,
   History,
-  LayoutDashboard,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Puzzle,
-  Send,
-  Settings,
   SquareCheckBig,
-  UsersRound,
-  type LucideIcon,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { useAppState } from '../../lib/store'
@@ -34,27 +23,6 @@ import { TASK_STATUS_META } from '../../lib/status'
 import { formatRelative } from '../../lib/format'
 import type { Artifact } from '../../lib/types'
 import { isProbablyBinary } from './useArtifactContent'
-
-interface NavItem {
-  to: string
-  label: string
-  icon: LucideIcon
-  end?: boolean
-}
-
-const WORKSPACE_NAV: NavItem[] = [
-  { to: '/', label: '控制中心', icon: LayoutDashboard, end: true },
-  { to: '/workbench', label: '工作台', icon: FolderKanban },
-  { to: '/projects', label: '项目管理', icon: FolderOpen },
-  { to: '/team', label: 'AI 团队', icon: UsersRound },
-  { to: '/providers', label: '平台与账号', icon: Cable },
-  { to: '/tasks', label: '任务', icon: SquareCheckBig },
-  { to: '/collab', label: '协作台', icon: Activity },
-  { to: '/artifacts', label: '成果中心', icon: Boxes },
-  { to: '/quota', label: '额度中心', icon: Gauge },
-  { to: '/extensions', label: '扩展中心', icon: Puzzle },
-  { to: '/delivery', label: '交付中心', icon: Send },
-]
 
 interface FileNode {
   name: string
@@ -135,8 +103,7 @@ function TreeRow({
 
 export function LeftWorkbench() {
   const {
-    sidebarCollapsed,
-    toggleSidebar,
+
     selectedProjectId,
     setSelectedProjectId,
     selectedTaskId,
@@ -145,7 +112,7 @@ export function LeftWorkbench() {
     setActiveFilePath,
     openWorkbenchTab,
     openGlobalDialog,
-    wsStatus,
+
   } = useAppState()
   const { data: projects = [] } = useProjects()
   const { data: tasks = [] } = useTasks()
@@ -178,74 +145,14 @@ export function LeftWorkbench() {
     setActiveFilePath(path, selectedProjectId)
   }
 
-  const renderLink = (item: NavItem) => {
-    const Icon = item.icon
-    return (
-      <NavLink
-        key={item.to}
-        to={item.to}
-        end={item.end}
-        title={sidebarCollapsed ? item.label : undefined}
-        className={({ isActive }) =>
-          clsx(
-            'group relative flex h-[28px] items-center gap-2.5 rounded-[6px] text-[12.5px] font-medium transition-colors duration-150',
-            sidebarCollapsed ? 'justify-center px-0' : 'px-2.5',
-            isActive ? 'bg-accent-soft text-text' : 'text-text-muted hover:bg-bg-hover hover:text-text',
-          )
-        }
-      >
-        {({ isActive }) => (
-          <>
-            {isActive && <span className="absolute left-0 top-1/2 h-[13px] w-[2px] -translate-y-1/2 rounded-r bg-accent" />}
-            <Icon size={15} strokeWidth={1.85} className={clsx('shrink-0', isActive ? 'text-accent-strong' : 'text-text-faint group-hover:text-text-muted')} />
-            {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
-            {!sidebarCollapsed && item.to === '/collab' && wsStatus === 'online' && (
-              <span className="ml-auto h-[5px] w-[5px] rounded-full bg-success opacity-80" aria-label="实时连接在线" />
-            )}
-          </>
-        )}
-      </NavLink>
-    )
-  }
-
-  if (sidebarCollapsed) {
-    return (
-      <aside className="flex w-[54px] shrink-0 flex-col items-center border-r border-border bg-bg-elev py-2" aria-label="工作台导航">
-        <nav className="flex flex-col items-center gap-0.5">
-          {WORKSPACE_NAV.map((item) => {
-            const Icon = item.icon
-            return (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.end}
-                title={item.label}
-                className={({ isActive }) =>
-                  clsx(
-                    'flex h-8 w-8 items-center justify-center rounded-[6px] transition-colors',
-                    isActive ? 'bg-accent-soft text-accent-strong' : 'text-text-muted hover:bg-bg-hover hover:text-text',
-                  )
-                }
-              >
-                <Icon size={15} strokeWidth={1.85} />
-              </NavLink>
-            )
-          })}
-        </nav>
-        <div className="mt-auto flex flex-col items-center gap-1 border-t border-border pt-2">
-          <NavLink to="/settings" title="设置" className={({ isActive }) => clsx('flex h-8 w-8 items-center justify-center rounded-[6px]', isActive ? 'bg-accent-soft text-accent-strong' : 'text-text-muted hover:bg-bg-hover hover:text-text')}>
-            <Settings size={15} strokeWidth={1.85} />
-          </NavLink>
-          <button type="button" className="btn btn-icon h-8 w-8" onClick={toggleSidebar} aria-label="展开侧栏" title="展开侧栏 (Ctrl+B)">
-            <PanelLeftOpen size={15} />
-          </button>
-        </div>
-      </aside>
-    )
-  }
-
+  const [collapsed, setCollapsed] = useState(false)
+  if (collapsed) return (
+    <button className="btn btn-icon self-start" onClick={() => setCollapsed(false)} aria-label="展开项目导航">
+      <PanelLeftOpen size={14} />
+    </button>
+  )
   return (
-    <aside className="flex w-[248px] shrink-0 flex-col border-r border-border bg-bg-elev" aria-label="工作台导航" data-testid="left-workbench">
+    <aside className="flex w-[216px] shrink-0 flex-col border-r border-border bg-bg-elev" aria-label="项目导航" data-testid="left-workbench">
       {/* project switcher */}
       <div className="shrink-0 border-b border-border p-2">
         <button
@@ -283,6 +190,7 @@ export function LeftWorkbench() {
                     key={p.id}
                     type="button"
                     onClick={() => {
+                      if (p.id !== selectedProjectId) setSelectedTaskId(null)
                       setSelectedProjectId(p.id)
                       setProjectPickerOpen(false)
                     }}
@@ -315,9 +223,6 @@ export function LeftWorkbench() {
       </div>
 
       <nav className="scroll-area min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-        {/* main navigation */}
-        <div className="space-y-0.5">{WORKSPACE_NAV.map(renderLink)}</div>
-
         {/* file tree */}
         <div className="mt-3">
           <div className="mb-1 flex items-center justify-between px-1.5">
@@ -415,19 +320,7 @@ export function LeftWorkbench() {
       </nav>
 
       <div className="flex shrink-0 items-center justify-between border-t border-border px-1.5 py-1.5">
-        <NavLink
-          to="/settings"
-          className={({ isActive }) =>
-            clsx(
-              'flex h-[26px] items-center gap-2 rounded-[6px] px-2 text-[12px] font-medium transition-colors',
-              isActive ? 'bg-accent-soft text-text' : 'text-text-muted hover:bg-bg-hover hover:text-text',
-            )
-          }
-        >
-          <Settings size={14} strokeWidth={1.85} className="text-text-faint" />
-          设置
-        </NavLink>
-        <button type="button" onClick={toggleSidebar} className="btn btn-icon h-[26px] w-[26px]" title="折叠侧栏 (Ctrl+B)" aria-label="折叠侧栏">
+        <button type="button" onClick={() => setCollapsed(true)} className="btn btn-icon h-[26px] w-[26px]" title="折叠项目导航" aria-label="折叠项目导航">
           <PanelLeftClose size={14} />
         </button>
       </div>

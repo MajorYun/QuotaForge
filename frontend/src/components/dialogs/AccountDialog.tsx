@@ -56,7 +56,7 @@ export function AccountDialog({
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open || !provider) return
+    if (!open || !provider) { setCredential(''); return }
     setError(null)
     setSaving(false)
     setCredential('')
@@ -127,6 +127,7 @@ export function AccountDialog({
         queryClient.invalidateQueries({ queryKey: ['usage-summary'] }),
       ])
       toast('success', account ? '账号已更新' : '账号已添加', `${saved.label} · ${provider.display_name}${credential ? '（凭据已写入安全存储）' : ''}`)
+      setCredential('')
       onClose()
     } catch (err) {
       setError(errorMessage(err))
@@ -195,6 +196,18 @@ export function AccountDialog({
 
         {authMode !== 'none' && (
           <div>
+            {account?.has_credential && (
+              <button type="button" className="btn btn-sm" disabled={saving} onClick={async () => {
+                if (!window.confirm('移除此账号保存在本机的密钥？服务商端的密钥仍需在官方控制台撤销。')) return
+                setSaving(true)
+                try {
+                  await api.deleteCredential(account.id)
+                  setCredential('')
+                  await queryClient.invalidateQueries({ queryKey: ['accounts'] })
+                  onClose()
+                } catch (err) { setError(errorMessage(err)) } finally { setSaving(false) }
+              }}>移除本机密钥</button>
+            )}
             <label className="label" htmlFor="acc-credential">
               {authMode === 'api_key' ? 'API Key' : '登录凭据 / Token'} {authMode === 'api_key' && !account && <span className="text-danger">*</span>}
             </label>

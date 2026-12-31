@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -12,18 +12,17 @@ import {
   FilePlus2,
   FolderGit2,
   FolderPlus,
-  Gauge,
   ShieldCheck,
   Sparkles,
   UsersRound,
 } from 'lucide-react'
 import clsx from 'clsx'
 import { useAppState } from '../lib/store'
-import { useAccounts, useDashboard, useProjects, useTasks, useTeams } from '../lib/queries'
+import { useAccounts, useDashboard, useProjects, useTeams } from '../lib/queries'
 import { api, errorMessage } from '../lib/api'
-import { EmptyState, ErrorState, LoadingBlock, QuotaBar, SectionTitle, TaskStatusBadge } from '../components/ui/primitives'
+import { EmptyState, ErrorState, LoadingBlock, TaskStatusBadge } from '../components/ui/primitives'
 import { RoleGlyph } from '../components/RoleGlyph'
-import { formatRelative, shortSha } from '../lib/format'
+import { formatRelative } from '../lib/format'
 import type { Task } from '../lib/types'
 
 function SetupPanel() {
@@ -39,7 +38,7 @@ function SetupPanel() {
   const hasProject = projects.length > 0
 
   const quickTeam = async () => {
-    const mock = accounts.find((a) => a.is_mock) ?? accounts[0]
+    const mock = accounts.find((a) => a.is_mock && a.status === "active")
     if (!mock) return
     setCreating(true)
     try {
@@ -60,7 +59,7 @@ function SetupPanel() {
       title: '组建 AI 团队',
       done: hasTeam,
       icon: UsersRound,
-      body: hasTeam ? `${teams.length} 个团队已就绪，${teams[0].roles.length} 个角色可分配。` : '创建六个内置角色，或先用模拟账号一键生成可运行的团队。',
+      body: hasTeam ? `${teams.length} 个团队已就绪，${teams[0].roles.length} 个角色可分配。` : '先连接账号，再为每个角色选择平台与模型。',
       action: hasTeam ? (
         <button type="button" className="btn btn-sm" onClick={() => navigate('/team')}>
           查看团队
@@ -70,9 +69,11 @@ function SetupPanel() {
           <button type="button" className="btn btn-sm btn-primary" onClick={() => openGlobalDialog('new-team')}>
             创建团队
           </button>
-          <button type="button" className="btn btn-sm" onClick={() => void quickTeam()} disabled={creating || accounts.length === 0}>
+          <button type="button" className="btn btn-sm" onClick={() => navigate('/providers')}>连接账号</button>
+          {accounts.some(a => a.is_mock && a.status === 'active') && (
+          <button type="button" className="btn btn-sm" onClick={() => void quickTeam()} disabled={creating}>
             {creating ? '创建中…' : '用模拟账号快速开始'}
-          </button>
+          </button>)}
         </div>
       ),
     },
@@ -194,8 +195,6 @@ export function DashboardPage() {
   } = useAppState()
   const dashboard = useDashboard()
   const { data: projects = [] } = useProjects()
-  const { data: teams = [] } = useTeams()
-  const { data: tasks = [] } = useTasks()
 
   const data = dashboard.data
   const openTask = (task: Task, tab: 'context' | 'runs' = 'context') => {
@@ -205,21 +204,6 @@ export function DashboardPage() {
     setInspectorTab(task.status === 'awaiting_approval' ? 'runs' : tab)
     navigate('/tasks')
   }
-
-  const roleState = useMemo(() => {
-    const map = new Map<number, { label: string; task?: Task; tone: 'accent' | 'warn' | 'muted' | 'danger' }>()
-    for (const task of tasks) {
-      if (!task.role_id) continue
-      if (task.status === 'running' || task.status === 'auditing') {
-        map.set(task.role_id, { label: `${task.status === 'auditing' ? '审计' : '执行'} T-${task.id}`, task, tone: 'accent' })
-      } else if (task.status === 'awaiting_approval' && !map.has(task.role_id)) {
-        map.set(task.role_id, { label: `待审批 T-${task.id}`, task, tone: 'warn' })
-      } else if ((task.status === 'pending' || task.status === 'rework') && !map.has(task.role_id)) {
-        map.set(task.role_id, { label: `排队 T-${task.id}`, task, tone: 'muted' })
-      }
-    }
-    return map
-  }, [tasks])
 
   const currentProject = projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null
 
@@ -249,7 +233,6 @@ export function DashboardPage() {
   const attention = data.attention || []
   const recentTasks = data.recent_tasks || []
   const draftPlans = data.draft_plans || []
-  const visibleTeams = teams.slice(0, 2)
 
   return (
     <div className="scroll-area h-full">
@@ -278,6 +261,9 @@ export function DashboardPage() {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            {currentProject && (
+              <button type="button" className="btn btn-primary" onClick={() => navigate('/workbench')}>继续开发</button>
+            )}
             <button type="button" className="btn" onClick={() => openGlobalDialog('new-task')}>
               <FilePlus2 size={14} />
               新建任务
@@ -302,8 +288,88 @@ export function DashboardPage() {
 
         {needsSetup && <SetupPanel />}
 
-        <div className="grid grid-cols-12 items-start gap-4">
-          <div className="col-span-12 space-y-4 lg:col-span-7">
+        <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+          <div className="min-w-0 space-y-4">
+            <section className="panel col-span-12 overflow-hidden lg:col-span-7">
+              <div className="panel-head">
+                <h2 className="panel-title">最近项目</h2>
+                <button type="button" className="flex items-center gap-1 text-[11.5px] text-text-muted hover:text-text" onClick={() => navigate('/projects')}>
+                  全部项目
+                  <ArrowUpRight size={12} />
+                </button>
+              </div>
+              {projects.length === 0 ? (
+                <EmptyState
+                  icon={<FolderGit2 size={17} />}
+                  title="还没有本地项目"
+                  description="导入一个已有 Git 仓库，或新建空目录，QuotaForge 会为每个任务创建隔离工作区。"
+                  action={
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => openGlobalDialog('new-project')}>
+                      <FolderPlus size={13} />
+                      添加本地项目
+                    </button>
+                  }
+                  className="!py-7"
+                />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="qf-table">
+                    <thead>
+                      <tr>
+                        <th>项目</th>
+                        <th>分支</th>
+                        <th>任务</th>
+                        <th>最近更新</th>
+                        <th className="w-8" />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {projects.slice(0, 4).map((project) => {
+                        const counts = project.counts || {}
+                        return (
+                          <tr
+                            key={project.id}
+                            className="cursor-pointer"
+                            onClick={() => {
+                              if (project.id !== selectedProjectId) setSelectedTaskId(null)
+                              setSelectedProjectId(project.id)
+                              navigate('/workbench')
+                            }}
+                          >
+                            <td>
+                              <div className="flex items-center gap-2">
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent/80" />
+                                <span className="max-w-[200px] truncate font-medium text-text">{project.name}</span>
+                                {project.team_name && <span className="hidden truncate text-[11px] text-text-faint xl:inline">{project.team_name}</span>}
+                              </div>
+                            </td>
+                            <td>
+                              <span className="mono inline-flex items-center gap-1 text-[11.5px] text-text-muted">
+                                <FolderGit2 size={11} className="text-text-faint" />
+                                {project.base_branch}
+                              </span>
+                            </td>
+                            <td className="mono text-[11.5px] text-text-muted">
+                              {counts.tasks_by_status?.running || counts.tasks_by_status?.auditing ? (
+                                <span className="text-accent-strong">{counts.tasks_total ?? 0} 个 · 运行中</span>
+                              ) : (
+                                `${counts.tasks_total ?? 0} 个`
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap text-[11.5px] text-text-faint">{formatRelative(project.updated_at)}</td>
+                            <td className="text-right">
+                              <ArrowRight size={13} className="text-text-faint" />
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+          <div className="min-w-0 space-y-4">
             <section className="panel col-span-12 overflow-hidden lg:col-span-7">
               <div className="panel-head">
                 <div className="flex items-center gap-2">
@@ -330,7 +396,10 @@ export function DashboardPage() {
                 </div>
               )}
             </section>
-
+          </div>
+        </div>
+        <details className="mt-4">
+          <summary className="cursor-pointer py-2 text-[13px] font-medium text-text-muted">当前任务与待确认计划</summary>
             <section className="panel col-span-12 overflow-hidden lg:col-span-7">
               <div className="panel-head">
                 <h2 className="panel-title">当前任务</h2>
@@ -409,262 +478,7 @@ export function DashboardPage() {
                 </div>
               )}
             </section>
-
-            <section className="panel col-span-12 overflow-hidden lg:col-span-7">
-              <div className="panel-head">
-                <h2 className="panel-title">最近项目</h2>
-                <button type="button" className="flex items-center gap-1 text-[11.5px] text-text-muted hover:text-text" onClick={() => navigate('/projects')}>
-                  全部项目
-                  <ArrowUpRight size={12} />
-                </button>
-              </div>
-              {projects.length === 0 ? (
-                <EmptyState
-                  icon={<FolderGit2 size={17} />}
-                  title="还没有本地项目"
-                  description="导入一个已有 Git 仓库，或新建空目录，QuotaForge 会为每个任务创建隔离工作区。"
-                  action={
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => openGlobalDialog('new-project')}>
-                      <FolderPlus size={13} />
-                      添加本地项目
-                    </button>
-                  }
-                  className="!py-7"
-                />
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="qf-table">
-                    <thead>
-                      <tr>
-                        <th>项目</th>
-                        <th>分支</th>
-                        <th>任务</th>
-                        <th>最近更新</th>
-                        <th className="w-8" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {projects.slice(0, 4).map((project) => {
-                        const counts = project.counts || {}
-                        return (
-                          <tr
-                            key={project.id}
-                            className="cursor-pointer"
-                            onClick={() => {
-                              setSelectedProjectId(project.id)
-                              navigate('/projects')
-                            }}
-                          >
-                            <td>
-                              <div className="flex items-center gap-2">
-                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent/80" />
-                                <span className="max-w-[200px] truncate font-medium text-text">{project.name}</span>
-                                {project.team_name && <span className="hidden truncate text-[11px] text-text-faint xl:inline">{project.team_name}</span>}
-                              </div>
-                            </td>
-                            <td>
-                              <span className="mono inline-flex items-center gap-1 text-[11.5px] text-text-muted">
-                                <FolderGit2 size={11} className="text-text-faint" />
-                                {project.base_branch}
-                              </span>
-                            </td>
-                            <td className="mono text-[11.5px] text-text-muted">
-                              {counts.tasks_by_status?.running || counts.tasks_by_status?.auditing ? (
-                                <span className="text-accent-strong">{counts.tasks_total ?? 0} 个 · 运行中</span>
-                              ) : (
-                                `${counts.tasks_total ?? 0} 个`
-                              )}
-                            </td>
-                            <td className="whitespace-nowrap text-[11.5px] text-text-faint">{formatRelative(project.updated_at)}</td>
-                            <td className="text-right">
-                              <ArrowRight size={13} className="text-text-faint" />
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
-          <div className="col-span-12 space-y-4 lg:col-span-5">
-            <section className="panel col-span-12 overflow-hidden lg:col-span-5">
-              <div className="panel-head">
-                <div className="flex items-center gap-2">
-                  <h2 className="panel-title">团队在线</h2>
-                  {teams.length > 0 && <span className="text-[11px] text-text-faint">{teams.length} 个团队</span>}
-                </div>
-                <button type="button" className="btn btn-xs" onClick={() => openGlobalDialog('new-team')}>
-                  新建团队
-                </button>
-              </div>
-              {visibleTeams.length === 0 ? (
-                <EmptyState
-                  icon={<UsersRound size={17} />}
-                  title="还没有 AI 团队"
-                  description="创建团队后，这里会按角色显示谁在执行、谁在待命、谁还没有绑定模型。"
-                  action={
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => openGlobalDialog('new-team')}>
-                      创建团队
-                    </button>
-                  }
-                  className="!py-7"
-                />
-              ) : (
-                <div className="max-h-[292px] overflow-y-auto">
-                  {visibleTeams.map((team) => (
-                    <div key={team.id}>
-                      <div className="flex items-center justify-between bg-bg-elev2/40 px-4 py-1.5">
-                        <span className="truncate text-[11.5px] font-medium text-text-muted">{team.name}</span>
-                        <button type="button" className="text-[11px] text-text-faint hover:text-text" onClick={() => navigate(`/team?team=${team.id}`)}>
-                          管理角色
-                        </button>
-                      </div>
-                      <div className="divide-y divide-border/70">
-                        {team.roles.map((role) => {
-                          const state = roleState.get(role.id)
-                          return (
-                            <button
-                              key={role.id}
-                              type="button"
-                              onClick={() => navigate(`/team?team=${team.id}&role=${role.id}`)}
-                              className="row-hover flex w-full items-center gap-2.5 px-4 py-[7px] text-left"
-                            >
-                              <RoleGlyph roleKey={role.template_key} size={14} />
-                              <span className="w-[92px] shrink-0 truncate text-[12px] font-medium text-text">{role.name}</span>
-                              <span className="mono hidden min-w-0 flex-1 truncate text-[11px] text-text-faint sm:block">{role.model_key || '未绑定模型'}</span>
-                              <span
-                                className={clsx(
-                                  'ml-auto flex shrink-0 items-center gap-1.5 text-[11.5px]',
-                                  !role.bound
-                                    ? 'text-text-faint'
-                                    : state?.tone === 'accent'
-                                      ? 'text-accent-strong'
-                                      : state?.tone === 'warn'
-                                        ? 'text-warn'
-                                        : 'text-text-muted',
-                                )}
-                              >
-                                <span
-                                  className={clsx(
-                                    'h-1.5 w-1.5 rounded-full',
-                                    !role.bound ? 'bg-text-faint/50' : state?.tone === 'accent' ? 'animate-pulse-dot bg-accent' : state?.tone === 'warn' ? 'bg-warn' : 'bg-success/70',
-                                  )}
-                                />
-                                {!role.bound ? '未绑定' : state ? state.label : '待命'}
-                              </span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-
-            <section className="panel col-span-12 overflow-hidden lg:col-span-5">
-              <div className="panel-head">
-                <div className="flex items-center gap-2">
-                  <h2 className="panel-title">模型用量与额度</h2>
-                  <span className="text-[11px] text-text-faint">分账号独立计量</span>
-                </div>
-                <button type="button" className="flex items-center gap-1 text-[11.5px] text-text-muted hover:text-text" onClick={() => navigate('/usage')}>
-                  用量中心
-                  <ArrowUpRight size={12} />
-                </button>
-              </div>
-              {data.quotas.length === 0 ? (
-                <EmptyState
-                  icon={<Gauge size={17} />}
-                  title="还没有账号额度"
-                  description="在「平台与账号」添加账号后，这里会显示每个账号的额度条；无法读取的额度会明确显示为未知。"
-                  action={
-                    <button type="button" className="btn btn-sm" onClick={() => navigate('/providers')}>
-                      管理账号
-                    </button>
-                  }
-                  className="!py-7"
-                />
-              ) : (
-                <div className="divide-y divide-border/70">
-                  {data.quotas.slice(0, 5).map((quota) => (
-                    <button
-                      key={quota.account_id}
-                      type="button"
-                      className="row-hover flex w-full items-center gap-3 px-4 py-2.5 text-left"
-                      onClick={() => navigate('/usage')}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="mb-1.5 flex items-center gap-1.5">
-                          <span className="truncate text-[12px] font-medium text-text">{quota.label}</span>
-                          {quota.is_mock && <span className="badge badge-mock">模拟</span>}
-                          <span className="ml-auto shrink-0 text-[10.5px] text-text-faint">{quota.provider || ''}</span>
-                        </div>
-                        <QuotaBar
-                          compact
-                          quota={{
-                            limit: quota.limit,
-                            used: quota.used,
-                            remaining: quota.remaining,
-                            unit: quota.unit,
-                            source: quota.source,
-                            is_estimated: quota.is_estimated,
-                            updated_at: quota.updated_at,
-                            exhausted: quota.remaining !== null && quota.remaining <= 0,
-                            unknown: quota.unknown,
-                          }}
-                        />
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {data.usage.mock_records > 0 && (
-                <div className="border-t border-border bg-mock-soft px-4 py-2 text-[11px] leading-relaxed text-mock">
-                  当前用量包含 {data.usage.mock_records} 条模拟记录，仅用于离线演示，不代表真实平台扣费。
-                </div>
-              )}
-            </section>
-
-            <section className="panel col-span-12 overflow-hidden lg:col-span-5">
-              <div className="panel-head">
-                <h2 className="panel-title">最近交付</h2>
-                <button type="button" className="flex items-center gap-1 text-[11.5px] text-text-muted hover:text-text" onClick={() => navigate('/artifacts')}>
-                  成果中心
-                  <ArrowUpRight size={12} />
-                </button>
-              </div>
-              {data.recent_artifacts.length === 0 ? (
-                <div className="flex flex-col items-center justify-center px-5 py-8 text-center">
-                  <div className="text-[12.5px] font-medium text-text">还没有成果产物</div>
-                  <p className="mt-1 max-w-[300px] text-[11.5px] leading-relaxed text-text-muted">任务通过验证后，代码、文档与美术资源会登记到成果中心，并保留版本与关联任务。</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-border/70">
-                  {data.recent_artifacts.slice(0, 5).map((artifact) => (
-                    <button
-                      key={artifact.id}
-                      type="button"
-                      onClick={() => navigate(`/artifacts?artifact=${artifact.id}`)}
-                      className="row-hover flex w-full items-center gap-2.5 px-4 py-2 text-left"
-                    >
-                      <span className="mono min-w-0 flex-1 truncate text-[11.5px] text-text">{artifact.path}</span>
-                      <span className="badge bg-bg-elev2 text-text-faint">v{artifact.version}</span>
-                      <span className="shrink-0 text-[10.5px] text-text-faint">{formatRelative(artifact.created_at)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {data.recent_tasks.some((t) => t.merge_commit) && (
-                <div className="border-t border-border px-4 py-2 text-[11px] text-text-faint">
-                  最近合并：{data.recent_tasks.find((t) => t.merge_commit)?.merge_commit ? shortSha(data.recent_tasks.find((t) => t.merge_commit)?.merge_commit) : ''} · 仅本地基准分支
-                </div>
-              )}
-            </section>
-          </div>
-        </div>
+        </details>
       </div>
     </div>
   )

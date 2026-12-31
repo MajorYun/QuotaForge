@@ -22,6 +22,8 @@ async def seed_defaults(db: AsyncSession) -> None:
     existing_kinds = {p.kind for p in (await db.execute(select(Provider))).scalars().all()}
     for spec in PROVIDER_KINDS:
         kind = spec["kind"]
+        if kind == "mock" and await db.get(AppSetting, "mock_seed_removed") is not None:
+            continue
         if kind in existing_kinds:
             continue
         if kind == "openai_compatible":

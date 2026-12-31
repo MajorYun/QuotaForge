@@ -1,3 +1,4 @@
+import { localSocket } from '../../lib/desktopSession'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -112,7 +113,7 @@ export function TerminalView({ projectId, projectName, cwd }: { projectId: numbe
 
     let ws: WebSocket
     try {
-      ws = new WebSocket(terminalWsUrl(projectIdNum))
+      ws = localSocket(terminalWsUrl(projectIdNum))
     } catch (err) {
       setStatus('error')
       setError(errorMessage(err))

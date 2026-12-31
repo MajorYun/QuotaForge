@@ -1,3 +1,4 @@
+import './lib/desktopSession'
 import { checkOnStartup } from './components/Updates'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'

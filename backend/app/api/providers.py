@@ -1,6 +1,8 @@
 """Provider, model and account management endpoints."""
 from __future__ import annotations
 
+import re
+import httpx
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -9,7 +11,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..events import bus
-from ..models import Account, ModelRecord, Provider, Role, Team, UsageRecord
+from ..models import (Account, AppSetting, ModelRecord, Provider, QuotaBlock, QuotaSnapshot,
+                      Role, Task, TaskRun, Team, UsageRecord)
 from ..providers.base import CapabilityUnavailable
 from ..providers.mock import MOCK_MODELS
 from ..providers.registry import PROVIDER_KINDS, build_adapter
@@ -76,6 +79,38 @@ async def list_providers(db: AsyncSession = Depends(get_db)):
     return {"providers": out}
 
 
+def _validate_api_config(cfg):
+    base = str(cfg.get("base_url") or "").strip().rstrip("/")
+    if base:
+        try:
+            url = httpx.URL(base)
+        except httpx.InvalidURL:
+            raise HTTPException(400, "无效 API 地址") from None
+        if (not url.host or url.userinfo or url.query or url.fragment or "\\" in base
+                or not (url.scheme == "https" or url.scheme == "http" and url.host in ("127.0.0.1", "::1"))):
+            raise HTTPException(400, "仅支持 HTTPS 或本机回环地址，不可包含凭据、查询参数或片段")
+    for key, upper in (("max_tokens", 8192), ("token_budget", 100000), ("timeout_seconds", 300)):
+        if cfg.get(key) is not None and (type(cfg[key]) is not int or not 1 <= cfg[key] <= upper):
+            raise HTTPException(400, f"{key} 应为 1 到 {upper} 的整数")
+    if cfg.get("thinking") not in (None, "", "enabled", "disabled"):
+        raise HTTPException(400, "无效思考模式")
+    if cfg.get("workspace_tools") is True and not cfg.get("token_budget"):
+        raise HTTPException(400, "启用文件工具前必须设置单次运行 token 预算")
+
+
+def _reject_credentials(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if re.search("api.?key|password|secret|credential|authorization|access.?token|^token$", key, re.I):
+                raise HTTPException(400, "密钥仅可通过账号凭据字段提交")
+            _reject_credentials(child)
+    elif isinstance(value, list):
+        for child in value:
+            _reject_credentials(child)
+    elif isinstance(value, str) and re.search(r"(?i)\b(?:sk-[A-Za-z0-9_-]{10,}|bearer\s+\S+)", value):
+        raise HTTPException(400, "配置中包含疑似密钥")
+
+
 @router.post("/providers", status_code=201)
 async def create_provider(payload: ProviderCreate, db: AsyncSession = Depends(get_db)):
     spec = next((k for k in PROVIDER_KINDS if k["kind"] == payload.kind), None)
@@ -86,6 +121,9 @@ async def create_provider(payload: ProviderCreate, db: AsyncSession = Depends(ge
         raise HTTPException(status_code=409, detail=f"平台标识 {name} 已存在")
     config = dict(spec["default_config"])
     config.update(payload.config or {})
+    if payload.kind == "openai_compatible":
+        _reject_credentials(config)
+        _validate_api_config(config)
     provider = Provider(
         kind=payload.kind, name=name, display_name=payload.display_name or spec["display_name"],
         enabled=payload.enabled, is_mock=bool(spec["is_mock"]), config=config,
@@ -129,6 +167,13 @@ async def update_provider(provider_id: int, payload: ProviderUpdate, db: AsyncSe
     if payload.config is not None:
         cfg = dict(p.config or {})
         cfg.update(payload.config)
+        if p.kind == "openai_compatible":
+            _reject_credentials(cfg)
+            _validate_api_config(cfg)
+            if cfg.get("base_url") != (p.config or {}).get("base_url") and await db.scalar(
+                select(Account.id).where(Account.provider_id == p.id, Account.credential_ref.is_not(None)).limit(1)
+            ):
+                raise HTTPException(409, "此平台已有密钥。修改地址前请先移除密钥，或创建新平台")
         p.config = cfg
     await db.commit()
     bus.publish("provider_update", {"provider_id": p.id})
@@ -143,9 +188,30 @@ async def delete_provider(provider_id: int, db: AsyncSession = Depends(get_db)):
     p = await db.get(Provider, provider_id)
     if p is None:
         raise HTTPException(status_code=404, detail="平台不存在")
-    if p.is_mock and p.name == "mock":
-        raise HTTPException(status_code=400, detail="默认 Mock 平台不可删除（可用于离线演示与测试）")
     accounts = (await db.execute(select(Account).where(Account.provider_id == provider_id))).scalars().all()
+    if p.is_mock and p.kind == "mock" and p.name == "mock":
+        models = (await db.scalars(select(ModelRecord).where(ModelRecord.provider_id == p.id))).all()
+        aids = [a.id for a in accounts]
+        mids = [m.id for m in models]
+        if (any(a.external_id != "mock-default" or a.credential_ref for a in accounts)
+                or any(m.source != "builtin" for m in models)):
+            raise HTTPException(409, "演示平台含自定义账号或模型，请先检查配置")
+        dependencies = (
+            (Role, (Role.provider_id == p.id) | Role.account_id.in_(aids) | Role.model_id.in_(mids)),
+            (Task, Task.assigned_account_id.in_(aids) | Task.assigned_model_id.in_(mids)),
+            (TaskRun, TaskRun.account_id.in_(aids) | TaskRun.model_id.in_(mids)),
+            (UsageRecord, (UsageRecord.provider_id == p.id) | UsageRecord.account_id.in_(aids)
+             | UsageRecord.model_id.in_(mids)),
+            (QuotaBlock, QuotaBlock.account_id.in_(aids)),
+            (QuotaSnapshot, (QuotaSnapshot.provider_id == p.id) | QuotaSnapshot.account_id.in_(aids)),
+        )
+        for table, condition in dependencies:
+            if await db.scalar(select(table.id).where(condition).limit(1)) is not None:
+                raise HTTPException(409, "演示平台仍有角色、任务或用量记录，已保留原数据")
+        await db.merge(AppSetting(key="mock_seed_removed", value=True))
+        for row in [*accounts, *models]:
+            await db.delete(row)
+        await db.flush()
     secrets = SecretStore()
     for acc in accounts:
         secrets.delete_secret(acc.credential_ref)
@@ -230,6 +296,10 @@ async def add_model(provider_id: int, payload: ModelCreate, db: AsyncSession = D
     if p is None:
         raise HTTPException(status_code=404, detail="平台不存在")
     key = payload.model_key.strip()
+    if p.kind == "openai_compatible":
+        _reject_credentials(key)
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,159}", key):
+            raise HTTPException(400, "无效的模型 ID")
     if await db.scalar(select(ModelRecord).where(ModelRecord.provider_id == provider_id,
                                                  ModelRecord.model_key == key)) is not None:
         raise HTTPException(status_code=409, detail="该模型标识已存在")
@@ -293,6 +363,8 @@ async def create_account(payload: AccountCreate, db: AsyncSession = Depends(get_
     if p is None:
         raise HTTPException(status_code=404, detail="平台不存在")
     _validate_auth_mode(p.kind, payload.auth_mode)
+    if p.kind == "openai_compatible":
+        _reject_credentials(payload.config)
     credential_ref = None
     if payload.credential:
         try:
@@ -326,6 +398,9 @@ async def update_account(account_id: int, payload: AccountUpdate, db: AsyncSessi
     p = await db.get(Provider, account.provider_id)
     fields = payload.model_dump(exclude_unset=True)
     credential = fields.pop("credential", None)
+    old_ref = account.credential_ref
+    if p.kind == "openai_compatible":
+        _reject_credentials(fields.get("config"))
     if "auth_mode" in fields and fields["auth_mode"] is not None:
         _validate_auth_mode(p.kind, fields["auth_mode"])
     if credential:
@@ -333,9 +408,8 @@ async def update_account(account_id: int, payload: AccountUpdate, db: AsyncSessi
             account.credential_ref = SecretStore().set_secret(credential)
         except SecretStoreError as exc:
             raise HTTPException(status_code=400, detail=f"凭据保存失败：{exc}") from exc
-        if account.status == "auth_expired":
-            account.status = "unknown"
-            account.status_detail = "凭据已更新，请检查连接"
+        account.status = "unknown"
+        account.status_detail = "凭据已更新，请检查连接"
     quota_fields = {"quota_limit", "quota_used_manual", "quota_unit", "quota_type"}
     if quota_fields & set(fields.keys()):
         for key in quota_fields & set(fields.keys()):
@@ -350,6 +424,8 @@ async def update_account(account_id: int, payload: AccountUpdate, db: AsyncSessi
         if key in fields and fields[key] is not None:
             setattr(account, key, fields[key])
     await db.commit()
+    if credential and old_ref and old_ref != account.credential_ref:
+        SecretStore().delete_secret(old_ref)
     bus.publish("account_update", {"account_id": account.id})
     return account_to_dict(account, p, quota=await _quota_for(db, account))
 
@@ -376,15 +452,16 @@ async def set_credential(account_id: int, payload: CredentialUpdate, db: AsyncSe
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在")
     store = SecretStore()
+    old_ref = account.credential_ref
     try:
-        if account.credential_ref:
-            store.delete_secret(account.credential_ref)
         account.credential_ref = store.set_secret(payload.credential)
     except SecretStoreError as exc:
         raise HTTPException(status_code=400, detail=f"凭据保存失败：{exc}") from exc
     account.status = "unknown"
     account.status_detail = "凭据已更新，请检查连接"
     await db.commit()
+    if old_ref and old_ref != account.credential_ref:
+        store.delete_secret(old_ref)
     bus.publish("account_update", {"account_id": account.id})
     p = await db.get(Provider, account.provider_id)
     return account_to_dict(account, p, quota=await _quota_for(db, account))
@@ -418,7 +495,7 @@ async def check_account(account_id: int, db: AsyncSession = Depends(get_db)):
     if result.ok:
         account.status = "active" if result.status == "available" else "unknown"
     else:
-        account.status = result.status if result.status in ("auth_expired", "unavailable", "quota_exceeded") else "unavailable"
+        account.status = result.status if result.status in ("auth_expired", "unavailable", "quota_exceeded", "unknown") else "unavailable"
     account.status_detail = clip(result.message, 500) or account.status_detail
     if result.ok and was_status != "active":
         account.status_detail = clip(result.message, 500)

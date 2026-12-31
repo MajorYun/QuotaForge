@@ -1,19 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQueryClient } from '@tanstack/react-query'
 import { PanelRight, PanelRightOpen, Search } from 'lucide-react'
 import clsx from 'clsx'
 import { useAppState } from '../../lib/store'
-import { useHealth, useProjects, useTasks } from '../../lib/queries'
+import { useTasks } from '../../lib/queries'
 import { useProjectArtifacts } from '../../lib/queries'
 import { BottomPanel } from './BottomPanel'
 import { LeftWorkbench } from './LeftWorkbench'
-import { QuotaStatusBar } from './QuotaStatusBar'
 import { RightPanel } from './RightPanel'
 import { WorkbenchTabs } from './WorkbenchTabs'
-import { StatusBar } from '../layout/StatusBar'
-import { OfflineBanner } from '../ui/primitives'
-import { Toaster } from '../ui/Toaster'
 
 /** Quick-open (Ctrl+P / Ctrl+Shift+O) inside the workbench: jump to a task session or an artifact file. */
 function QuickOpen({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -119,11 +114,11 @@ function QuickOpen({ open, onClose }: { open: boolean; onClose: () => void }) {
 
 /**
  * Four-zone workbench shell (route `/workbench`):
- *   left   — project switcher, file tree, session history, task list, navigation
+ *   left   — project switcher, file tree, session history, task list
  *   center — multi-tab area (Agent chat, code editor, board, file preview)
  *   right  — AI team, plan, code changes, review results (collapsible)
  *   bottom — terminal / logs / tests / diagnostics (collapsible, rendered by BottomPanel)
- * plus the global quota bar above the status bar.
+ * AppShell owns global navigation, dialogs and status bars.
  */
 export function WorkbenchShell() {
   const {
@@ -131,21 +126,9 @@ export function WorkbenchShell() {
     rightPanelOpen,
     toggleBottomPanel,
     bottomPanelOpen,
-    selectedProjectId,
-    setSelectedProjectId,
   } = useAppState()
-  const { data: projects = [] } = useProjects()
-  const health = useHealth()
-  const queryClient = useQueryClient()
   const navigate = useNavigate()
   const [quickOpen, setQuickOpen] = useState(false)
-
-  useEffect(() => {
-    if (!projects.length) return
-    if (selectedProjectId === null || !projects.some((p) => p.id === selectedProjectId)) {
-      setSelectedProjectId(projects[0].id)
-    }
-  }, [projects, selectedProjectId, setSelectedProjectId])
 
   // Ctrl+P / Ctrl+Shift+O: quick open; Ctrl+J: bottom panel; Ctrl+` : terminal.
   useEffect(() => {
@@ -168,8 +151,6 @@ export function WorkbenchShell() {
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
   }, [toggleBottomPanel])
-
-  const backendOffline = health.isError && !health.isLoading
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="workbench-shell">
@@ -225,15 +206,6 @@ export function WorkbenchShell() {
         </div>
       </div>
 
-      {backendOffline && (
-        <OfflineBanner
-          onRetry={() => {
-            void health.refetch()
-            void queryClient.invalidateQueries()
-          }}
-        />
-      )}
-
       {/* four zones */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <LeftWorkbench />
@@ -246,13 +218,8 @@ export function WorkbenchShell() {
         <RightPanel />
       </div>
 
-      <QuotaStatusBar />
-
-      {/* status bar (reuse the layout StatusBar) */}
-      <StatusBar />
-
       <QuickOpen open={quickOpen} onClose={() => setQuickOpen(false)} />
-      <Toaster />
+
     </div>
   )
 }

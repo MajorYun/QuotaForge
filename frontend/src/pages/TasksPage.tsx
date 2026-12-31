@@ -155,7 +155,9 @@ export function TasksPage() {
 
   const [view, setView] = useState<ViewMode>('list')
   const [query, setQuery] = useState('')
-  const [projectFilter, setProjectFilter] = useState<string>('all')
+  const [projectFilter, setProjectFilter] = useState<string>(() =>
+    selectedProjectId && !searchParams.has('focus') ? String(selectedProjectId) : 'all',
+  )
   const [roleFilter, setRoleFilter] = useState<string>('all')
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [zoom, setZoom] = useState(1)

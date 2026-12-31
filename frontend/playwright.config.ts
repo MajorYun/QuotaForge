@@ -14,7 +14,10 @@ const frontendPort = 5174
 const pythonExe = `"${process.env.QF_PYTHON || (process.platform === 'win32' ? path.join(root, '.venv', 'Scripts', 'python.exe') : 'python')}"`
 
 // Every run starts from a brand-new data dir; project folders use unique names inside a shared workspace root.
-fs.mkdirSync(dataDir, { recursive: true })
+// Exercise the actual preview endpoint without relying on a developer's installed skills.
+const previewFixture = path.join(dataDir, 'skills', 'impeccable')
+fs.mkdirSync(previewFixture, { recursive: true })
+fs.writeFileSync(path.join(previewFixture, 'SKILL.md'), '# Preview fixture\nCheck spacing and contrast.\n')
 fs.mkdirSync(workspaceDir, { recursive: true })
 
 export default defineConfig({

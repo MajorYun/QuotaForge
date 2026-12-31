@@ -97,6 +97,7 @@ export function ProvidersPage() {
   const [providerDialog, setProviderDialog] = useState<{ open: boolean; provider: Provider | null }>({ open: false, provider: null })
   const [accountDialog, setAccountDialog] = useState<{ open: boolean; provider: Provider | null; account: Account | null }>({ open: false, provider: null, account: null })
   const [modelDialog, setModelDialog] = useState<{ open: boolean; provider: Provider | null }>({ open: false, provider: null })
+  const [showDemo, setShowDemo] = useState(false)
   const [guideProvider, setGuideProvider] = useState<Provider | null>(null)
   const [confirm, setConfirm] = useState<ConfirmTarget>(null)
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -294,13 +295,18 @@ export function ProvidersPage() {
           </div>
         ) : (
           <div className="space-y-3">
-            {providers.map((provider) => {
+            {providers.some(p => p.is_mock) && (
+              <button type="button" className="btn btn-sm" aria-expanded={showDemo} onClick={() => setShowDemo(!showDemo)}>
+                {showDemo ? '收起离线演示' : '显示离线演示'}
+              </button>
+            )}
+            {providers.filter(p => showDemo || !p.is_mock).map((provider) => {
               const pAccounts = accounts.filter((a) => a.provider_id === provider.id)
               const caps = provider.capabilities || {}
               const usageUnsupported = caps.get_usage === 'unavailable'
               const discoverUnsupported = caps.discover_models === 'unavailable'
               const modelsOpen = expandedModels.has(provider.id)
-              const isDefaultMock = provider.is_mock && provider.name === 'mock'
+
               return (
                 <section key={provider.id} className={clsx('panel overflow-hidden', !provider.enabled && 'opacity-[0.86]')}>
                   {/* provider header */}
@@ -480,7 +486,7 @@ export function ProvidersPage() {
                         <Plus size={11} />
                         手动添加模型
                       </button>
-                      {!isDefaultMock && (
+
                         <button
                           type="button"
                           className="inline-flex h-6 items-center gap-1 rounded-[5px] px-1.5 text-[11px] text-text-faint hover:bg-danger-soft hover:text-danger"
@@ -490,7 +496,6 @@ export function ProvidersPage() {
                           <Trash2 size={11} />
                           删除平台
                         </button>
-                      )}
                     </div>
                   </div>
 

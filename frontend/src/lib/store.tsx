@@ -1,3 +1,4 @@
+import { localSocket } from './desktopSession'
 import {
   createContext,
   useCallback,
@@ -416,7 +417,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (closedByUs) return
       setWsStatus(attempts === 0 && !hadOpened ? 'connecting' : 'connecting')
       try {
-        socket = new WebSocket(wsUrl())
+        socket = localSocket(wsUrl())
       } catch {
         setWsStatus('offline')
         scheduleReconnect()

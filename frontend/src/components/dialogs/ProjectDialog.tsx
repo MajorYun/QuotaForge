@@ -12,7 +12,7 @@ import { useTeams } from '../../lib/queries'
 import { basename } from '../../lib/format'
 
 export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { toast, setSelectedProjectId, setSidebarCollapsed } = useAppState()
+  const { toast, setSelectedProjectId, setSelectedTaskId, setSidebarCollapsed } = useAppState()
   const { data: teams = [] } = useTeams()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
@@ -83,6 +83,7 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
         queryClient.invalidateQueries({ queryKey: ['projects'] }),
         queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
       ])
+      setSelectedTaskId(null)
       setSelectedProjectId(created.id)
       setSidebarCollapsed(false)
       toast('success', source === 'new' ? '本地项目已创建' : '本地 Git 仓库已导入', `${created.name} · 基准分支 ${created.base_branch}`)
@@ -194,6 +195,10 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
             </select>
           </div>
         </div>
+        {teams.find(team => team.id === teamId)?.roles.map(role => (
+          <div key={role.id} className="hint">{role.name} · {role.account_label && role.model_name
+            ? [role.account_label, role.model_name, role.account_status].join(' · ') : '未绑定'}</div>
+        ))}
         {teams.length === 0 && <p className="-mt-2 text-[11.5px] text-text-faint">还没有团队。可以稍后在「AI 团队」中创建，再回来关联项目。</p>}
 
         <div>

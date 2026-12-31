@@ -35,24 +35,17 @@ interface NavItem {
 const WORKSPACE_NAV: NavItem[] = [
   { to: '/', label: '控制中心', icon: LayoutDashboard, end: true },
   { to: '/projects', label: '项目', icon: FolderKanban },
-  { to: '/tasks', label: '任务', icon: SquareCheckBig },
-  { to: '/collab', label: '协作台', icon: MessagesSquare },
-  { to: '/artifacts', label: '成果', icon: Boxes },
 ]
 
 const RESOURCE_NAV: NavItem[] = [
   { to: '/team', label: 'AI 团队', icon: UsersRound },
   { to: '/capabilities', label: '能力中心', icon: Blocks },
   { to: '/security', label: '安全中心', icon: ShieldCheck },
-  { to: '/providers', label: '平台与账号', icon: Cable },
-  { to: '/quota', label: '额度中心', icon: Gauge },
-  { to: '/usage', label: '用量与资源', icon: Gauge },
-  { to: '/extensions', label: '扩展中心', icon: Puzzle },
-  { to: '/delivery', label: '交付中心', icon: PackageCheck },
+  { to: '/providers', label: '账户与用量', icon: Cable },
 ]
 
 export function Sidebar() {
-  const { sidebarCollapsed, toggleSidebar, selectedProjectId, setSelectedProjectId, wsStatus, openGlobalDialog } = useAppState()
+  const { sidebarCollapsed, toggleSidebar, selectedProjectId, setSelectedProjectId, setSelectedTaskId, wsStatus, openGlobalDialog } = useAppState()
   const { data: projects = [] } = useProjects()
   const { data: tasks = [] } = useTasks()
   const navigate = useNavigate()
@@ -62,6 +55,7 @@ export function Sidebar() {
 
   const renderLink = (item: NavItem) => {
     const Icon = item.icon
+    const grouped = item.to === '/providers' && ['/quota', '/usage'].includes(location.pathname)
     return (
       <NavLink
         key={item.to}
@@ -72,14 +66,14 @@ export function Sidebar() {
           clsx(
             'group relative flex h-[30px] items-center gap-2.5 rounded-[6px] text-[12.5px] font-medium transition-colors duration-150',
             sidebarCollapsed ? 'justify-center px-0' : 'px-2.5',
-            isActive ? 'bg-accent-soft text-text' : 'text-text-muted hover:bg-bg-hover hover:text-text',
+            (isActive || grouped) ? 'bg-accent-soft text-text' : 'text-text-muted hover:bg-bg-hover hover:text-text',
           )
         }
       >
         {({ isActive }) => (
           <>
-            {isActive && <span className="absolute left-0 top-1/2 h-[14px] w-[2px] -translate-y-1/2 rounded-r bg-accent" />}
-            <Icon size={16} strokeWidth={1.85} className={clsx('shrink-0', isActive ? 'text-accent-strong' : 'text-text-faint group-hover:text-text-muted')} />
+            {(isActive || grouped) && <span className="absolute left-0 top-1/2 h-[14px] w-[2px] -translate-y-1/2 rounded-r bg-accent" />}
+            <Icon size={16} strokeWidth={1.85} className={clsx('shrink-0', (isActive || grouped) ? 'text-accent-strong' : 'text-text-faint group-hover:text-text-muted')} />
             {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
             {!sidebarCollapsed && item.to === '/collab' && wsStatus === 'online' && (
               <span className="ml-auto h-[5px] w-[5px] rounded-full bg-success opacity-80" aria-label="实时连接在线" />
@@ -156,8 +150,9 @@ export function Sidebar() {
                       key={project.id}
                       type="button"
                       onClick={() => {
+                        if (project.id !== selectedProjectId) setSelectedTaskId(null)
                         setSelectedProjectId(project.id)
-                        navigate('/projects')
+                        navigate('/workbench')
                       }}
                       className={clsx(
                         'group flex h-[28px] w-full items-center gap-2 rounded-[5px] px-2.5 text-left text-[12px] transition-colors duration-150',

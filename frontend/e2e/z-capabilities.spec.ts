@@ -101,7 +101,7 @@ test.describe('能力中心与安全中心', () => {
     await expect(page.getByRole('tab', { name: /专家管理/ })).toHaveAttribute('aria-selected', 'true')
     await page.getByRole('tab', { name: /专家管理/ }).focus()
     await page.keyboard.press('ArrowRight')
-    await expect(page.getByRole('tab', { name: /Skills/ })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByRole('tablist', { name: '能力中心模块' }).getByRole('tab', { name: /Skills/ })).toHaveAttribute('aria-selected', 'true')
     await expect(page).toHaveURL(/tab=skills/)
     await page.keyboard.press('ArrowLeft')
     await expect(page.getByRole('tab', { name: /专家管理/ })).toHaveAttribute('aria-selected', 'true')
@@ -229,7 +229,7 @@ test.describe('能力中心与安全中心', () => {
 
   test('能力中心：Skills 只读矩阵、MCP 注册与真实握手、开发工具能力矩阵', async ({ page, request }) => {
     await page.goto('/capabilities?tab=skills')
-    await expect(page.getByRole('tab', { name: /Skills/ })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByRole('tablist', { name: '能力中心模块' }).getByRole('tab', { name: /Skills/ })).toHaveAttribute('aria-selected', 'true')
 
     const skillList = page.getByRole('list', { name: '技能列表' })
     await expect(skillList.locator('li').first()).toBeVisible()

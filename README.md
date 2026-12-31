@@ -1,5 +1,7 @@
 # QuotaForge
 
+> [Windows V1 安装、桌面 Dot 授权与回滚](./docs/V1.md)。桌面客户端运行 "quotaforge-backend.exe --dot projects"。下文涉及 Python 的操作仅适用于源码环境。
+
 > 2026-12-30 更新见 [Windows 验收记录](docs/WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。
 
 > 开源、本地优先、多平台、多账号、多模型的 AI 团队协作与开发调度平台。
@@ -49,6 +51,10 @@ QuotaForge 把用户**合法取得**的不同平台订阅额度、赠送积分�
 - **安全**：凭据写入系统安全存储（keyring）或 Fernet 加密本地 vault，数据库仅保存引用；验证命令使用参数数组（无 shell）、二进制白名单、去除密钥的环境变量、超时与进程树清理；日志/事件/错误统一脱敏。
 
 ---
+
+### Windows WebView2 兼容性
+
+桌面启动时仅为当前进程设置 `--disable-gpu` 以规避部分驱动崩溃。已有 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 时保留原值，设置 `QF_ENABLE_GPU=1` 可退出此规避。此设置不会修改系统配置。
 
 ## 快速开始（Windows 优先）
 
@@ -134,8 +140,8 @@ QuotaForge/
 | --- | --- | --- | --- |
 | Mock | 内置模拟器 | 无需凭据 | 全能力可用；所有用量与额度为模拟值（`source=simulated`，`is_estimated=true`） |
 | OpenAI Codex | 官方 `codex app-server`（持久化 JSON-RPC：`account/rateLimits/read`、`account/rateLimits/updated` 推送、`model/list`、`thread/start`+`turn/start`、`turn/interrupt`、`thread/resume`；审批默认 `decline`，可选 `accept_in_workspace`）；旧版 CLI 自动回退 `codex exec --json` | ChatGPT 官方登录（`codex login`，按账号 `config.codex_home` 隔离 `CODEX_HOME`）或 API Key（仅注入子进程环境变量 `CODEX_API_KEY`） | App Server 模式下 `get_usage` 可用：读取官方五小时/周窗口、剩余百分比、重置时间、点数与重置权益，套餐以官方 `planType` 为准不硬编码；回退模式无额度查询 → `unavailable`；token 用量取自 `turn/completed`；订阅与 API 计费分开记录 |
-| WorkBuddy / CodeBuddy | 官方 `codebuddy` CLI：`-p --output-format stream-json --permission-mode auto`，`-r <session-id>` 恢复；解析 `_meta.codebuddy.ai/sessionCost` 会话积分与 `result` 用量 | 官方 CLI 登录（`/login`）；未登录连接检查返回 `auth_expired` | 无模型列表/余额查询 → `discover_models`/`get_usage` 为 `unavailable`；会话积分来自 CLI 上报（未上报则按未知处理）；积分余额请从官方控制台查看并经 `PUT /api/accounts/{id}/quota/blocks` 手动补录；不默认跳过权限 |
-| OpenAI-compatible API | `GET /models`、`POST /chat/completions`（SSE 流式） | API Key（安全存储） | 仅文本生成（规划 / 审计 / 文档）；不能直接修改仓库文件，`repo_edit` / `code_execution` 标记 `unavailable`；单次请求不支持恢复会话；余额未知 |
+| WorkBuddy / CodeBuddy | 官方 `codebuddy` CLI：`-p --output-format stream-json --permission-mode auto`，`-r <session-id>` 恢复；解析 `_meta.codebuddy.ai/sessionCost` 会话积分与 `result` 用量 | 官方 CLI 登录（`/login`）；未登录连接检查返回 `auth_expired` | `discover_models` 使用本机 ACP 临时会话（stdio、无提示词、不保存），来源 `cli_acp`。本地可连接不保证云端配额可用。`get_usage` 仍为 `unavailable`；会话积分来自 CLI 上报（未上报则按未知处理）；积分余额请从官方控制台查看并经 `PUT /api/accounts/{id}/quota/blocks` 手动补录；不默认跳过权限 |
+| DeepSeek / OpenAI-compatible API | 可选 GET /models，POST /chat/completions（SSE） | API Key（系统凭据库或加密 vault） | 默认仅文本，显式开启受限文件工具后可开发；没有通用 shell。详见 [接入说明](docs/DEEPSEEK.md)。 |
 
 详细配置步骤、多账号隔离说明与排错见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
