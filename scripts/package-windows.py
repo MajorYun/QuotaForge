@@ -21,7 +21,16 @@ shutil.copy2(release / "bundle/nsis" / f"{product}_{version}_x64-setup.exe", set
 for doc in ("LICENSE", "docs/DOT-LOCAL.md", "docs/DEEPSEEK.md", "docs/V1.md"):
     shutil.copy2(frontend.parent / doc, portable)
 shutil.copy2(release / "quotaforge-desktop.exe", portable / "QuotaForge.exe")
-shutil.copy2(release / "quotaforge-backend.exe", portable)
+# Tauri may remove the staged sidecar after NSIS packaging on a clean MSVC runner.
+# Use the target-qualified input produced by build-sidecar.mjs.
+binaries = frontend / "src-tauri/binaries"
+triple = os.environ.get("QF_TARGET_TRIPLE")
+candidates = list(binaries.glob("quotaforge-backend-x86_64-pc-windows-*.exe"))
+if triple:
+    candidates = [f for f in candidates if f.stem == f"quotaforge-backend-{triple}"]
+if len(candidates) != 1:
+    raise RuntimeError("Expected one Windows x64 sidecar. Set QF_TARGET_TRIPLE to select the build.")
+shutil.copy2(candidates[0], portable / "quotaforge-backend.exe")
 loader = release / "WebView2Loader.dll"
 if loader.exists():
     shutil.copy2(loader, portable)
