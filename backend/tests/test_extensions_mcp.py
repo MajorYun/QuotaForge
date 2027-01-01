@@ -300,26 +300,29 @@ async def test_budget_overrun_scope_task_vs_account(client, tmp_path):
     project = await create_project(client, tmp_path, "budget-scope", team["id"])
     dev_role = next(r for r in team["roles"] if r["template_key"] == "developer")
     dev_role_id = dev_role["id"]
-    r = await client.post(f"/api/projects/{project['id']}/tasks", json={
-        "title": "预算范围任务", "role_id": dev_role_id, "allowed_paths": ["src/"],
-        "deliverables": ["src/budget.py"], "budget_limit": 1.0, "max_retries": 0,
-    })
-    assert r.status_code == 201, r.text
-    task_id = r.json()["id"]
+    # POST commits a pending task and wakes the scheduler. Keep schedule_once
+    # out until both budget limits and the historical charge are visible.
+    async with client.app_engine._mutex:
+        r = await client.post(f"/api/projects/{project['id']}/tasks", json={
+            "title": "预算范围任务", "role_id": dev_role_id, "allowed_paths": ["src/"],
+            "deliverables": ["src/budget.py"], "budget_limit": 1.0, "max_retries": 0,
+        })
+        assert r.status_code == 201, r.text
+        task_id = r.json()["id"]
 
-    async with SessionLocal() as db:
-        role = await db.get(Role, dev_role_id)
-        acc = await db.get(Account, role.account_id)
-        cfg = dict(acc.config or {})
-        cfg["budget_limit"] = 1.0
-        acc.config = cfg
-        db.add(UsageRecord(project_id=project["id"], task_id=task_id, credits=5.0, source="manual", unit="credits",
-                           account_id=acc.id))
-        await db.commit()
-        account_id = acc.id
+        async with SessionLocal() as db:
+            role = await db.get(Role, dev_role_id)
+            acc = await db.get(Account, role.account_id)
+            cfg = dict(acc.config or {})
+            cfg["budget_limit"] = 1.0
+            acc.config = cfg
+            db.add(UsageRecord(project_id=project["id"], task_id=task_id, credits=5.0, source="manual", unit="credits",
+                               account_id=acc.id))
+            await db.commit()
+            account_id = acc.id
 
-    async def _blocked(code: str):
-        d = (await client.get(f"/api/tasks/{task_id}")).json()
+    async def _blocked(code: str, target=task_id):
+        d = (await client.get(f"/api/tasks/{target}")).json()
         return d if d["status"] == "quota_exceeded" and d["error_code"] == code else None
 
     blocked = await wait_until(lambda: _blocked("budget_exhausted"), timeout=20, desc="任务因预算暂停")
@@ -335,28 +338,21 @@ async def test_budget_overrun_scope_task_vs_account(client, tmp_path):
         assert (task_row.audit_report or {}).get("budget_overrun_scope") == "task"
         assert (task_row.audit_report or {}).get("budget_overrun_approved") is True
 
-    # the task-scoped approval must NOT lift the account budget: a fresh task on the same
-    # account is still blocked by the account cap (the account flag is the only way to lift it)
+    # The real scheduler must now re-block the first task on the account cap,
+    # and independently block a new task that has no task budget.
+    await wait_until(lambda: _blocked("account_budget_exhausted"), timeout=20, desc="仅批准任务后仍受账号预算限制")
+    r = await client.post(f"/api/projects/{project['id']}/tasks", json={
+        "title": "账号预算拦截任务", "role_id": dev_role_id, "allowed_paths": ["src/"],
+        "deliverables": ["src/second.py"], "max_retries": 0,
+    })
+    assert r.status_code == 201, r.text
+    second_id = r.json()["id"]
+    await wait_until(lambda: _blocked("account_budget_exhausted", second_id), timeout=20, desc="同账号新任务被拦截")
     async with SessionLocal() as db:
-        second = Task(project_id=project["id"], title="账号预算拦截任务", role_id=dev_role_id,
-                      allowed_paths=["src/"], deliverables=["src/second.py"], budget_limit=None,
-                      max_retries=0, status="pending")
-        db.add(second)
-        await db.commit()
-        await db.refresh(second)
+        second = await db.get(Task, second_id)
         acc2 = await db.get(Account, account_id)
-        # the account cap is still in force (configure it here so the check is self-contained)
-        acc2.config = {**(acc2.config or {}), "budget_limit": 1.0}
-        await db.commit()
         block = await client.app_engine._budget_block(db, second, acc2)
         assert block is not None and block[0] == "account_budget_exhausted", block
-        # lifting requires the account flag (scope=account)
-        acc2.config = {**(acc2.config or {}), "budget_overrun_approved": True}
-        await db.commit()
-        assert await client.app_engine._budget_block(db, second, acc2) is None
-        # restore so the remaining assertions observe the pre-account-approval state
-        acc2.config = {**(acc2.config or {}), "budget_overrun_approved": False}
-        await db.commit()
 
     # account-scoped approval marks the account (and is what lifts the account budget)
     r = await client.post(f"/api/tasks/{task_id}/budget-overrun", json={"approved": True, "scope": "account"})
@@ -366,6 +362,8 @@ async def test_budget_overrun_scope_task_vs_account(client, tmp_path):
         assert (acc.config or {}).get("budget_overrun_approved") is True
         task_row = await db.get(Task, task_id)
         assert (task_row.audit_report or {}).get("budget_overrun_scope") == "account"
+        second = await db.get(Task, second_id)
+        assert await client.app_engine._budget_block(db, second, acc) is None
 
     # invalid scope is rejected explicitly
     r = await client.post(f"/api/tasks/{task_id}/budget-overrun", json={"approved": True, "scope": "everything"})

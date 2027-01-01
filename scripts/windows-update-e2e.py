@@ -1,10 +1,12 @@
 """Disposable hosted runner only. Never upload this workspace or either test installer."""
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import ExitStack, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -57,12 +59,18 @@ notes = tmp / "notes"
 notes.write_text("Local update fixture")
 subprocess.run(["python", "scripts/update-manifest.py", str(notes)], check=True)
 manifest = json.loads((target.parent / "latest.json").read_text("utf8"))
+assert manifest["version"] == version
+preview = "-" in version
+release_index = [{"tag_name": f"v{version}", "draft": False, "prerelease": preview,
+                  "assets": [{"name": "latest.json"}]}]
 asset = manifest["platforms"]["windows-x86_64"]
 remote = "https://github.com/MajorYun/QuotaForge/releases"
 asset["url"] = asset["url"].replace(remote, origin)
 payload = target.read_bytes()
 # Only the throwaway older client is modified, after capturing the clean target.
 replace(rust / "src/updates.rs", remote, origin)
+replace(rust / "src/updates.rs", "https://api.github.com/repos/MajorYun/QuotaForge/releases",
+        origin + "/api/releases")
 for file in (config, rust / "Cargo.toml", rust / "Cargo.lock", Path("backend/app/config.py")):
     replace(file, version, old)
 cfg = json.loads(config.read_text("utf8"))
@@ -87,7 +95,9 @@ class Feed(BaseHTTPRequestHandler):
     downloads = 0
 
     def do_GET(self):
-        if self.path == "/latest/download/latest.json":
+        if self.path == "/api/releases":
+            data = json.dumps(release_index).encode()
+        elif self.path in ("/latest/download/latest.json", f"/download/v{version}/latest.json"):
             data = json.dumps(manifest).encode()
         elif origin + self.path == asset["url"]:
             type(self).downloads += 1
@@ -174,10 +184,23 @@ def exercise(page):
     page.get_by_text("关于与更新", exact=True).first.click()
     page.on("dialog", lambda d: d.accept() if d.type == "confirm" else d.dismiss())
 
+    panel = page.locator("section").filter(has=page.get_by_role("heading", name="更新", exact=True))
+    channel = panel.get_by_label("包含预发布版本")
+    check = panel.get_by_role("button", name="检查更新", exact=True)
+    channel.uncheck()
+    if preview:
+        # A release candidate must NOT be offered on the stable channel,
+        # even when the stable endpoint serves the very same signed manifest.
+        check.click()
+        panel.get_by_text("已是最新版本", exact=True).wait_for()
+        assert Feed.downloads == 0
+        channel.check()
+
     def install():
-        page.get_by_role("button", name="检查更新", exact=True).click()
-        page.get_by_text("Local update fixture", exact=True).wait_for()
-        page.get_by_text("下载并安装 v" + version, exact=True).click()
+        assert channel.is_checked() == preview
+        check.click()
+        panel.get_by_text("Local update fixture", exact=True).wait_for()
+        panel.get_by_text("下载并安装 v" + version, exact=True).click()
 
     install()
     page.wait_for_function("""() => [...document.querySelectorAll('[role=status]')]
@@ -217,8 +240,13 @@ def exercise(page):
     install()
 
 
-with ThreadingHTTPServer(("127.0.0.1", 19341), Feed) as server, sync_playwright() as pw:
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+with ExitStack() as stack:
+    server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 19341), Feed))
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    stack.callback(worker.join)
+    stack.callback(server.shutdown)  # stop select() before server_close on Windows
+    pw = stack.enter_context(sync_playwright())
     app = subprocess.Popen([str(exe)], cwd=path, env=os.environ.copy())
     wait(lambda: healthy(old))
     browser = connect_webview(pw, app, tmp / "webview")
@@ -226,7 +254,16 @@ with ThreadingHTTPServer(("127.0.0.1", 19341), Feed) as server, sync_playwright(
     page = ctx.pages[0] if ctx.pages else ctx.wait_for_event("page", timeout=60000)
     page.wait_for_url("http://127.0.0.1:8765/**", timeout=60000)
     page.wait_for_function("typeof window.__TAURI_INTERNALS__?.invoke === 'function'")
-    exercise(page)
+    try:
+        exercise(page)
+    except Exception:
+        # Only log the update card, never the session URL or whole settings page.
+        print(f"Update failure: target={version}, preview={preview}, downloads={Feed.downloads}", flush=True)
+        with suppress(Exception):
+            card = page.get_by_role("heading", name="更新", exact=True).locator("xpath=ancestor::section[1]")
+            text = card.inner_text(timeout=2000)
+            print("Update card:", re.sub(r"https?://\S+|[A-Za-z0-9_+/=-]{24,}", "[redacted]", text)[:500], flush=True)
+        raise
     print("Confirmed update from Settings; waiting for NSIS restart")
     assert app.wait(timeout=150) == 0 and Feed.downloads == 3
     wait(lambda: healthy(version), 180)
