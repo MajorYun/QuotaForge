@@ -48,10 +48,12 @@ export function DotPanel() {
   }
   return <>
     <button className="btn" onClick={()=>{setOpened(true);dialog.current?.showModal();void state.refetch()}}>
-      {active ? 'Dot · 已授权' : 'Dot 控制'}
+      奶龙授权
     </button>
     <dialog style={{maxHeight:'85dvh',maxWidth:'94vw',overflowY:'auto',overflowWrap:'anywhere'}} ref={dialog} onClose={()=>setOpened(false)} className="m-auto w-[460px] max-h-[80vh] overflow-auto rounded-xl border border-border bg-bg p-6 text-sm text-text shadow-xl backdrop:bg-black/40">
-      <h2 className="text-base font-semibold">Dot 本机控制</h2>
+      <h2 className="text-base font-semibold">奶龙授权</h2>
+      {opened && <CeoPanel/>}
+      <details className="mt-4"><summary>旧版 Dot 本机授权（独立功能）</summary>
       <p className="my-3 text-text-muted">仅授权可信本机用户。默认不允许执行。重启失效。撤销后，已提交的任务和指令保留。</p>
       {state.isError ? <p role="alert">无法获取授权状态，请重启桌面端。</p> : active ?
         <div className="space-y-2"><p>{status.scheduled?'等待生效':'已生效'} · {new Date(status.start).toLocaleString()} 至 {new Date(status.end).toLocaleString()}</p>
@@ -78,103 +80,136 @@ export function DotPanel() {
             <label className="block">启动上限 <input type="number" min="2" max="20" value={requestLimit} onChange={e=>setRequests(Number(e.target.value))}/></label></div>}
           {mode!=='read' && <p>可取消 Dot 创建的任务。调度与纠偏还允许调整待执行任务，并可能增加运行中的模型用量。</p>}
         </div>}
-      {opened && <CeoPanel/>}
       {error && <p role="alert">{error}</p>}
-      <div className="mt-5 flex justify-end gap-2"><button className="btn" onClick={()=>dialog.current?.close()}>关闭</button>
-      <button className="btn btn-primary" disabled={busy||!status||state.isError||(!active&&(!selected.length||(!minutes&&!end)))} onClick={submit}>{active?'立即撤销':'开启授权'}</button></div>
+      <div className="mt-5 flex justify-end gap-2"><button className="btn btn-primary" disabled={busy||!status||state.isError||(!active&&(!selected.length||(!minutes&&!end)))} onClick={submit>{active?'立即撤销旧授权':'开启旧授权'}</button></div></details>
+      <div className="mt-4 flex justify-end"><button className="btn" onClick={()=>dialog.current?.close()}>关闭</button></div>
     </dialog>
   </>
 }
 
-type Grant = {target:string; persistent:boolean; active:boolean; id:string; client:string; project:number; team:number; end:number; ops:string[]}
-async function ceo(action:string, fields = {}):Promise<Grant> {
-  const res = await fetch('/api/desktop/ceo', {method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action,...fields})})
-  const data = await res.json()
-  if (!res.ok) throw new Error(data.error || '授权失败')
+type Grant = {active:boolean;target:string;persistent:boolean;id:string;client:string;project:number;team:number;end:number;ops:string[];pairs?:number[][]}
+type Eligibility = {ready:true;models:{label:string;execution_error:string|null}[]}
+type Profile = 'read'|'manage'|'execute'
+const labels = {read:'只读查看',manage:'团队管理与规划',execute:'管理与执行开发'}
+const descriptions = {
+  read:'查看任务、进度、脱敏结果和所选账号用量，不修改内容或运行模型。',
+  manage:'管理空闲团队、角色和提示词，创建和改派草稿，不运行模型。',
+  execute:'管理团队、角色和提示词，编排并运行获准的开发任务。每项最多三次模型调用，可能消耗订阅额度或积分。不能合并、发布或调用付费 API。',
+}
+const plans = ['draft','card','adjust','reassign','pause','stop','repair']
+const management = ['bind','prompt','team_create']
+function scopeName(ops:string[]) {
+  return ops.includes('execute') ? (ops.some(op=>management.includes(op))?labels.execute:'执行开发') :
+    ops.some(op=>[...plans,...management].includes(op))?labels.manage:labels.read
+}
+async function ceo<T>(action:string,fields={}) : Promise<T> {
+  const res=await fetch('/api/desktop/ceo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...fields})})
+  const data=await res.json()
+  if(!res.ok) throw new Error(data.error||'授权失败')
   return data
 }
-
 function CeoPanel() {
-  const grant = useQuery({queryKey:['ceo-grant'],queryFn:()=>ceo('status'),refetchInterval:5000,retry:false})
-  const projects = useQuery({queryKey:['dot-projects'],queryFn:api.projects})
-  const accounts = useQuery({queryKey:['dot-accounts'],queryFn:api.accounts})
-  const providers = useQuery({queryKey:['ceo-providers'],queryFn:api.providers})
-  const [error,setError] = useState('')
-  const [busy,setBusy] = useState(false)
-  const [challenge,setChallenge] = useState('')
-  const [proof,setProof] = useState('')
-  const g = grant.data
-  let fingerprint = ''
-  try {
-    const value = JSON.parse(proof).fingerprint
-    if (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) fingerprint = value
-  } catch { /* incomplete paste */ }
-  async function challengeClient() {
-    setError('')
-    setProof('')
-    try { setChallenge(JSON.stringify(await ceo('challenge'))) }
-    catch(e) {setError(String(e))}
+  const grant=useQuery({queryKey:['ceo-grant'],queryFn:()=>ceo<Grant>('status'),refetchInterval:5000,retry:false})
+  const projects=useQuery({queryKey:['dot-projects'],queryFn:api.projects})
+  const accounts=useQuery({queryKey:['dot-accounts'],queryFn:api.accounts})
+  const providers=useQuery({queryKey:['ceo-providers'],queryFn:api.providers})
+  const [profile,setProfile]=useState<Profile>('read')
+  const [projectId,setProject]=useState('')
+  const [minutes,setMinutes]=useState(0)
+  const [selected,setSelected]=useState<string[]>([])
+  const [persist,setPersist]=useState(false)
+  const [edits,setEdits]=useState('')
+  const [test,setTest]=useState(false)
+  const [limit,setLimit]=useState(1)
+  const [error,setError]=useState('')
+  const [busy,setBusy]=useState(false)
+  const [challenge,setChallenge]=useState('')
+  const [proof,setProof]=useState('')
+  const [notice,setNotice]=useState('')
+  const [eligibility,setEligibility]=useState<Eligibility>()
+  const g=grant.data
+  const choices=projects.data?.projects.filter(p=>p.team_id&&p.status==='active')??[]
+  const project=choices.find(p=>String(p.id)===projectId)??(choices.length===1?choices[0]:undefined)
+  const shown=choices.find(p=>p.id===g?.project)
+  const models=(accounts.data?.accounts??[]).filter(a=>!a.is_mock&&a.status==='active'&&!a.has_credential&&
+    ((a.provider_kind==='codex'&&a.auth_mode==='chatgpt_login')||(a.provider_kind==='workbuddy'&&a.auth_mode==='cli_login')))
+    .flatMap(a=>(providers.data?.providers.find(p=>p.id===a.provider_id&&p.enabled)?.models??[])
+      .filter(m=>m.available).map(m=>({key:a.id+':'+m.id,label:a.label+' · '+m.display_name})))
+  function clearError(){setError('');setEligibility(undefined)}
+  function scope(){
+    const execute=profile==='execute'
+    return {project:project?.id,team:project?.team_id,minutes,persistent:minutes===0||persist,
+      ops:['tasks','status','roles','models','usage','events','evidence','schedule',...(profile!=='read'?[...plans,...management]:[]),...(execute?['execute']:[])],
+      edits:execute?edits.split(/\r?\n/).map(s=>s.trim()).filter(Boolean):[],profiles:execute&&test?['python-project']:[],
+      pairs:selected.map(v=>v.split(':').map(Number)),...(execute?{taskLimit:limit,requestLimit:limit*3}:{})}
   }
-  async function submit(form:FormData) {
-    setBusy(true)
-    setError('')
-    try {
-      if (g?.active) await ceo('revoke')
-      else {
-        const project = projects.data?.projects.find(p=>p.id===Number(form.get('project')))
-        const ops = ['tasks','status','roles','models','usage','events','evidence','schedule']
-        if (form.has('manage')) ops.push('bind','prompt','team_create')
-        if (form.has('plan') || form.has('execute')) ops.push('draft','card','adjust','reassign','pause','stop','repair')
-        const limit = Number(form.get('limit'))
-        if (form.has('execute')) ops.push('execute')
-        const answer = JSON.parse(proof)
-        const edits = String(form.get('edits')).split(/\r?\n/).map(s=>s.trim()).filter(Boolean)
-        const profiles = form.has('test') ? ['python-project'] : []
-        if (!fingerprint || !window.confirm('请对照独立客户端指纹确认配对\n'+fingerprint+'\n项目 '+project?.name+'\n'+ops.join(', ')+'\n'+edits.join('\n')+'\n'+profiles.join())) return
-        await ceo('pair',{project:project?.id,team:project?.team_id,public:answer.public,proof:answer.proof,fingerprint,ops,
-          edits,profiles,persistent:form.has('persistent'),
-          pairs:form.getAll('pair').map(v=>String(v).split(':').map(Number)),minutes:Number(form.get('minutes')),
-          ...(form.has('execute') ? {taskLimit:limit,requestLimit:limit*3} : {})})
+  async function preflight(){const fields=scope();setEligibility(await ceo<Eligibility>('preflight',fields));return fields}
+  async function issue(){
+    setBusy(true);setError('');setNotice('')
+    try{await preflight();setChallenge(JSON.stringify(await ceo('challenge')));setProof('')}
+    catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
+  }
+  async function revoke(){
+    setBusy(true);setError('')
+    try{await ceo('revoke');setChallenge('');setProof('');setEligibility(undefined);setNotice('授权已撤销');await grant.refetch()}
+    catch(e){setError(e instanceof Error?e.message:String(e))}finally{setBusy(false)}
+  }
+  async function pair(){
+    setBusy(true);setError('')
+    try{
+      const answer=JSON.parse(proof)
+      if(!answer||typeof answer.public!=='string'||!/^[0-9a-f]{64}$/.test(answer.public)
+          ||typeof answer.fingerprint!=='string'||!/^[0-9a-f]{64}$/.test(answer.fingerprint)
+          ||typeof answer.proof!=='string'||!/^[0-9a-f]{128}$/.test(answer.proof)){
+        setError('请粘贴客户端返回的完整配对证明');return
       }
-      await grant.refetch()
-    } catch(e) {setError(String(e))} finally {setBusy(false)}
+      const fields=await preflight()
+      const names=models.filter(m=>selected.includes(m.key)).map(m=>m.label)
+      if(!window.confirm(['仅在与可信签名端显示的指纹一致时确认。',answer.fingerprint,'项目：'+project?.name,
+        '团队：'+(project?.team_name||'已绑定团队'),'权限：'+labels[profile],descriptions[profile],
+        '期限：'+(minutes?minutes+' 分钟':'持续至撤销'),'重启后保留：'+(fields.persistent?'是':'否'),
+        '账号与模型：'+(names.join('、')||'未选择'),
+        ...(fields.edits.length?['允许修改已有文件：'+fields.edits.join('、')]:[]),
+        ...(fields.profiles.length?['运行已审查的项目测试'] : []),
+        ...(profile==='execute'?['任务上限：'+limit+'；模型调用上限：'+limit*3]:[])].join('\n')))return
+      await ceo('pair',{...fields,public:answer.public,fingerprint:answer.fingerprint,proof:answer.proof})
+      setChallenge('');setProof('');setNotice('配对成功');await grant.refetch()
+    }catch(e){setError(e instanceof SyntaxError?'配对证明格式不完整，请重新粘贴':e instanceof Error?e.message:String(e))}finally{setBusy(false)}
   }
-  return <details open={!!g?.active} className="mt-3">
-    <summary>独立 CEO v2 配对 · {g?.active?'已授权':'默认关闭'}</summary>
-    <form className="space-y-2 break-all" onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget))}}>
-      {g?.active ? <>
-        <p>项目 #{g.project} · 团队 #{g.team} · {g.end ? new Date(g.end*1000).toLocaleString()+' 到期' : '持续至撤销'} · {g.persistent?'跨重启':'仅本次'}</p>
-        <p>目标 {g.target}</p>
-        <p>公钥指纹 {g.client}</p><p>授权编号 {g.id}</p><p>{g.ops.join(' · ')}</p>
-      </> : <>
-        <p>将挑战交给独立签名客户端。仅粘贴公钥证明，切勿填写私钥。可读任务、角色、脱敏证据和所选账户用量。与 Dot 授权分别撤销。</p>
-        <button type="button" className="btn" onClick={challengeClient}>生成一次性挑战（3 分钟）</button>
-        {challenge && <p className="select-text">{challenge}</p>}
-        <textarea className="input w-full" required value={proof} onChange={e=>setProof(e.target.value)} placeholder="粘贴 proof 命令输出的 JSON" autoComplete="off"/>
-        <p>请独立核对公钥指纹 {fingerprint}</p>
-        <select name="project" className="btn" required defaultValue="">
-          <option value="">选择项目与团队</option>
-          {projects.data?.projects.filter(p=>p.team_id).map(p=><option key={p.id} value={p.id}>{p.name} · #{p.team_id}</option>)}
-        </select>
-        <select name="minutes" className="btn" aria-label="配对时长">{[15,60,1440,10080,43200].map(m=><option key={m} value={m}>{m} 分钟</option>)}<option value="0">持续至撤销（须勾选跨重启）</option></select>
-        <label className="block"><input type="checkbox" name="persistent"/> 在凭据管理器校验下跨重启保留授权及剩余额度</label>
-        <div className="max-h-32 overflow-y-auto">
-          {accounts.data?.accounts.filter(a=>!a.is_mock && a.status==='active' && !a.has_credential).map(a=>
-            providers.data?.providers.find(p=>p.id===a.provider_id)?.models.filter(m=>m.available).map(m=>
-              <label className="block" key={a.id+':'+m.id}><input type="checkbox" name="pair" value={a.id+':'+m.id}/> {a.label} · {m.model_key}</label>))}
-        </div>
-        <label className="block"><input name="manage" type="checkbox"/> 允许新建未绑定团队、修改空闲团队模型与提示词，影响今后任务</label>
-        <label className="block"><input name="plan" type="checkbox"/> 允许草稿、改派、调度和停止排队任务</label>
-        <label className="block"><input name="execute" type="checkbox"/> 另行允许规划和执行文件任务，含返工、DeepSeek 预审、独立审计和 git diff --check。每任务最多三次 CLI 启动，可能消耗订阅额度或积分，不能合并或发布。</label>
-        <label className="block">允许提交给模型并修改的已有文件，每行一个项目相对路径，最多 8 个。留空只允许新增。
-          <textarea name="edits" className="input w-full" placeholder="backend/src/example.py"/></label>
-        <label className="block"><input type="checkbox" name="test"/> 每次执行必须运行 python-project，使用当前基线 tests/qf_verify.py。此脚本以本机用户权限运行，工作树不提供系统沙箱。仅在已审查脚本及其依赖，且信任其处理模型输出的方式后启用。</label>
-        <label>含返工的任务上限 <input name="limit" type="number" min="1" max="6" defaultValue="1" required/></label>
-      </>}
-      {grant.isError && <button type="button" className="btn" onClick={async()=>{try{await ceo('revoke');await grant.refetch()}catch(e){setError(String(e))}}}>授权校验失败，清除授权</button>}
-      {error && <p role="alert">{error}</p>}
-      <button type="submit" className="btn" disabled={busy||!g||(!g.active&&(!fingerprint||!challenge))}>{g?.active?'撤销 CEO 授权':'确认配对并授权'}</button>
-    </form>
-  </details>
+  return <section className="space-y-3">
+    {grant.isError?<button className="btn" disabled={busy} onClick={revoke}>清除失效授权</button>:g?.active?
+      <div className="space-y-2">
+        <p>已连接 · {scopeName(g.ops)} · {g.end?new Date(g.end*1000).toLocaleString()+' 到期':'持续至撤销'}</p>
+        <p>{shown?.name||'项目尚未加载'} · {shown?.team_name||'已绑定团队'}{g.persistent?' · 跨重启保留':''}</p>
+        <p>账号与模型：{models.filter(m=>g.pairs?.some(p=>p.join(':')===m.key)).map(m=>m.label).join('、')||'未选择或不可用'}</p>
+        <button className="btn" disabled={busy} onClick={revoke}>立即撤销授权</button>
+        <details><summary>连接诊断（排查时使用）</summary><div className="break-all"><p>目标 {g.target}</p><p>公钥指纹 {g.client}</p><p>授权编号 {g.id}</p><p>项目 ID {g.project} · 团队 ID {g.team}</p><p>{g.ops.join(' · ')}</p></div></details>
+      </div>:
+      <form className="space-y-3" onSubmit={e=>{e.preventDefault();if(challenge&&proof.trim())void pair()}}>
+        <label className="block">项目与团队<select className="btn ml-2" value={project?.id??''} onChange={e=>{setProject(e.target.value);clearError()}}>
+          <option value="">选择项目与团队</option>{choices.map(p=><option key={p.id} value={p.id}>{p.name} · {p.team_name||'已绑定团队'}</option>)}</select></label>
+        <label className="block">授予权限<select className="btn ml-2" value={profile} onChange={e=>{setProfile(e.target.value as Profile);clearError()}}>
+          {Object.entries(labels).map(([k,label])=><option key={k} value={k}>{label}</option>)}</select></label>
+        <p className="text-text-muted">{descriptions[profile]}</p>
+        <label className="block">授权时长<select className="btn ml-2" value={minutes} onChange={e=>{setMinutes(Number(e.target.value));clearError()}}>
+          {[0,15,60,1440,10080,43200].map((n,i)=><option value={n} key={n}>{['持续至撤销','15 分钟','1 小时','1 天','1 周','30 天'][i]}</option>)}</select></label>
+        {minutes===0?<p>重启后仍保留授权，可随时撤销。</p>:<label className="block"><input type="checkbox" checked={persist} onChange={e=>{setPersist(e.target.checked);clearError()}}/>跨重启保留授权</label>}
+        <details open={profile!=='read'||undefined}><summary>账号与模型（已选 {selected.length}）</summary><div className="max-h-32 overflow-auto">
+          {models.map(m=><label className="block" key={m.key}><input type="checkbox" checked={selected.includes(m.key)} disabled={selected.length>=24&&!selected.includes(m.key)} onChange={e=>{setSelected(e.target.checked?[...selected,m.key]:selected.filter(k=>k!==m.key));clearError()}}/> {m.label}</label>)}
+          {!models.length&&<p>尚无可选官方登录账号。</p>}</div></details>
+        {profile==='execute'&&<details><summary>执行限制（默认仅新增文件）</summary>
+          <label className="block">允许修改的已有文件（最多 8 个，每行一条路径）<textarea value={edits} className="input w-full" onChange={e=>{setEdits(e.target.value);clearError()}}/></label>
+          <label className="block"><input type="checkbox" checked={test} onChange={e=>{setTest(e.target.checked);clearError()}}/>运行已审查并提交的 tests/qf_verify.py（以本机用户权限运行）</label>
+          <label>任务上限（含返工）<input type="number" min="1" max="6" value={limit} onChange={e=>{setLimit(Number(e.target.value));clearError()}}/></label></details>}
+        {eligibility?.models.filter(m=>m.execution_error).map((m,i)=><p key={i}>{m.label}：{m.execution_error}</p>)}
+        <button type="button" className="btn" disabled={busy||!project||!g} onClick={issue}>{challenge?'重新检查并生成配对码':'检查范围并生成配对码'}</button>
+        {challenge&&<div className="space-y-2">
+          <p>把 3 分钟有效的配对码交给可信签名端，再粘贴证明；不要粘贴私钥。</p>
+          <button type="button" className="btn" onClick={async()=>{try{await navigator.clipboard.writeText(challenge);setNotice('已复制配对码')}catch{setNotice('请选中下方配对码复制')}}}>复制配对码</button>
+          <code className="block select-text break-all">{challenge}</code>
+          <label className="block">配对证明<textarea className="input w-full" value={proof} onChange={e=>setProof(e.target.value)} autoComplete="off"/></label>
+          <button type="submit" className="btn btn-primary" disabled={busy||!proof.trim()}>确认配对并授权</button></div>}
+      </form>}
+    {notice&&<p role="status">{notice}</p>}{error&&<p role="alert">{error}</p>}
+  </section>
 }
