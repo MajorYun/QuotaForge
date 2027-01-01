@@ -274,6 +274,7 @@ export interface CommandResult {
 }
 
 export interface TestReport {
+  verification_kind?: string
   passed?: boolean
   commands?: CommandResult[]
   deliverables?: { expected?: string[]; missing?: string[]; ok?: boolean }

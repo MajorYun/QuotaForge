@@ -414,7 +414,7 @@ export function ProjectsPage() {
       </div>
 
       {/* project body */}
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div className={tab === 'settings' ? 'scroll-area min-h-0 flex-1' : 'min-h-0 flex-1 overflow-hidden'}>
         {tab === 'overview' && (
           <div className="scroll-area h-full">
             <div className="mx-auto max-w-[1220px] space-y-4 px-5 py-4">
@@ -1067,7 +1067,7 @@ function ProjectSettings({
   }
 
   return (
-    <div className="scroll-area h-full">
+    <div>
       <div className="mx-auto max-w-[820px] space-y-4 px-5 py-4">
         <section className="panel overflow-hidden">
           <div className="panel-head">

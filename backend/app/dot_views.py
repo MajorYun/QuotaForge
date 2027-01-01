@@ -9,11 +9,13 @@ from .models import (Account, Approval, Artifact, ModelRecord, Provider, QuotaBl
                      Role, MCPServer, ConnectorRecord, TaskEvent, TaskRun, UsageRecord)
 from .secrets_store import redact
 from .utils import iso
+from .services.bridge_evidence import audit_details, tool_metadata
+from .services.worktree import path_allowed
 
 
 def tag(value):
-    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./:-]{1,64}", value)
-            and redact(value) == value and not re.search(r"(?i)sk-|bearer|cookie|password|secret", value)):
+    if (isinstance(value, str) and len(value) <= 64 and re.fullmatch(r"[A-Za-z0-9_./:-]{1,64}", value)
+            and redact(value) == value and not re.search(r"(?i)sk-|bearer|cookie|password|secret|token|authorization", value)):
         return value
     return None
 
@@ -78,14 +80,14 @@ def safe_name(path):
             and redact(path) == path)
 
 
-async def task_view(db, task, project, op, args, accounts, shares):
+async def task_view(db, task, project, op, args, accounts, shares, *, details=False):
     pid, t = project.id, task.id
     if op == "events":
         cursor = int(args[2]) if len(args) > 2 else 0
         events = await db.scalars(select(TaskEvent).where(
             TaskEvent.project_id == pid, TaskEvent.task_id == t, TaskEvent.id > cursor
         ).order_by(TaskEvent.id).limit(50))
-        return [dict(id=e.id, at=iso(e.ts), run=e.run_id, type=tag(e.type), level=tag(e.level)) for e in events]
+        return [dict(id=e.id, at=iso(e.ts), run=e.run_id, type=tag(e.type), level=tag(e.level), **(tool_metadata(e) if details else {})) for e in events]
     if op == "usage":
         if not accounts:
             raise PermissionError
@@ -93,12 +95,28 @@ async def task_view(db, task, project, op, args, accounts, shares):
             UsageRecord.project_id == pid, UsageRecord.task_id == t,
             UsageRecord.account_id.in_(list(accounts))).order_by(UsageRecord.id.desc()).limit(100))
         result = []
+        rows = list(rows)
+        usage_events = {}
+        if details and rows:
+            events = await db.scalars(select(TaskEvent).where(TaskEvent.project_id == pid, TaskEvent.task_id == t,
+                TaskEvent.run_id.in_([u.run_id for u in rows]), TaskEvent.type == "usage")
+                .order_by(TaskEvent.id.desc()).limit(200))
+            for e in events:
+                if isinstance(e.payload, dict) and type(e.payload.get("usage_record_id")) is int:
+                    usage_events[e.payload["usage_record_id"], e.run_id] = e.payload
         for u in rows:
             account = await db.get(Account, u.account_id)
             if not account or (u.provider_id, account.created_at) != accounts[u.account_id]:
                 continue
-            result.append(dict(account=u.account_id, unit=tag(u.unit), source=tag(u.source),
-                               tokens_in=u.tokens_in, tokens_out=u.tokens_out, credits=u.credits,
+            extra = {}
+            if details:
+                extra["run"] = u.run_id
+                extra["basis"] = "estimated" if u.is_estimated else "reported" if u.source == "provider_reported" else "unknown"
+                data = usage_events.get((u.id, u.run_id), {})
+                extra["metrics"] = {k: data[k] if type(data.get(k)) is int and 0 <= data[k] < 2**53 else None
+                    for k in ("cached_input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "context_window", "thread_total")}
+            result.append(dict(**extra, account=u.account_id, unit=tag(u.unit), source=tag(u.source),
+                               tokens_in=u.tokens_in, tokens_out=u.tokens_out, credits=u.credits if not details or data.get("credits_reported") is True else None,
                                usd=u.cost_usd, estimated=u.is_estimated, at=iso(u.recorded_at)))
         return result
     if op == "evidence":
@@ -111,13 +129,13 @@ async def task_view(db, task, project, op, args, accounts, shares):
                     passed=tests.get("passed") if type(tests.get("passed")) is bool else None,
                     verified_real_commands=tests.get("verified_real_commands") is True,
                     commands=len(tests.get("commands") or []), verdict=tag(audit.get("verdict")),
-                    issues=len(audit.get("issues") or []),
+                    issues=len(audit.get("issues") or []), **(audit_details(task) if details else {}),
                     approvals=[dict(action=tag(a.action), at=iso(a.created_at)) for a in approvals],
                     runs=[dict(id=r.id, phase=tag(r.phase), status=tag(r.status)) for r in runs],
                     artifacts=[dict(id=a.id, path=a.path, size=a.size, version=a.version)
-                               for a in artifacts if safe_name(a.path)])
+                               for a in artifacts if safe_name(a.path) and path_allowed(a.path, task.allowed_paths or [])])
     path = args[2]
-    if not safe_name(path) or path not in (task.deliverables or []):
+    if not safe_name(path) or path not in (task.deliverables or []) or not path_allowed(path, task.allowed_paths or []):
         raise PermissionError
     if op == "file":
         from .providers.workspace_tools import Workspace
@@ -128,7 +146,7 @@ async def task_view(db, task, project, op, args, accounts, shares):
         if content == "not found" or len(content) >= 12000:
             raise PermissionError
     elif op == "diff":
-        from .services.worktree import normalize_allowed, path_allowed
+        from .services.worktree import normalize_allowed
         if not path_allowed(path, normalize_allowed(task.allowed_paths)):
             raise PermissionError
         run = await db.scalar(select(TaskRun).where(TaskRun.task_id == t, TaskRun.phase == "execute")

@@ -68,17 +68,17 @@ class EngineError(RuntimeError):
         self.http_status = http_status
 
 
-def parse_audit_verdict(text: str | None) -> dict | None:
-    if not text:
+def parse_audit_verdict(text: str | None, *, strict=False) -> dict | None:
+    if not isinstance(text, str) or len(text) > 65536:
         return None
-    m = re.search(r"\{[\s\S]*\}", text)
-    if not m:
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
         return None
     import json
 
     try:
-        data = json.loads(m.group(0))
-    except ValueError:
+        data = json.loads(text[start:end+1])
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -86,15 +86,23 @@ def parse_audit_verdict(text: str | None) -> dict | None:
     if verdict not in ("pass", "rework"):
         return None
     issues: list[dict] = []
-    for it in data.get("issues") or []:
+    if not isinstance(data.get("issues", []), list):
+        return None
+    if strict and ("issues" not in data or not isinstance(data.get("summary"), str)
+                   or any(not isinstance(i, dict) or i.get("severity") not in ("critical","major","minor")
+                          for i in data["issues"])):
+        return None
+    for it in data.get("issues", []):
         if isinstance(it, dict):
-            sev = str(it.get("severity") or "minor").lower()
+            sev = str(it.get("severity") or "minor").strip().lower()
             if sev not in ("critical", "major", "minor"):
                 sev = "minor"
             issues.append({"severity": sev, "file": str(it.get("file") or ""),
-                           "message": str(it.get("message") or "")})
+                           "message": str(it.get("message") or ""), "advice": str(it.get("advice") or "")})
         else:
             issues.append({"severity": "minor", "file": "", "message": str(it)})
+    if any(i["severity"] in ("critical", "major") for i in issues):
+        verdict = "rework"
     return {"verdict": verdict, "summary": str(data.get("summary") or ""), "issues": issues}
 
 
@@ -668,7 +676,8 @@ class Engine:
         message = redact(ev.message or "")
         if etype == "session" and data.get("session_id"):
             run.session_id = str(data["session_id"])
-            task.session_id = run.session_id
+            if run.phase == "execute":
+                task.session_id = run.session_id
             acc["session_id"] = run.session_id
         elif etype == "usage":
             await self._record_usage(db, task, run, data, role, account, model, provider)
@@ -714,6 +723,7 @@ class Engine:
             return
         db.add(rec)
         await db.flush()
+        data["usage_record_id"] = rec.id
         agg = dict(run.usage or {})
         agg["tokens_in"] = int(agg.get("tokens_in", 0)) + rec.tokens_in
         agg["tokens_out"] = int(agg.get("tokens_out", 0)) + rec.tokens_out
@@ -752,6 +762,9 @@ class Engine:
                     raise PermissionError
             except Exception:
                 await self._precheck_fail(db,task,"permission_denied","Dot execution grant invalid")
+                return
+            if find_violations(task.deliverables or [], task.allowed_paths or []):
+                await self._precheck_fail(db, task, "permission_denied", "交付物超出任务允许路径")
                 return
             base_commit = task.base_commit or project.base_commit
             if not base_commit:
@@ -891,6 +904,7 @@ class Engine:
                 await db.commit()
                 return
 
+            reviewed_head = await git_ops.rev_parse(wt_path, "HEAD") if lease and lease.ceo else None
             changed = await git_ops.changed_files(wt_path, base_commit)
             violations = find_violations(changed, task.allowed_paths or [])
             if violations:
@@ -906,7 +920,13 @@ class Engine:
                                  {"paths": violations, "allowed_paths": task.allowed_paths}, level="warning")
                 changed = await git_ops.changed_files(wt_path, base_commit)
 
-            diff = await git_ops.diff_text(wt_path, base_commit)
+            if reviewed_head:
+                _, diff, _ = await git_ops.run_git(["diff", "--no-ext-diff", "--no-textconv",
+                    "--no-color", base_commit, reviewed_head, "--"], cwd=wt_path)
+                if "Binary files " in diff:
+                    diff = ""
+            else:
+                diff = await git_ops.diff_text(wt_path, base_commit)
             stat = await git_ops.diff_stat(wt_path, base_commit)
             run.diff = diff
             task.diff_stat = stat
@@ -914,6 +934,11 @@ class Engine:
             task.summary = run.summary
 
             expected = list(task.deliverables or [])
+            if find_violations(expected, task.allowed_paths or []) or (lease and set(expected) != set(changed)):
+                await self._apply_error(db, task, run, {"code": "scope_violation", "message": "交付范围与授权不符",
+                                                        "retryable": False}, feedback, acc)
+                await db.commit()
+                return
             if expected:
                 deliverables_ok, missing = deliverables_satisfied(wt_path, expected)
             else:
@@ -923,6 +948,13 @@ class Engine:
             verify_timeout = int(await self._setting(db, "verify_timeout_seconds", self.settings.verify_timeout_seconds) or 120)
             extra_forbidden = list(task_config_forbidden(provider.config))
             cmd_results: list[dict] = []
+            if reviewed_head:
+                # Fixed argv, two commits, no external diff or repository code.
+                code, _, _ = await git_ops.run_git(
+                    ["diff", "--no-ext-diff", "--no-textconv", "--check", base_commit, reviewed_head, "--"],
+                    cwd=wt_path, check=False, timeout=10)
+                cmd_results.append(CommandResult("git diff --check", code, code == 0,
+                    "差异格式检查通过" if code == 0 else "差异格式检查失败", 0).to_dict())
             for cmd in (task.verify_commands or []):
                 await db.refresh(role)
                 denial = runtime.task_denial(role, task)
@@ -957,7 +989,9 @@ class Engine:
                 "commands": cmd_results,
                 "deliverables": {"expected": expected, "missing": missing, "ok": deliverables_ok},
                 "adapter_selfcheck": adapter_check,
-                "verified_real_commands": bool(cmd_results) and provider.kind != "openai_compatible",
+                "verified_real_commands": any(type(r.get("exit_code")) is int for r in cmd_results),
+                "reviewed_head": reviewed_head,
+                "verification_kind": "diff_check" if reviewed_head else "commands" if cmd_results else "existence",
                 "checked_at": iso(utcnow()),
             }
             task.test_report = test_report
@@ -974,13 +1008,27 @@ class Engine:
                 await db.commit()
                 return
 
-            await self._emit(db, task, run.id, "test_result", "验证通过", test_report)
+            await self._emit(db, task, run.id, "test_result", "差异格式检查通过，未执行功能测试" if reviewed_head else "检查通过" if cmd_results else "交付物存在，未执行验证命令", test_report)
             for rel in changed[:80]:
                 full = Path(wt_path) / rel
                 if full.is_file():
                     await self._record_artifact(db, task, run.id, rel, full, wt_path)
             await db.commit()
 
+            if lease and lease.ceo:
+                if not lease.valid() or not diff or len(diff) > 14000:
+                    await self._set_status(db, task, "failed", "授权失效或变更无法完整预审，请拆分任务",
+                                           error_code="security_review_required")
+                    await db.commit()
+                    return
+                await self._audit_phase(db, task, project, role, wt_path, base_commit, diff, test_report, run,
+                                        security=True)
+                await db.commit()
+                if task.status != "auditing" or not lease.valid() or not (task.audit_report or {}).get("security_pass"):
+                    await self._set_status(db, task, "failed", "安全预审未通过或授权失效，已停止后续审计",
+                                           error_code="security_review_failed")
+                    await db.commit()
+                    return
             await self._audit_phase(db, task, project, role, wt_path, base_commit, diff, test_report, run)
             await db.commit()
 
@@ -1076,16 +1124,18 @@ class Engine:
     # audit phase
     # ------------------------------------------------------------------
     async def _audit_phase(self, db: AsyncSession, task: Task, project: Project, executor_role: Role,
-                           wt_path: str, base_commit: str, diff: str, test_report: dict, exec_run: TaskRun) -> None:
+                           wt_path: str, base_commit: str, diff: str, test_report: dict, exec_run: TaskRun, *, security: bool = False) -> None:
+        plan = await db.get(Plan, task.plan_id) if task.plan_id else None
+        gated = plan and plan.planner == "ceo-v2" and (plan.raw or {}).get("delegated_dot")
         reviewer = None
         if task.team_id:
             reviewer = await db.scalar(
-                select(Role).where(Role.team_id == task.team_id, Role.template_key == "reviewer").limit(1)
+                select(Role).where(Role.team_id == task.team_id, Role.template_key == ("security_engineer" if security else "reviewer")).limit(1)
             )
             if reviewer is not None and reviewer.id == executor_role.id:
                 reviewer = None
         if reviewer is None:
-            await self._set_status(db, task, "awaiting_approval", "团队未配置审计角色，跳过自动审计，等待用户验收",
+            await self._set_status(db, task, "failed" if gated else "awaiting_approval", "团队未配置审计角色，跳过自动审计，等待用户验收",
                                    error_code=None)
             await db.commit()
             return
@@ -1093,7 +1143,7 @@ class Engine:
         model = await db.get(ModelRecord, reviewer.model_id) if reviewer.model_id else None
         provider = await db.get(Provider, reviewer.provider_id) if reviewer.provider_id else None
         if account is None or model is None or provider is None or not provider.enabled:
-            await self._set_status(db, task, "awaiting_approval",
+            await self._set_status(db, task, "failed" if gated else "awaiting_approval",
                                    "审计角色绑定不完整或平台已停用，转人工验收", error_code=None)
             await db.commit()
             return
@@ -1121,7 +1171,7 @@ class Engine:
 
         audit_round = int((task.audit_report or {}).get("round") or 0) + 1
         run = TaskRun(
-            task_id=task.id, attempt=task.retry_count + 1, phase="audit", status="running",
+            task_id=task.id, attempt=task.retry_count + 1, phase="security" if security else "audit", status="running",
             role_id=reviewer.id, account_id=account.id, model_id=model.id,
             worktree_path=wt_path, branch=task.branch, base_commit=base_commit,
         )
@@ -1184,13 +1234,13 @@ class Engine:
             else:
                 await self._emit(db, task, run.id, "audit_error", f"审计执行失败（{code}）：{msg}",
                                  {"code": code, "audit_round": audit_round}, level="warning")
-                await self._set_status(db, task, "awaiting_approval",
+                await self._set_status(db, task, "failed" if gated else "awaiting_approval",
                                        f"审计执行失败（{code}），转人工验收", error_code=None)
                 await db.commit()
             return
 
         text = str(acc.get("result_text") or "")
-        verdict = parse_audit_verdict(text)
+        verdict = parse_audit_verdict(text, strict=gated)
         run.summary = clip(text, 4000)
         run.status = "succeeded" if verdict is not None else "failed"
         if verdict is None:
@@ -1204,7 +1254,7 @@ class Engine:
                                  "model_key": model.model_key, "reviewer_role_id": reviewer.id}
             await self._emit(db, task, run.id, "audit",
                              "审计输出无法解析为 JSON，转人工验收", task.audit_report, level="warning")
-            await self._set_status(db, task, "awaiting_approval", "审计输出无法解析，等待用户验收", error_code=None)
+            await self._set_status(db, task, "failed" if gated else "awaiting_approval", "审计输出无法解析，等待用户验收", error_code=None)
             await db.commit()
             return
 
@@ -1217,6 +1267,11 @@ class Engine:
         await self._emit(db, task, run.id, "audit",
                          f"审计结论：{'通过' if verdict['verdict'] == 'pass' else '需要返工'} — {verdict['summary']}",
                          task.audit_report, level="info" if verdict["verdict"] == "pass" else "warning")
+
+        if security:
+            # A pass is local to this execution; no completion/merge path here.
+            task.audit_report = dict(task.audit_report, security_pass=verdict["verdict"] == "pass")
+            return
 
         if verdict["verdict"] == "rework":
             if task.retry_count < task.max_retries:
@@ -1236,7 +1291,8 @@ class Engine:
 
         await self._set_status(db, task, "awaiting_approval", "审计通过，等待用户验收后合并", error_code=None)
         await db.commit()
-        await self._maybe_auto_merge(db, task)
+        if not lease:
+            await self._maybe_auto_merge(db, task)
 
     async def _maybe_auto_merge(self, db: AsyncSession, task: Task) -> None:
         require = await self._setting(db, "require_merge_approval", self.settings.require_merge_approval)
@@ -1253,7 +1309,20 @@ class Engine:
     async def _cancel_adapter(self, task_id: int) -> None:
         async with self.sf() as db:
             task = await db.get(Task, task_id)
-            if task is None or not task.session_id:
+            if task is None:
+                return
+            run = await db.scalar(select(TaskRun).where(TaskRun.task_id == task_id, TaskRun.status == "running")
+                                  .order_by(TaskRun.id.desc()).limit(1))
+            if run and run.phase in ("security", "audit"):
+                account = await db.get(Account, run.account_id) if run.account_id else None
+                if account and run.session_id:
+                    try:
+                        adapter = build_adapter(await db.get(Provider, account.provider_id), account)
+                        await adapter.cancel_task(run.session_id)
+                    except Exception:
+                        pass
+                return
+            if not task.session_id:
                 return
             bundle = await self._bundle(db, task)
             if not bundle["provider"] or not bundle["account"]:
@@ -1586,6 +1655,8 @@ class Engine:
                 task.status == "failed" and task.error_code == "merge_conflict")
             if not allowed:
                 raise EngineError(f"当前状态（{task.status}）不能审批合并", "invalid_state", 409)
+            if find_violations(task.deliverables or [], task.allowed_paths or []):
+                raise EngineError("交付物超出任务允许路径", "permission_denied", 403)
             if not task.branch or not task.worktree_path:
                 raise EngineError("任务缺少分支或工作区信息，无法合并", "invalid_state", 409)
             project = await db.get(Project, task.project_id)
@@ -1597,6 +1668,15 @@ class Engine:
                 if not role or role.team_id != task.team_id or runtime.task_denial(role, task):
                     raise EngineError("执行角色已失去权限，请重新检查任务", "permission_denied", 409)
                 head = await git_ops.rev_parse(project.path, task.branch)
+                plan = await db.get(Plan, task.plan_id) if task.plan_id else None
+                if plan and plan.planner == "ceo-v2" and plan.raw.get("delegated_dot"):
+                    runs = list(await db.scalars(select(TaskRun).where(TaskRun.task_id == task.id)
+                                                 .order_by(TaskRun.id.desc()).limit(3)))
+                    if (actor == "auto" or head != (task.test_report or {}).get("reviewed_head")
+                            or [r.phase for r in runs] != ["audit", "security", "execute"]
+                            or any(r.status != "succeeded" for r in runs)
+                            or any((r.audit or {}).get("verdict") != "pass" for r in runs[:2])):
+                        raise EngineError("需对当前提交完成安全预审、独立审计和人工批准", "permission_denied", 403)
                 _, files, _ = await git_ops.run_git(
                     ["diff", "--name-only", "--no-renames", "-z", task.base_commit, head], cwd=project.path)
                 if find_violations([p for p in files.split("\0") if p], task.allowed_paths):

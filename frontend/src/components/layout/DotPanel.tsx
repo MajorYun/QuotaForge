@@ -8,7 +8,7 @@ async function manage(action: string, data = {}): Promise<State> {
   const response = await fetch('/api/desktop/dot', {
     method: 'POST', headers: { 'Content-Type':'application/json' }, body: JSON.stringify({ action, ...data }),
   })
-  if (!response.ok) throw new Error('请核对项目、团队和系统凭据管理器')
+  if (!response.ok) throw new Error((await response.json()).error || '请核对项目、团队和系统凭据管理器')
   return response.json()
 }
 
@@ -39,7 +39,7 @@ export function DotPanel() {
     setError('')
     try {
       const bindings = choices.filter(p=>selected.includes(p.id)).map(p=>[p.id,p.team_id])
-      await manage(active?'revoke':'enable',{ bindings, accounts, mode, execute, taskLimit, requestLimit, ...(active || minutes ? {minutes} : {start:new Date(start).toISOString(),end:new Date(end).toISOString()}) })
+      await manage(active?'revoke':'enable',{ bindings, accounts, mode, execute, taskLimit, requestLimit, ...(active || minutes ? {minutes} : {start:(start ? new Date(start) : new Date()).toISOString(),end:new Date(end).toISOString()}) })
       await state.refetch()
       setMode('read');setExecute(false);setMinutes(15)
       setAccounts([])
@@ -70,7 +70,7 @@ export function DotPanel() {
             {[1,5,15,30,60,1440,10080,43200,0].map((v,i)=><option key={v} value={v}>{["1 分钟","5 分钟","15 分钟","30 分钟","1 小时","1 天","1 周","1 个月（30 天）","自定义"][i]}</option>)}
           </select>
           {!minutes && <div>本机时间，最长 31 天
-            <label className="block">开始 <input type="datetime-local" step="1" value={start} onChange={e=>setStart(e.target.value)}/></label>
+            <label className="block">开始（留空立即生效） <input type="datetime-local" step="1" value={start} onChange={e=>setStart(e.target.value)}/></label>
             <label className="block">结束 <input type="datetime-local" step="1" value={end} onChange={e=>setEnd(e.target.value)}/></label></div>}
           {mode!=='read' && <label className="block"><input type="checkbox" checked={execute} onChange={e=>setExecute(e.target.checked)}/> 另行允许启动本次授权内的新单文件草稿（不含合并、发布或付费 API）</label>}
           {execute && <div>请勾选开发与审查账户。每任务预留两次 CLI 启动，可能消耗订阅额度或积分，次数不能限制金额。
@@ -78,9 +78,76 @@ export function DotPanel() {
             <label className="block">启动上限 <input type="number" min="2" max="20" value={requestLimit} onChange={e=>setRequests(Number(e.target.value))}/></label></div>}
           {mode!=='read' && <p>可取消 Dot 创建的任务。调度与纠偏还允许调整待执行任务，并可能增加运行中的模型用量。</p>}
         </div>}
+      {opened && <CeoPanel/>}
       {error && <p role="alert">{error}</p>}
       <div className="mt-5 flex justify-end gap-2"><button className="btn" onClick={()=>dialog.current?.close()}>关闭</button>
-      <button className="btn btn-primary" disabled={busy||!status||state.isError||(!active&&!selected.length)} onClick={submit}>{active?'立即撤销':'开启授权'}</button></div>
+      <button className="btn btn-primary" disabled={busy||!status||state.isError||(!active&&(!selected.length||(!minutes&&!end)))} onClick={submit}>{active?'立即撤销':'开启授权'}</button></div>
     </dialog>
   </>
+}
+
+type Grant = {active:boolean; id:string; client:string; project:number; team:number; end:number; ops:string[]}
+async function ceo(action:string, fields = {}):Promise<Grant> {
+  const res = await fetch('/api/desktop/ceo', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action,...fields})})
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || '授权失败')
+  return data
+}
+
+function CeoPanel() {
+  const grant = useQuery({queryKey:['ceo-grant'],queryFn:()=>ceo('status'),refetchInterval:5000,retry:false})
+  const projects = useQuery({queryKey:['dot-projects'],queryFn:api.projects})
+  const accounts = useQuery({queryKey:['dot-accounts'],queryFn:api.accounts})
+  const providers = useQuery({queryKey:['ceo-providers'],queryFn:api.providers})
+  const [error,setError] = useState('')
+  const [busy,setBusy] = useState(false)
+  const g = grant.data
+  async function submit(form:FormData) {
+    setBusy(true)
+    setError('')
+    try {
+      if (g?.active) await ceo('revoke')
+      else {
+        const project = projects.data?.projects.find(p=>p.id===Number(form.get('project')))
+        const ops = ['tasks','status','roles','models','usage','events','evidence','schedule']
+        if (form.has('manage')) ops.push('bind','prompt','team_create')
+        if (form.has('plan') || form.has('execute')) ops.push('draft','card','adjust','reassign','pause','stop','repair')
+        const limit = Number(form.get('limit'))
+        if (form.has('execute')) ops.push('execute')
+        await ceo('pair',{project:project?.id,team:project?.team_id,public:form.get('public'),ops,
+          pairs:form.getAll('pair').map(v=>String(v).split(':').map(Number)),minutes:Number(form.get('minutes')),
+          ...(form.has('execute') ? {taskLimit:limit,requestLimit:limit*3} : {})})
+      }
+      await grant.refetch()
+    } catch(e) {setError(String(e))} finally {setBusy(false)}
+  }
+  return <details open={!!g?.active} className="mt-3">
+    <summary>独立 CEO v2 配对 · {g?.active?'已授权':'默认关闭'}</summary>
+    <form className="space-y-2 break-all" onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget))}}>
+      {g?.active ? <>
+        <p>项目 #{g.project} · 团队 #{g.team} · 到期 {new Date(g.end*1000).toLocaleString()}</p>
+        <p>公钥指纹 {g.client}</p><p>授权编号 {g.id}</p><p>{g.ops.join(' · ')}</p>
+      </> : <>
+        <p>仅填写已核对的本机客户端 Ed25519 公钥，切勿填写私钥。可读任务、角色、脱敏证据和所选账户用量。重启失效，与 Dot 授权分别撤销。</p>
+        <input className="input w-full" name="public" required pattern="[a-f0-9]{64}" placeholder="64 位小写十六进制公钥" autoComplete="off"/>
+        <select name="project" className="btn" required defaultValue="">
+          <option value="">选择项目与团队</option>
+          {projects.data?.projects.filter(p=>p.team_id).map(p=><option key={p.id} value={p.id}>{p.name} · #{p.team_id}</option>)}
+        </select>
+        <select name="minutes" className="btn" aria-label="配对时长">{[15,60,1440,10080,43200].map(m=><option key={m} value={m}>{m} 分钟</option>)}</select>
+        <div className="max-h-32 overflow-y-auto">
+          {accounts.data?.accounts.filter(a=>!a.is_mock && a.status==='active' && !a.has_credential).map(a=>
+            providers.data?.providers.find(p=>p.id===a.provider_id)?.models.filter(m=>m.available).map(m=>
+              <label className="block" key={a.id+':'+m.id}><input type="checkbox" name="pair" value={a.id+':'+m.id}/> {a.label} · {m.model_key}</label>))}
+        </div>
+        <label className="block"><input name="manage" type="checkbox"/> 允许新建未绑定团队、修改空闲团队模型与提示词，影响今后任务</label>
+        <label className="block"><input name="plan" type="checkbox"/> 允许草稿、改派、调度和停止排队任务</label>
+        <label className="block"><input name="execute" type="checkbox"/> 另行允许规划和执行新文件任务，含返工、DeepSeek 预审、独立审计和 git diff --check。每任务最多三次 CLI 启动，可能消耗订阅额度或积分，不能合并或发布。</label>
+        <label>含返工的任务上限 <input name="limit" type="number" min="1" max="6" defaultValue="1" required/></label>
+      </>}
+      {error && <p role="alert">{error}</p>}
+      <button type="submit" className="btn" disabled={!g||busy}>{g?.active?'撤销 CEO 授权':'确认配对并授权'}</button>
+    </form>
+  </details>
 }

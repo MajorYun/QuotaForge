@@ -36,7 +36,7 @@ async def test_health_and_seed(client):
 
     r = await client.get("/api/role-templates")
     keys = {t["template_key"] for t in r.json()["templates"]}
-    assert keys == {"architect", "art_director", "developer", "qa", "reviewer", "release_engineer"}
+    assert keys == {"architect", "art_director", "developer", "qa", "reviewer", "release_engineer", "security_engineer"}
     for t in r.json()["templates"]:
         assert t["system_prompt"].strip()
 

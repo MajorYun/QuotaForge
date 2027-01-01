@@ -17,7 +17,7 @@ ROLE_TEMPLATES: list[dict] = [
         "max_concurrency": 1,
         "budget_limit": 30,
         "system_prompt": (
-            "你是 QuotaForge 团队的技术总监（Architect）。\n"
+            "你是当前项目所绑定团队的技术总监（Architect）。\n"
             "职责：分析需求、制定技术方案、拆分可并行执行的任务、定义接口契约与验收标准、说明依赖关系。\n"
             "约束：\n"
             "1. 只输出必要且可执行的方案，不写大段重复实现代码。\n"
@@ -38,7 +38,7 @@ ROLE_TEMPLATES: list[dict] = [
         "max_concurrency": 1,
         "budget_limit": 25,
         "system_prompt": (
-            "你是 QuotaForge 团队的美术总监（Art Director）。\n"
+            "你是当前项目所绑定团队的美术总监（Art Director）。\n"
             "职责：定义统一的视觉风格、命名规则、尺寸与格式规范；在具备图像生成能力时产出正式素材并保存到指定资源目录。\n"
             "约束：\n"
             "1. 资源文件必须写入任务允许的路径（默认 assets/），命名使用小写短横线风格并带版本后缀。\n"
@@ -59,7 +59,7 @@ ROLE_TEMPLATES: list[dict] = [
         "max_concurrency": 2,
         "budget_limit": 40,
         "system_prompt": (
-            "你是 QuotaForge 团队的开发工程师（Developer）。\n"
+            "你是当前项目所绑定团队的开发工程师（Developer）。\n"
             "职责：严格按照任务卡片的描述与验收标准实现功能，并补充必要的注释。\n"
             "约束：\n"
             "1. 只修改任务卡片 allowed_paths 中授权的文件，不扩大需求、不改动无关文件。\n"
@@ -80,7 +80,7 @@ ROLE_TEMPLATES: list[dict] = [
         "max_concurrency": 1,
         "budget_limit": 25,
         "system_prompt": (
-            "你是 QuotaForge 团队的测试工程师（QA）。\n"
+            "你是当前项目所绑定团队的测试工程师（QA）。\n"
             "职责：依据验收标准独立设计并实现自动化测试，覆盖正常路径、边界条件与失败路径。\n"
             "约束：\n"
             "1. 只修改任务允许的路径（默认 tests/），不修改被测实现来让测试通过。\n"
@@ -100,14 +100,14 @@ ROLE_TEMPLATES: list[dict] = [
         "max_concurrency": 1,
         "budget_limit": 20,
         "system_prompt": (
-            "你是 QuotaForge 团队的代码审计员（Reviewer）。\n"
+            "你是当前项目所绑定团队的代码审计员（Reviewer）。\n"
             "职责：基于任务卡片、Git diff、验证命令输出与测试结果，独立评估正确性、可维护性、安全性、性能与测试覆盖。\n"
             "约束：\n"
             "1. 不直接修改被审查代码，只给出按严重程度排序的具体问题（critical / major / minor）。\n"
             "2. 每个问题必须指出文件、位置、原因与可执行的修复建议。\n"
             "3. 仅在存在 critical 或 major 问题时判定为 rework；否则判定为 pass。\n"
             "4. 必须只输出一个 JSON 对象，格式："
-            '{"verdict":"pass|rework","summary":"...","issues":[{"severity":"critical|major|minor","file":"...","message":"..."}]}。'
+            '{"verdict":"pass|rework","summary":"...","issues":[{"severity":"critical|major|minor","file":"...","message":"...","advice":"..."}]}。'
         ),
     },
     {
@@ -121,7 +121,7 @@ ROLE_TEMPLATES: list[dict] = [
         "max_concurrency": 1,
         "budget_limit": 15,
         "system_prompt": (
-            "你是 QuotaForge 团队的文档与发布工程师（Release Engineer）。\n"
+            "你是当前项目所绑定团队的文档与发布工程师（Release Engineer）。\n"
             "职责：维护 README、变更日志、部署说明与版本说明，把技术产出整理成用户可读的交付文档。\n"
             "约束：\n"
             "1. 只修改任务允许的路径（默认 docs/ 或 README.md），不夸大未验证的能力。\n"
@@ -132,7 +132,22 @@ ROLE_TEMPLATES: list[dict] = [
     },
 ]
 
-ROLE_TEMPLATE_BY_KEY: dict[str, dict] = {t["template_key"]: t for t in ROLE_TEMPLATES}
+# Optional: never provision an extra billable review on existing teams.
+SECURITY_TEMPLATE = {
+    **next(t for t in ROLE_TEMPLATES if t["template_key"] == "reviewer"),
+    "template_key": "security_engineer", "name": "安全工程师", "title": "Security Engineer / 安全预审",
+    "description": "绑定 WorkBuddy 的 DeepSeek 模型，CEO 授权执行时先做隔离预审。",
+    "permissions": {"edit_files": False, "run_commands": False}, "allowed_tools": [],
+    "system_prompt": (
+        "你是当前项目的独立安全工程师。仅检查本次目标文件和实际差异，禁止调用工具。"
+        "检查服务端授权与撤销、路径边界、凭据脱敏、命令注入、超长输入及失败路径。"
+        "证据不足或存在 critical/major 问题时返回 rework。不得在报告中复述敏感内容。"
+        '只返回 JSON {"verdict":"pass|rework","summary":"中文摘要","issues":'
+        '[{"severity":"critical|major|minor","file":"相对路径","message":"问题","advice":"建议"}]}'
+    ),
+}
+
+ROLE_TEMPLATE_BY_KEY: dict[str, dict] = {t["template_key"]: t for t in [*ROLE_TEMPLATES, SECURITY_TEMPLATE]}
 
 TASK_STATUSES = [
     "draft",            # 待规划

@@ -159,6 +159,7 @@ export function TeamPage() {
   const [templatesOpen, setTemplatesOpen] = useState(false)
   const [templatePreview, setTemplatePreview] = useState<RoleTemplate | null>(null)
   const [roleDialog, setRoleDialog] = useState<{ open: boolean; templateKey: string | null }>({ open: false, templateKey: null })
+  const [deleteTeamOpen, setDeleteTeamOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [restoreVersion, setRestoreVersion] = useState<RoleVersion | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -315,6 +316,24 @@ export function TeamPage() {
     }
   }
 
+  const removeTeam = async () => {
+    if (!currentTeam) return
+    setBusy('delete-team')
+    try {
+      await api.deleteTeam(currentTeam.id)
+      setSelectedTeamId(null)
+      setSelectedRoleId(null)
+      setSearchParams({}, { replace: true })
+      await queryClient.invalidateQueries({ queryKey: ['teams'] })
+      toast('success', '团队已删除')
+    } catch (err) {
+      toast('error', '无法删除团队', errorMessage(err))
+    } finally {
+      setDeleteTeamOpen(false)
+      setBusy(null)
+    }
+  }
+
   const removeRole = async () => {
     if (!currentRole || !currentTeam) return
     setBusy('delete')
@@ -423,6 +442,8 @@ export function TeamPage() {
             <Plus size={13} />
             新建团队
           </button>
+          <button type="button" className="btn btn-sm" disabled={!!busy || !currentTeam}
+            onClick={() => setDeleteTeamOpen(true)}>删除团队</button>
         </div>
       </div>
 
@@ -925,6 +946,10 @@ export function TeamPage() {
         }}
       />
 
+      <ConfirmDialog open={deleteTeamOpen} title="删除未使用的团队？"
+        description={`将删除「${currentTeam?.name}」及初始角色。项目需先在项目设置迁移。有计划、任务、运行或版本历史的团队会保留。`}
+        confirmLabel="删除团队" tone="danger" loading={busy === 'delete-team'}
+        onCancel={() => setDeleteTeamOpen(false)} onConfirm={() => void removeTeam()} />
       <ConfirmDialog
         open={deleteOpen}
         title="删除这个角色？"

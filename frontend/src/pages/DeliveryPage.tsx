@@ -185,7 +185,7 @@ export function DeliveryPage() {
                             <td><TaskStatusBadge status={t.status} /></td>
                             <td>
                               {passed === true ? (
-                                <span className="flex items-center gap-1 text-[11.5px] text-success"><CheckCircle2 size={12} />验证通过</span>
+                                <span className="flex items-center gap-1 text-[11.5px] text-success"><CheckCircle2 size={12} />{t.test_report?.verification_kind === 'diff_check' ? '差异检查通过，未跑功能测试' : t.test_report?.verified_real_commands ? '命令通过' : '交付检查通过，未跑命令'}</span>
                               ) : passed === false ? (
                                 <span className="flex items-center gap-1 text-[11.5px] text-danger"><XCircle size={12} />验证未通过</span>
                               ) : (
@@ -281,7 +281,7 @@ function ApprovalCard({
         <div className="rounded-[6px] border border-border bg-bg px-2.5 py-2">
           <div className="text-[10.5px] text-text-faint">验证结果</div>
           <div className={clsx('mt-0.5 text-[12px]', report?.passed === true ? 'text-success' : report?.passed === false ? 'text-danger' : 'text-text-muted')}>
-            {report?.passed === true ? '全部通过' : report?.passed === false ? '存在失败' : '尚未验证'}
+            {report?.passed === true ? (report.verification_kind === 'diff_check' ? '差异检查通过，未跑功能测试' : report.verified_real_commands ? '命令通过' : '交付检查通过，未跑命令') : report?.passed === false ? '存在失败' : '尚未验证'}
             {report?.verified_real_commands && <span className="ml-1 text-[10px] text-text-faint">· 真实命令回执</span>}
           </div>
         </div>

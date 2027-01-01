@@ -157,10 +157,20 @@ def deliverables_satisfied(worktree: str, deliverables: list[str], changed: list
         except ValueError:
             missing.append(d)
             continue
+        from ..providers.workspace_tools import safe_path
         target = root / rel
-        if raw.endswith("/"):
+        try:
+            current = root
+            safe_path(current)
+            for component in rel.split("/"):
+                current = current / component
+                safe_path(current)
+        except OSError:
+            missing.append(d)
+            continue
+        if raw.endswith("/") or target.is_dir():
             if not target.is_dir() or not any(p.is_file() for p in target.rglob("*")):
                 missing.append(d)
-        elif not target.exists():
+        elif not target.is_file():
             missing.append(d)
     return (len(missing) == 0), missing

@@ -129,7 +129,7 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
               <span className="w-24 shrink-0">{t.name}</span>
               <select aria-label={t.name + '模型'} className="select min-w-0 flex-1" value={choices[t.template_key] ?? ''}
                 onChange={e => setChoices({ ...choices, [t.template_key]: e.target.value })}>
-                <option value="">{accountId ? '沿用默认账号自动匹配' : '未绑定'}</option>
+                <option value="">{t.template_key === 'security_engineer' ? '可选，选择 DeepSeek 后添加' : accountId ? '沿用默认账号自动匹配' : '未绑定'}</option>
                 <option value="none">保持未绑定</option>
                 {options.map(o => <option key={o.id} value={o.id} disabled={o.disabled}>{o.label}{o.disabled && ' · 不可用'}</option>)}
               </select>

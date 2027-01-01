@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -69,6 +70,30 @@ from ._codex_core import codex_available, codex_binary, codex_env, get_host
 
 ALLOWED_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_REASONING = {"low", "medium", "high"}
+
+
+async def supports_ephemeral(binary: str) -> bool:
+    """Probe the installed app-server schema without a login, user profile or prompt."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="qf-schema-") as folder:
+            out = Path(folder) / "schema"
+            out.mkdir()
+            proc = await spawn_cli([binary, "app-server", "generate-json-schema", "--out", str(out)],
+                                   cwd=folder, env=scrubbed_env({"CODEX_HOME": folder}))
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=8)
+            finally:
+                if proc.returncode is None:
+                    await kill_process_tree(proc)
+            if proc.returncode:
+                return False
+            for schema in (out / "v2/ThreadStartParams.json", out / "ThreadStartParams.json"):
+                if schema.is_file() and schema.stat().st_size <= 1024 * 1024:
+                    props = json.loads(schema.read_text("utf8"))["properties"]
+                    return props["ephemeral"]["type"] in ("boolean", ["boolean", "null"], ["null", "boolean"])
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return False
 
 
 class CodexAdapter(ProviderAdapter):
@@ -377,6 +402,12 @@ class CodexAdapter(ProviderAdapter):
                 params["config"] = self._mcp_overrides(req)
                 if mcp_names:
                     yield ProviderEvent("log", f"已向 Codex 注入 MCP 服务器：{', '.join(mcp_names)}")
+                if req.mode in ("audit", "review") and not resume and not req.session_id:
+                    if await supports_ephemeral(self._binary()):
+                        params["ephemeral"] = True
+                        yield ProviderEvent("log", "Codex 单次审计使用临时线程，证据与用量仍记录在项目中")
+                    else:
+                        yield ProviderEvent("log", "无法确认 Codex 支持临时线程，本次审计可能出现在会话列表")
                 started = await stream.request("thread/start", params, timeout=40) or {}
                 thread_id = str((started.get("thread") or {}).get("id") or "")
                 if not thread_id:
@@ -513,7 +544,9 @@ class CodexAdapter(ProviderAdapter):
                         6,
                     )
                 yield ProviderEvent("usage", "Codex 返回 token 用量", data={
-                    "tokens_in": t_in, "tokens_out": t_out, "cached_input_tokens": cached,
+                    "tokens_in": t_in, "tokens_out": t_out, "cached_input_tokens": cached if "cachedInputTokens" in breakdown else None,
+                    "context_window": token_usage.get("modelContextWindow"),
+                    "thread_total": (token_usage.get("total") or {}).get("totalTokens"),
                     "credits": 0.0, "cost_usd": cost, "unit": "usd" if cost is not None else "tokens",
                     "source": "provider_reported", "is_estimated": False,
                     "note": "订阅额度以 ChatGPT 账户窗口为准，这里记录 token 用量" if not is_api

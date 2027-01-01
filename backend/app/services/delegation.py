@@ -15,6 +15,10 @@ from ..utils import utcnow
 from . import git_ops, runtime
 
 
+class GrantError(ValueError):
+    """Only fixed owner-facing diagnostics, never include provider config or prompts."""
+
+
 def window(data, now):
     if data["mode"] not in ("read", "write", "control"):
         raise ValueError
@@ -32,8 +36,12 @@ def window(data, now):
         if type(minutes) is not int or not 1 <= minutes <= 31*1440:
             raise ValueError
         start, end = now, now + 60*minutes
-    if not (now-60 <= start < end <= now+62*86400 and now < end and end-start <= 31*86400):
-        raise ValueError
+    if start < now - 60:
+        raise GrantError("开始时间已过去超过一分钟，请留空以立即开始")
+    if end <= max(start, now):
+        raise GrantError("结束时间须晚于当前时间和开始时间")
+    if end > now+62*86400 or end-start > 31*86400:
+        raise GrantError("授权最长 31 天，结束时间须在未来 62 天内")
     return start, end
 
 
@@ -51,19 +59,26 @@ def role_stamp(r):
 
 
 def identity(p, a, m):
-    if (not p or not a or not m or not p.enabled or p.is_mock or a.credential_ref or
-            (p.kind, a.auth_mode) not in {("workbuddy","cli_login"), ("codex","chatgpt_login")} or
-            a.status != "active" or not m.available or a.provider_id != p.id or m.provider_id != p.id or
-            any(k not in {"timeout_seconds","permission_mode","effort","reasoning_level","sandbox_mode"}
-                for k in (p.config or {})) or set(a.config or {}) - {"_quota_alert"} or
-            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}", m.model_key)):
-        raise PermissionError
+    if not p or not a or not m or a.provider_id != p.id or m.provider_id != p.id:
+        raise GrantError("角色缺少账号或模型，或两者平台不一致")
+    if not p.enabled or p.is_mock or a.status != "active" or not m.available:
+        raise GrantError("执行要求启用的真实平台、活跃账号和可用模型")
+    if a.credential_ref or (p.kind, a.auth_mode) not in {("workbuddy","cli_login"), ("codex","chatgpt_login")}:
+        raise GrantError("执行只接受 WorkBuddy CLI 或 Codex ChatGPT 登录，不接受密钥账号")
+    if set(p.config or {}) - {"timeout_seconds","permission_mode","effort","reasoning_level","sandbox_mode"}:
+        raise GrantError("平台包含执行白名单之外的配置，未授权启动")
+    if set(a.config or {}) - {"_quota_alert"}:
+        raise GrantError("账号包含执行白名单之外的配置，未授权启动")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}", m.model_key):
+        raise GrantError("模型标识格式不在执行白名单中")
     return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, m.id, m.model_key)
 
 
 class Lease:
     def __init__(self, data, valid):
         self.valid = valid
+        self.ceo = False
+        self.kinds = ("developer", "reviewer")
         self.tasks = data["taskLimit"]
         self.calls = data["requestLimit"]
         if (data["mode"] == "read" or type(self.tasks) is not int or type(self.calls) is not int
@@ -74,33 +89,42 @@ class Lease:
 
     async def bind(self, db, teams, accounts):
         for r in await db.scalars(select(Role).where(Role.team_id.in_(teams))):
-            if r.template_key not in ("developer","reviewer") or r.account_id not in accounts:
+            if r.template_key not in self.kinds or r.account_id not in accounts:
                 continue
             p = await db.get(Provider, r.provider_id)
             if not p or (r.template_key == "developer" and p.kind != "workbuddy"):
                 continue
             a = await db.get(Account, r.account_id)
             m = await db.get(ModelRecord, r.model_id) if r.model_id else None
-            self.roles[r.id] = (role_stamp(r), identity(p,a,m))
+            try:
+                stamp = identity(p, a, m)
+            except GrantError as exc:
+                raise GrantError(f"{r.template_key}：{exc}") from None
+            if self.ceo:
+                if (a.id, m.id) not in self.pairs or self.pairs[a.id, m.id] != (stamp, m.discovered_at):
+                    raise GrantError("执行角色没有匹配的授权账号和模型")
+                if r.template_key == "security_engineer" and (p.kind != "workbuddy" or "deepseek" not in m.model_key.lower()):
+                    raise GrantError("安全工程师需要 WorkBuddy 的 DeepSeek 模型")
+            self.roles[r.id] = (role_stamp(r), stamp)
         for tid in teams:
-            for k in ("developer","reviewer"):
+            for k in self.kinds:
                 ids = list(await db.scalars(select(Role.id).where(Role.team_id == tid, Role.template_key == k)))
                 if len(ids) != 1 or ids[0] not in self.roles:
-                    raise PermissionError
+                    raise GrantError(f"{k} 需要唯一角色和已勾选的账号，开发须绑定 WorkBuddy")
 
     async def verify(self, db, task, project, engine):
         require(self.valid() and project.status == "active" and project.team_id == task.team_id)
-        require(task.allowed_paths == task.deliverables and len(task.allowed_paths) == 1
+        require(task.allowed_paths == task.deliverables and 1 <= len(task.allowed_paths) <= (8 if self.ceo else 1)
                 and not (task.verify_commands or task.retry_count or task.max_retries or task.depends_on))
-        path = task.allowed_paths[0]
         from ..dot_views import safe_name
-        require(safe_name(path) and re.fullmatch(r"(src|docs|tests)/[a-zA-Z][a-zA-Z0-9_-]*\.(py|md|txt|ts|css)",path))
+        for path in task.allowed_paths:
+            require(safe_name(path) and re.fullmatch(r"(src|docs|tests)/[a-zA-Z][a-zA-Z0-9_-]*\.(py|md|txt|ts|css)",path))
         root = Path(project.path)
         for directory in (root, root/".git", root/".quotaforge", root/".quotaforge"/"worktrees",
                           root/".quotaforge"/"worktrees"/f"task-{task.id}"):
             safe_path(directory)
         require(root.is_absolute() and root.resolve() == root and (root/".git").is_dir())
-        for kind in ("developer","reviewer"):
+        for kind in self.kinds:
             r = (await db.scalars(select(Role).where(Role.team_id == task.team_id, Role.template_key == kind))).one()
             require(r.id in self.roles and role_stamp(r) == self.roles[r.id][0])
             if kind == "developer":
@@ -119,28 +143,32 @@ class Lease:
         pid, version = int(args[2]), args[3]
         require(self.valid() and task.plan_id == pid and task.id in self.drafts)
         plan = await db.get(Plan,pid)
-        require(plan and plan.planner == "dot" and (plan.project_id,plan.team_id)==(project.id,task.team_id))
+        require(plan and plan.planner == ("ceo-v2" if self.ceo else "dot") and (plan.project_id,plan.team_id)==(project.id,task.team_id))
         if task.id in self.started:
             require(version == self.started[task.id])
             return dict(task=task.id, plan=pid, state=task.status, duplicate=True)
-        require(plan.status == task.status == "draft" and self.tasks > 0 and self.calls >= 2
+        require(plan.status == task.status == "draft" and self.tasks > 0 and self.calls >= len(self.kinds)
                 and not (task.started_at or task.branch or task.worktree_path or task.session_id or task.base_commit))
         state = await schedule(db,engine,task,"schedule",args)
         require(len(state["nodes"]) == 1 and version == state["version"])
         require(not await db.scalar(select(TaskRun.id).where(TaskRun.task_id == task.id)))
         await self.verify(db,task,project,engine)
         head = await git_ops.rev_parse(project.path,project.base_branch)
-        require(self.valid() and not (Path(project.path)/task.deliverables[0]).exists())
-        plan.raw = {"delegated_dot": True}
+        require(self.valid() and all(not (Path(project.path)/p).exists() for p in task.deliverables))
+        plan.raw = {**(plan.raw or {}), "delegated_dot": True}
+        if self.ceo:
+            plan.raw["role_versions"] = [
+                dict(role=r.id, version=r.version, model=r.model_id, account=r.account_id)
+                for r in await db.scalars(select(Role).where(Role.id.in_(list(self.roles))))]
         plan.status, plan.confirmed_at = "confirmed", utcnow()
         task.base_commit, task.status, task.status_detail = head, "pending", "Dot delegated execution"
-        db.add(Approval(task_id=task.id, action="plan_confirm", actor="delegated_dot", note=version))
+        db.add(Approval(task_id=task.id, action="plan_confirm", actor="delegated_ceo" if self.ceo else "delegated_dot", note=version))
         await db.flush()
         require(self.valid())
         await db.commit()
         self.started[task.id] = version
         self.tasks -= 1
-        self.calls -= 2
+        self.calls -= len(self.kinds)
         engine.bus.publish("plan_update", {"plan_id":pid, "project_id":project.id})
         engine.notify()
         return dict(task=task.id, plan=pid, state="pending", duplicate=False)
@@ -161,9 +189,9 @@ async def check(db, engine, t, project):
     if not t.plan_id:
         return None
     plan = await db.get(Plan,t.plan_id)
-    if not plan or plan.planner != "dot" or not (plan.raw or {}).get("delegated_dot"):
+    if not plan or plan.planner not in ("dot", "ceo-v2") or not (plan.raw or {}).get("delegated_dot"):
         return None
-    lease = getattr(engine, "dot_lease", None)
+    lease = getattr(engine, "ceo_lease" if plan.planner == "ceo-v2" else "dot_lease", None)
     require(lease and t.id in lease.started and plan.status == "confirmed")
     await lease.verify(db,t,project,engine)
     return lease
@@ -178,7 +206,7 @@ async def restricted(engine, adapter, request, lease, output):
             require(task and task.status == ("running" if request.mode=="execute" else "auditing"))
             require(await check(db,engine,task,project) is lease)
     await live()
-    phase = (request.task_id, request.mode)
+    phase = (request.task_id, request.mode, request.template_key)
     require(phase not in lease.used)
     lease.used.add(phase)
     with tempfile.TemporaryDirectory(prefix="qf-delegated-") as cwd:
@@ -187,9 +215,10 @@ async def restricted(engine, adapter, request, lease, output):
                       project_path=cwd, session_id=None, account_label="", context=dict(request.context))
         if req.mode == "execute":
             ws = Workspace(request)
-            path = request.deliverables[0]
-            require(not (ws.root/path).exists())
-            req.description += " Return ONLY the complete new file as plain text. No tools or Markdown fences."
+            require(all(not (ws.root/p).exists() for p in request.deliverables))
+            req.description += (" Return ONLY one JSON object mapping each listed deliverable path to its complete text. No tools or fences."
+                                if len(request.deliverables) > 1 else
+                                " Return ONLY the complete new file as plain text. No tools or Markdown fences.")
         require(lease.valid())
         async for event in adapter.start_task(req):
             require(lease.valid())
@@ -197,8 +226,15 @@ async def restricted(engine, adapter, request, lease, output):
         await live()
         if req.mode == "execute" and not output.get("error"):
             body = output.get("result_text","")
-            require(body.strip() and not body.lstrip().startswith("```") and not (ws.root/path).exists())
-            if path.endswith(".py"):
-                compile(body,path,"exec",dont_inherit=True)
-            require(lease.valid())
-            ws.call("write_file", {"path":path,"content":body})
+            require(isinstance(body, str) and 0 < len(body) <= 131072)
+            paths = request.deliverables
+            files = json.loads(body) if len(paths) > 1 else {paths[0]: body}
+            require(isinstance(files, dict) and set(files) == set(paths))
+            for path, content in files.items():
+                require(isinstance(content, str) and content.strip() and not content.lstrip().startswith("```"))
+                require(not (ws.root/path).exists())
+                if path.endswith(".py"):
+                    compile(content, path, "exec", dont_inherit=True)
+            for path, content in files.items():
+                require(lease.valid() and not (ws.root/path).exists())
+                ws.call("write_file", {"path": path, "content": content})

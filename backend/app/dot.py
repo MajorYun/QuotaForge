@@ -56,7 +56,7 @@ def account_scope(ids):
         engine.dispose()
 
 
-async def dispatch(db, engine, grants, write, op, args, accounts, shares):
+async def dispatch(db, engine, grants, write, op, args, accounts, shares, *, details=False):
     from .dot_views import task_view, team_view, safe_name
     from sqlalchemy import select
     from .api.projects import add_plan_task
@@ -102,7 +102,7 @@ async def dispatch(db, engine, grants, write, op, args, accounts, shares):
                 return await mailbox(db, task, op, args)
             return await schedule(db, engine, task, op, args)
         if op in DETAIL:
-            return await task_view(db, task, project, op, args, accounts, shares)
+            return await task_view(db, task, project, op, args, accounts, shares, details=details)
         if op == "status":
             return dict(task=task.id, status=task.status, plan=task.plan_id,
                         started=bool(task.started_at), finished=bool(task.finished_at),
@@ -180,6 +180,9 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
             vault.delete_password(SERVICE, str(port))
 
     if desktop:
+        from . import ceo
+        ceo.install(app, port, log)
+
         @app.post("/api/desktop/dot", include_in_schema=False)
         async def manage(request: Request):
             data = await request.json()
@@ -187,7 +190,7 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                 return await manage_locked(data)
 
         async def manage_locked(data):
-            from .services.delegation import window, stamp, Lease
+            from .services.delegation import window, stamp, Lease, GrantError
             nonlocal starts, ends, lease
             nonlocal key, deadline, grants, accounts, control, write, timer
             try:
@@ -239,6 +242,8 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                         "seconds": max(0,int(deadline-time.monotonic())) if active else 0,
                         "projects": sorted(grants) if active else [], "accounts": sorted(accounts or {}) if active else [],
                         "mode": "control" if control else "write" if write else "read"}
+            except GrantError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
             except (Exception, SystemExit):
                 return JSONResponse({"error":"invalid scope or unavailable vault"}, status_code=400)
 
@@ -327,6 +332,8 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                         from .services.delegation import fingerprint
                         t = await db.get(Task, result["task"])
                         lease.drafts[t.id] = fingerprint(await db.get(Project,t.project_id),t)
+            if op != "revoke" and (session_key != key or not current()):
+                raise PermissionError
             code = 200
             return JSONResponse(result)
         except Exception as exc:

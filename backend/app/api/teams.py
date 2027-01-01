@@ -4,15 +4,15 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..events import bus
-from ..models import Account, ModelRecord, Provider, Role, RoleVersion, Task, Team
+from ..models import Account, ModelRecord, Provider, Role, RoleVersion, Task, Team, Project, Plan, TaskRun, UsageRecord
 from ..schemas import RoleBindingIn, RoleCopy, RoleCreate, RoleUpdate, TeamCreate, TeamUpdate
 from ..serializers import role_to_dict, team_to_dict
-from ..services.prompts import ROLE_TEMPLATES, ROLE_TEMPLATE_BY_KEY, TASK_STATUSES
+from ..services.prompts import ROLE_TEMPLATES, ROLE_TEMPLATE_BY_KEY, TASK_STATUSES, SECURITY_TEMPLATE
 from .deps import get_db
 
 router = APIRouter(prefix="/api", tags=["teams"])
@@ -106,7 +106,7 @@ async def _resolve_binding_input(db: AsyncSession, template_key: str, b: RoleBin
 
 @router.get("/role-templates")
 async def role_templates():
-    return {"templates": ROLE_TEMPLATES}
+    return {"templates": [*ROLE_TEMPLATES, SECURITY_TEMPLATE]}
 
 
 @router.get("/teams")
@@ -132,7 +132,10 @@ async def create_team(payload: TeamCreate, db: AsyncSession = Depends(get_db)):
             select(ModelRecord).where(ModelRecord.provider_id == default_account.provider_id))).scalars().all())
 
     binding_overrides = {b.template_key: b for b in payload.bindings}
-    for tpl in ROLE_TEMPLATES:
+    templates = list(ROLE_TEMPLATES)
+    if "security_engineer" in binding_overrides:
+        templates.append(SECURITY_TEMPLATE)
+    for tpl in templates:
         key = tpl["template_key"]
         binding = (None, None, None)
         if key in binding_overrides:
@@ -181,13 +184,25 @@ async def update_team(team_id: int, payload: TeamUpdate, db: AsyncSession = Depe
 
 @router.delete("/teams/{team_id}")
 async def delete_team(team_id: int, db: AsyncSession = Depends(get_db)):
+    # SQLite: serialize reference checks and deletion with project/task creation.
+    await db.execute(text("BEGIN IMMEDIATE"))
     team = await db.get(Team, team_id)
     if team is None:
         raise HTTPException(status_code=404, detail="团队不存在")
-    active = await db.scalar(select(func.count(Task.id)).where(
-        Task.team_id == team_id, Task.status.in_(["running", "auditing", "pending", "rework", "awaiting_approval"])))
-    if active:
-        raise HTTPException(status_code=409, detail="团队仍有未结束的任务，无法删除")
+    role_ids = select(Role.id).where(Role.team_id == team_id)
+    if await db.scalar(select(Project.id).where(Project.team_id == team_id)):
+        raise HTTPException(409, "仍有项目绑定此团队，请先在项目设置中迁移到其他团队。不会自动解绑。")
+    for model, condition in (
+        (Plan, Plan.team_id == team_id),
+        (Task, (Task.team_id == team_id) | Task.role_id.in_(role_ids)),
+        (TaskRun, TaskRun.role_id.in_(role_ids)),
+        (UsageRecord, UsageRecord.role_id.in_(role_ids)),
+        (RoleVersion, RoleVersion.role_id.in_(role_ids) & (RoleVersion.version > 1)),
+    ):
+        if await db.scalar(select(model.id).where(condition).limit(1)):
+            raise HTTPException(409, "存在计划、任务、运行、用量或角色版本历史，请保留旧团队，为新工作另建团队。")
+    await db.execute(delete(RoleVersion).where(RoleVersion.role_id.in_(role_ids)))
+    await db.execute(delete(Role).where(Role.team_id == team_id))
     await db.delete(team)
     await db.commit()
     bus.publish("team_update", {"team_id": team_id, "deleted": True})

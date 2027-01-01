@@ -126,6 +126,8 @@ class TaskRequest:
         lines.append(f"- 当前尝试：第 {self.attempt} 次（最多重试 {self.max_retries} 次）")
         lines.append(f"- 推理等级：{self.reasoning_level}；模型：{self.model_key}")
         lines.append(f"- 可用工具：{', '.join(self.role_allowed_tools) or '（未声明）'}")
+        if self.mode == "execute":
+            lines.append("从目标文件和验证命令开始。按需读取直接依赖，避免扫描全仓、重复读取或无变化重试。仅报告实际执行的验证及未验证项。")
         if self.context.get("feedback"):
             lines.append("- 上一轮反馈（必须处理）：")
             for item in self.context["feedback"]:
