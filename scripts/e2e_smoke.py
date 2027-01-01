@@ -79,6 +79,9 @@ async def run(port: int, keep: bool) -> None:
         "QF_SECRET_BACKEND": "vault",
         "QF_MOCK_STEP_DELAY": "0.02",
         "QF_MAX_PARALLEL": "2",
+        # Test-only: isolated temp data dir needs the simulated provider; live tools stay off.
+        "QF_ALLOW_MOCK": "1",
+        "QF_LIVE_TOOLS": "0",
         "PYTHONPATH": str(BACKEND),
     })
     base = f"http://127.0.0.1:{port}"
