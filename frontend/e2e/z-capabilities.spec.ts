@@ -40,11 +40,17 @@ async function ensureTeam(request: APIRequestContext): Promise<void> {
     state.teamId = teams[0].id
     return
   }
-  const accounts = (await (await request.get(`${API}/api/accounts`)).json()).accounts as Array<{ id: number; is_mock?: boolean }>
+  const accounts = (await (await request.get(`${API}/api/accounts`)).json()).accounts as Array<{ id: number; provider_id: number; is_mock?: boolean }>
   const mock = accounts.find((a) => a.is_mock) ?? accounts[0]
   if (!mock) throw new Error('e2e backend has no account; cannot create a team for the expert flow')
+  // B2: team creation requires explicit per-role bindings (no implicit account-wide model selection).
+  const bindings = ['architect', 'art_director', 'developer', 'qa', 'reviewer', 'release_engineer'].map((template_key) => ({
+    template_key,
+    provider_id: mock.provider_id,
+    account_id: mock.id,
+  }))
   const res = await request.post(`${API}/api/teams`, {
-    data: { name: `E2E 能力中心团队 ${stamp}`, description: 'capabilities e2e', account_id: mock.id, bindings: [] },
+    data: { name: `E2E 能力中心团队 ${stamp}`, description: 'capabilities e2e', bindings },
   })
   expect(res.status(), await res.text()).toBe(201)
   const team = (await res.json()) as { id: number }

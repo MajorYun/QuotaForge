@@ -119,8 +119,13 @@ async def run(port: int, keep: bool) -> None:
             r = await client.patch(f"{base}/api/providers/{mock['id']}", json={"config": {"step_delay": 0.04}})
             assert r.status_code == 200
 
+            # P0-05: team creation requires explicit role bindings (provider + account); the
+            # team API still chooses the model per template.
+            role_keys = ["architect", "art_director", "developer", "qa", "reviewer", "release_engineer"]
+            bindings = [{"template_key": key, "provider_id": mock["id"], "account_id": mock_account["id"]}
+                        for key in role_keys]
             r = await client.post(f"{base}/api/teams", json={
-                "name": "E2E 验收团队", "description": "真实服务验收", "account_id": mock_account["id"]})
+                "name": "E2E 验收团队", "description": "真实服务验收", "bindings": bindings})
             assert r.status_code == 201, r.text
             team = r.json()
             assert len(team["roles"]) == 6 and all(x["bound"] for x in team["roles"])

@@ -52,6 +52,9 @@ export default defineConfig({
         QF_SECRET_BACKEND: 'vault',
         QF_MOCK_STEP_DELAY: '0.01',
         QF_MAX_PARALLEL: '2',
+        // Test-only simulation for the isolated e2e backend; production builds stay allow_mock=false.
+        QF_ALLOW_MOCK: '1',
+        QF_LIVE_TOOLS: '0',
       },
     },
     {
