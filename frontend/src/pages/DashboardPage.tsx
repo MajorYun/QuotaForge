@@ -42,7 +42,16 @@ function SetupPanel() {
     if (!mock) return
     setCreating(true)
     try {
-      await api.createTeam({ name: '默认交付组', description: '由模拟账号驱动的初始团队，可离线体验完整交付流程。', account_id: mock.id, bindings: [] })
+      const roleKeys = ['architect', 'art_director', 'developer', 'qa', 'reviewer', 'release_engineer']
+      await api.createTeam({
+        name: '默认交付组',
+        description: '由模拟账号驱动的初始团队，可离线体验完整交付流程。',
+        bindings: roleKeys.map((template_key) => ({
+          template_key,
+          provider_id: mock.provider_id,
+          account_id: mock.id,
+        })),
+      })
       await queryClient.invalidateQueries({ queryKey: ['teams'] })
       await queryClient.invalidateQueries({ queryKey: ['dashboard'] })
       toast('success', '团队已创建', '六个内置角色已绑定到模拟账号，可在「AI 团队」里继续调整。')

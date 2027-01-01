@@ -27,7 +27,6 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
 
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
-  const [accountId, setAccountId] = useState<number | ''>('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -36,8 +35,6 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
     setChoices({})
     setName('')
     setDescription('')
-    const preferred = accounts.find(a => !a.is_mock && a.status === 'active') ?? accounts.find(a => a.is_mock)
-    setAccountId(preferred?.id ?? '')
     setSaving(false)
     setError(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -54,7 +51,6 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
       const created = await api.createTeam({
         name: name.trim(),
         description: description.trim(),
-        account_id: accountId || null,
         bindings: Object.entries(choices).filter(([, value]) => value).map(([template_key, value]) => {
           if (value === 'none') return { template_key }
           const selected = options.find(o => o.id === value)
@@ -108,20 +104,6 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
           </label>
           <textarea id="team-desc" className="textarea" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="这个团队主要负责什么类型的交付？" />
         </div>
-        <div>
-          <label className="label" htmlFor="team-account">
-            默认绑定账号
-          </label>
-          <select id="team-account" className="select" value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}>
-            <option value="">暂不绑定（角色保持未绑定，执行前需手动配置）</option>
-            {accounts.map((acc) => (
-              <option key={acc.id} value={acc.id}>
-                {acc.label} · {acc.provider_name} · {acc.is_mock ? '模拟（不访问真实服务）' : acc.status}
-              </option>
-            ))}
-          </select>
-          <p className="hint">绑定后，后端会按角色能力为每个模板挑选同平台下最合适的可用模型。模拟账号适合离线验证完整流程。</p>
-        </div>
         <div className="rounded-[6px] border border-border bg-bg px-3 py-2.5">
           <div className="eyebrow mb-2">逐角色绑定 · 同一团队可混用多个平台</div>
           {templates.map(t => (
@@ -129,13 +111,13 @@ export function TeamDialog({ open, onClose }: { open: boolean; onClose: () => vo
               <span className="w-24 shrink-0">{t.name}</span>
               <select aria-label={t.name + '模型'} className="select min-w-0 flex-1" value={choices[t.template_key] ?? ''}
                 onChange={e => setChoices({ ...choices, [t.template_key]: e.target.value })}>
-                <option value="">{t.template_key === 'security_engineer' ? '可选，选择 DeepSeek 后添加' : accountId ? '沿用默认账号自动匹配' : '未绑定'}</option>
+                <option value="">{t.template_key === 'security_engineer' ? '可选，选择 DeepSeek 后添加' : '未绑定（创建后可在角色配置中绑定）'}</option>
                 <option value="none">保持未绑定</option>
                 {options.map(o => <option key={o.id} value={o.id} disabled={o.disabled}>{o.label}{o.disabled && ' · 不可用'}</option>)}
               </select>
             </label>
           ))}
-          <p className="hint">CLI 列表仅表示本机支持，具体权限以账号为准。没有模型时请先到平台与账号刷新。</p>
+          <p className="hint">团队创建不再按账号自动匹配模型：此处显式选择才会绑定，其余角色保持未绑定，可在创建后的角色配置中逐个指定。没有模型时请先到平台与账号刷新。</p>
         </div>
       </div>
     </Modal>
