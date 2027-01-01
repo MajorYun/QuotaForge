@@ -317,6 +317,20 @@ class Engine:
     async def _set_status(self, db: AsyncSession, task: Task, status: str, detail: str = "",
                           error_code: str | None = None, message: str | None = None) -> None:
         previous = task.status
+        # Terminal states can never be rewritten by a late runner or duplicate event.
+        if previous in ("cancelled", "done") and status != previous:
+            return
+        if status not in ("cancelled", "done"):
+            # Re-read committed state in a separate session: another control request
+            # may have cancelled the task while this runner held a stale ORM row.
+            try:
+                async with self.sf() as fresh:
+                    committed = await fresh.scalar(select(Task.status).where(Task.id == task.id))
+                if committed in ("cancelled", "done"):
+                    task.status = committed
+                    return
+            except Exception:
+                pass
         task.status = status
         task.status_detail = detail
         task.error_code = error_code

@@ -177,3 +177,35 @@ async def budget_overrun(task_id: int, payload: OverrunBody, db: AsyncSession = 
     task = await engine.approve_overrun(task_id, approved=payload.approved, actor="user", note=payload.note,
                                         scope=payload.scope)
     return await task_payload(db, task)
+
+
+class TaskControlBody(BaseModel):
+    commandId: str
+    action: str
+    expectedRevision: int | None = None
+    runId: int | None = None
+    payload: dict = {}
+
+
+@router.post("/tasks/{task_id}/control")
+async def control_task(task_id: int, body: TaskControlBody, engine=Depends(get_engine)):
+    """Idempotent steer/pause/resume/cancel. Persists intent before executing."""
+    from ..services import control as control_service
+    from ..services.control import ControlError
+    try:
+        return await control_service.submit(
+            engine, task_id, command_id=body.commandId, action=body.action, payload=body.payload,
+            expected_revision=body.expectedRevision, run_id=body.runId, actor="user")
+    except ControlError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": exc.message, **exc.extra}) from None
+
+
+@router.get("/tasks/{task_id}/control/{command_id}")
+async def control_status(task_id: int, command_id: str, engine=Depends(get_engine)):
+    from ..services import control as control_service
+    from ..services.control import ControlError
+    try:
+        return await control_service.status(engine, task_id, command_id)
+    except ControlError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None

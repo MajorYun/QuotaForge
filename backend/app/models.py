@@ -201,6 +201,7 @@ class Task(TimestampMixin, Base):
     audit_report: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     feedback: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     diff_stat: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
     approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     merged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -689,3 +690,23 @@ class Reservation(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ControlIntent(Base):
+    """Idempotent control commands for tasks (pause/resume/cancel/steer)."""
+
+    __tablename__ = "control_intents"
+    __table_args__ = (UniqueConstraint("task_id", "command_id", name="uq_control_task_command"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    command_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    actor: Mapped[str] = mapped_column(String(60), default="user", nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="accepted", nullable=False)
+    result: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
