@@ -396,14 +396,14 @@ npm run desktop:build      # 等价于 npx tauri build
 ## 10. 未完成功能与已知限制
 
 1. **English 界面**：未交付。设置中的语言项为只读并明确说明原因，不做半翻译切换。
-2. **自动更新**：未接入更新通道；关于页明确标注，不提供假「检查更新」按钮。
+2. **自动更新**：B7（见 §13）已接入更新通道状态展示与确认门禁（`stable/preview`），但真实安装与签名验证仍未在本机运行（`not_run`）；无受信公钥/非安装版时只展示原因与可信 Release 页面，不提供假「检查更新」。
 3. **后续任务的真实前置依赖**：现有手动创建任务接口会忽略 `depends_on`（仅计划生成的任务保留 DAG 依赖）。协作台输入区因此创建**独立任务**，并在描述中写入「来源任务：T-x」，界面不宣称存在后端未落库的依赖。需要真实依赖时，请先通过计划生成任务，或在计划草稿中编辑依赖。该限制属于后端接口约定，本工作流未修改后端。
 4. **重新分配角色**：仅在任务状态允许编辑时可用（待规划、待执行、返工、暂停、额度不足、阻塞、失败）；执行中/审计中/待审批任务需先暂停或取消，按钮禁用并说明原因。
 5. **Git 基线与并行后端提交**：本工作区初始没有 `.git`，由本工作流初始化本地仓库：先在 `main` 上提交既有文件基线 `587bb78`，再切出 `feat/desktop-workbench`。并行工作的后端对话随后在同一分支上提交了 `8464dbf feat(backend): orchestration engine, ...`；本工作流的前端提交位于其之上，未改写或回退该后端提交，也未修改其任何 `backend/` 文件。审计时可用 `git log --oneline main..feat/desktop-workbench` 分别查看两个提交。
 6. **真实平台**：本机没有 `codex` / `codebuddy` CLI 与真实 API Key；真实平台的连接、额度与执行未验证，界面按后端能力标记显示为未知/不支持实时查询。演示与截图全部使用 Mock 平台。
 7. **成果预览**：后端单文件上限 4 MB；界面最多渲染 4000 行（超出截断并提示可复制完整内容）；二进制文件显示不支持预览；PDF 等不提供内嵌渲染。
 8. **用量范围**：`/api/usage/records` 最多返回 500 条；「全部记录」仅指这 500 条中未按时间截断的部分，趋势图最多回溯 60 天；页面已明示。
-9. **通知/系统托盘**：未实现托盘常驻、系统通知或开机自启。
+9. **通知/系统托盘**：B7（见 §13）已加入托盘与关闭行为：默认关闭即退出，可在「设置 → 关于」切换为最小化到托盘；托盘菜单含恢复/查看任务/显式退出，tooltip 显示状态与活动任务数。系统通知与开机自启仍未实现。
 10. **NSIS 安装包**：配置（`targets: ["nsis"]`、`currentUser` 安装模式、简中/英文语言）已就绪，但本机下载 `nsis-3.13.zip` 中断导致 `tauri build` 的打包阶段失败；已通过 `tauri build --no-bundle`（并验证等价的 `cargo build --release`）产出便携可执行版并在 `frontend/release/QuotaForge-win-x64/` 验证通过。在可访问 GitHub Releases 的环境执行 `npm run desktop:build` 即可补齐安装包。
 11. **桌面 IPC 远程来源**：已验证生产页面在 `http://127.0.0.1:8765` 时 `window.__TAURI_INTERNALS__` 可用、原生文件夹对话框与 `reveal_path` 可调用；若后续修改后端端口，需要同步更新 `capabilities/default.json` 的 `remote.urls` 与 `src-tauri/src/lib.rs` 中的端口常量。
 12. **未做的测试**：未做屏幕阅读器实测、完整 WAI-ARIA 键盘遍历审计、不同 DPI 缩放（125% / 150% / 200%）的像素级对比、macOS/Linux 打包、NSIS 安装/卸载流程测试；桌面验收在受控环境的 WebView2 沙箱限制下使用了启动参数 `--no-sandbox`（见 §9.2），未在普通用户桌面环境再次双击验证。
@@ -483,3 +483,22 @@ npm run desktop:build      # 等价于 npx tauri build
 | `security-source-history.png` / `light-security-source-history.png` | **本轮新增**：来源版本、差异与回滚弹窗（版本快照表、双版本选择与差异） |
 
 更新机制与安装迁移以 [签名更新候选说明](SIGNED-UPDATES.md) 为准。
+
+---
+
+## 13. P0/P1 增量（2027-01-01，B6–B7）
+
+> 对应 `QF-110-P01-R1` B6/B7。以下内容为候选分支 `candidate/p0-p1-workbuddy-20270101` 上的增量；整体视觉与设计系统未改动，仅补必要操作与可用性修复。
+
+### 13.1 界面与可用性（B6）
+
+- **GitHub 导入入口**：`ConnectorsPanel` 展示 GitHub 账号/组织/授权 scope 与「选择仓库导入」；`ProjectDialog` 支持 `import | new | github` 三来源；`GitHubImportFields` 提供仓库搜索、分页与结构化错误提示（`githubErrorHint`）。`lib/githubImport.ts` 负责幂等键生成。
+- **对话框可用性**：`Modal` 焦点陷阱与关闭后焦点恢复；`styles/app.css` 的 `.dialog-head/body/foot` 使用弹性布局与 `dvh` 限高，操作区在小视口下可滚动可达；`TasksPage` 空任务时保留筛选栏。
+- **错误解包**：`lib/api.ts` 将后端 `detail: {code, message}` 结构化展示；`githubAccount/githubRepositories/importGitHubProject` 已接入。
+- **团队创建**：`TeamDialog` 与 `DashboardPage.quickTeam` 改为显式逐角色 `bindings`（不再传 `account_id`），与 B2 后端合同一致。
+
+### 13.2 桌面生命周期与更新界面（B7）
+
+- **设置 → 关于**：桌面端新增「关闭窗口行为」（退出 / 最小化到托盘，`close_behavior`）；`Updates` 面板显示版本、通道（`stable/preview`，localStorage `qf.updateChannel` 兼容旧 `qf.preview`）、来源 `MajorYun/QuotaForge`、可用版本/变更、缓存是否过期、错误码与 `retryAt`、304 复用徽标；仅能力允许时可确认更新。
+- **Tauri 壳**（`src-tauri/src/lib.rs`，未在本机编译，见下）：单实例互斥（`Local\QuotaForge.Desktop.SingleInstance.V1`，二次启动激活已有窗口）；托盘 `main-tray`（恢复/查看任务/显式退出，tooltip 含状态与活动任务数）；`CloseRequested` 仅在 `close_behavior=tray` 且托盘可用且非 `draining/exited` 时隐藏；托盘创建失败不隐藏窗口；每 2 秒轮询 `/api/lifecycle/state` 同步状态，`phase=exited` 才 `app.exit(0)`；退出/更新互斥由后端 `reserve_update` 保证。
+- **验证**：`frontend/src/components/Updates.test.tsx` 4 项通过；TypeScript 编译通过；Vitest 全部通过；Playwright 6 spec / 13 条 E2E 全部通过。`cargo test --locked --offline` 因本机无 `cargo` 记 `not_run`；Windows 真机安装、托盘、DPIU 与签名更新验收为后续实测项（见 `docs/SIGNED-UPDATES.md`）。

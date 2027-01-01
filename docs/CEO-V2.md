@@ -36,3 +36,7 @@
 仅新建的一次性 Codex 审计在本地 schema 明确支持时设置 ephemeral，其他情况记录回退提示，继续工作保留会话。不会删除已有聊天。参考 [Codex SDK API](https://github.com/openai/codex/blob/main/sdk/python/docs/api-reference.md)。
 
 在 backend 运行 `python -m pytest tests/test_ceo_transport.py tests/test_ceo_v2.py tests/test_delegation.py tests/test_desktop_session.py`。测试使用隔离数据库、临时 Git、内存密钥和模拟模型。仍需在 Windows 验证桌面交互、客户端身份和实际 CLI 能力。本次无数据库结构变更。回滚前撤销两类授权、停止任务并备份数据，再还原候选代码。已提交的业务数据和角色版本不会随代码回滚而清除。
+
+## 2027-01-01 增量说明（B1–B7）
+
+CEO v2 传输与授权协议不变（仍是独立签名信封、单连接、桌面会话守卫保护的回环端口）。新增 P0/P1 能力不改变既有 CEO 授权范围：控制意图幂等、硬预算预留、有效参数与工具白名单、独立双审、GitHub 导入和签名更新均沿既有权限边界运行，执行入口仍不得扩大授权或跳过人工闸门。迁移新增表与列（head `5e8c68bc826b`）对旧 v2 授权无新增授权，旧授权保持原范围。回归：`backend/tests/test_ceo_v2.py`、`test_ceo_transport.py`、`test_desktop_session.py`、`test_p01_*.py`；真实 Windows 交互与实机 CLI 仍标 `not_run`。详见 [API 契约](API.md) 的 2027-01-01 增量章节。

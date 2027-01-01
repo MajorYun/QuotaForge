@@ -37,13 +37,17 @@ backend/
     command_guard.py   # 验证命令白名单 / 脱敏环境 / 进程树清理
     secrets_store.py   # keyring / Fernet vault
     events.py          # 进程内事件总线（WebSocket）
-    api/               # providers, teams, projects, tasks, usage, quota, extensions, git_ext, terminal, ws, capability, security
+    api/               # providers, teams, projects, tasks, usage, quota, extensions, git_ext, terminal, ws, capability, security,
+                       # model_pool, harness, lifecycle
     providers/         # base.py、registry.py、mock.py、codex.py、codex_appserver.py、workbuddy.py、openai_compatible.py、_codex_core.py
-    services/          # engine、quota_service、quota_model、mcp_service、mcp_client、worktree、git_ops、planner、prompts、usage_calc、seed、terminal、capability、security_audit
-  alembic/             # 迁移（当前 4 个版本：初始 schema → quota_blocks_and_snapshots → mcp_servers(1494c4b3ba9f) → trusted_sources_security_audit_events(218ef69601ca)）
-  tests/               # pytest 122 项（收集数，含参数化）
+    services/          # engine、quota_service、quota_model、mcp_service、mcp_client、worktree、git_ops、planner、prompts、usage_calc、seed、terminal、capability、security_audit；
+                       # P0/P1 增量：problem、title_policy、pool、ledger、budget、control、watchdog、effort、capability_matrix、
+                       # sessions、tools、review、supply_chain、requirements、github_import、update_gate、lifecycle、ceo_scope、
+                       # dot_control、runtime、bridge_evidence、delegation、context_pack、tool_bridge
+  alembic/             # 迁移（10 个版本，单头 5e8c68bc826b：… → 9d4e6f8a1b23 → 461a89876d1a(B2) → 6f584486f804(B3) → 3bb7195ecb5d(B4) → 5e8c68bc826b(B5)）
+  tests/               # pytest 约 298 项（收集数，含参数化，以实际运行结果为准）
 frontend/              # 独立前端工作流维护（React 18 + TS + Vite + Tailwind + Tauri 2）
-docs/                  # API.md / DEPLOYMENT.md / FRONTEND-DESKTOP.md / screenshots/
+docs/                  # API.md / DEPLOYMENT.md / FRONTEND-DESKTOP.md / SIGNED-UPDATES.md / CEO-V2.md / screenshots/
 scripts/               # start.ps1|sh、dev.ps1|sh、e2e_smoke.py、seed-demo.mjs、build-sidecar.mjs、desktop-acceptance.py、desktop-dialog-helper.py
 ```
 
@@ -75,7 +79,7 @@ bash scripts/start.sh                                               # Linux/macO
 # 前端（仅前端工作流或用户要求时；目录 frontend/）
 npm ci && npm run build        # tsc --noEmit + vite build
 npm test                       # vitest
-npx playwright test            # 2 条 E2E，自启隔离后端
+npx playwright test            # 6 个 spec 13 条 E2E，自启隔离后端（需 QF_ALLOW_MOCK=1、QF_LIVE_TOOLS=0，config 已注入）
 ```
 
 ---
@@ -109,7 +113,7 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 
 ## 5. Git 与 PR 流程
 
-- 分支：`main`（基线 `587bb78`）；工作分支 `feat/desktop-workbench`（当前，已跟踪 `origin/feat/desktop-workbench`）。
+- 分支：`main`（基线 `587bb78`）；工作分支 `feat/desktop-workbench`；P0/P1 候选分支 `candidate/p0-p1-workbuddy-20270101`（基线 `7b077c4`，隔离开发树 `.quotaforge/worktrees/p01-r1`）。
 - 提交前：`git status` 检查只包含预期文件；不提交 `.tmp`、`.workbuddy`、`.miora`、本地产物。
 - 提交格式：`fix(backend): …` / `feat(backend): …` / `test(workbench): …` / `chore: …` / `docs: …`。
 - 推送前确认用户意图；**不执行 `git push --force`**。远端 `origin` = `https://github.com/MajorYun/QuotaForge.git`。
@@ -120,7 +124,7 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 
 ## 6. 验证清单（交付前）
 
-1. `cd backend && python -m pytest -q` → 全绿（当前基线 **142 collected**，以实际运行结果为准；若本机安全沙箱拦截 `wmic`/`reg` 或批量删除临时文件，可分模块运行，或加 `--basetemp="$TEMP/qf-basetemp"` 指向仓库外固定目录）。测试项目目录位于系统临时目录（不在仓库内），避免继承本仓库 `.git` 导致提交穿透。
+1. `cd backend && python -m pytest -q` → 全绿（当前基线约 **298 collected**，以实际运行结果为准；若本机安全沙箱拦截 `wmic`/`reg` 或批量删除临时文件，可分模块运行，或加 `--basetemp="$TEMP/qf-basetemp"` 指向仓库外固定目录）。测试项目目录位于系统临时目录（不在仓库内），避免继承本仓库 `.git` 导致提交穿透。离线跑测试用 `QF_LIVE_TOOLS=0`。
 2. 改动涉及引擎/额度/适配器时，跑 `test_quota_service.py`、`test_quota_model.py`、`test_e2e_flow.py`、`test_failure_scenarios.py`、`test_workbench_ext.py` 中相关项；改动能力/安全中心时跑 `test_capability_security.py`、`test_extensions_mcp.py`、`test_security_policy.py`。
 3. 修改端点/序列化/WS 后：同步更新 `docs/API.md`（端点表、枚举、对象字段、WS type）。
 4. 修改启动/环境变量/依赖：同步 `.env.example`、`README.md`、`docs/DEPLOYMENT.md`、`backend/requirements.txt`。
@@ -165,13 +169,26 @@ npx playwright test            # 2 条 E2E，自启隔离后端
 - 技能管理：内置技能（仓库/用户目录）只读，`status` 每次实时探测；托管技能（`SkillRecord`，`services/skill_manager.py`）支持安装/导入/导出/更新/回滚/卸载/写入 SKILL.md/版本 diff/启用范围/专家绑定（`skill:<key>`），写入带 sha256 冲突检测与版本快照。
 - 受守卫的平台扩展（`tests/test_platform_ext.py`）：扩展目录/安装按来源 `review_state` 门禁；连接器凭据走 SecretStore（工具执行注入尚未接入任务链路）；Git 写操作（stage/commit/push/PR）需显式确认并写审计日志；Python pdb 调试桥（start/command/stop/session）；来源版本/diff/回滚/文件清单；MCP 配置版本与 diff。
 
-### 7.5 当前已知限制
+### 7.5 P0/P1 增量规则（QF-110-P01-R1，B1–B7）
+> 接口清单与错误码见 `docs/API.md` 的「2027-01-01 P0/P1 增量（B1–B7）」章节。
+
+- **B1 授权与错误合同**：错误体统一为 `{"detail": {"code", "message"}}`；标题经 `title_policy`（NFKC/中文标点/禁止控制字符）校验；授权写入需带 `request_receipt` 防重放、`grant_revision` 单调递增、撤销代次生效；模型池选择需显式授权且受 `pool` 规则约束；生产环境默认禁止 Mock（`QF_ALLOW_MOCK` 仅 test-only，pytest/smoke/Playwright 显式注入，`QF_LIVE_TOOLS=0` 为离线基线）。
+- **B2 按需团队**：`POST /api/teams` 不再按 `account_id` 自动选模型（传入返回 400）；角色绑定必须经 `bindings` 显式给出或留空后配置；`archived_at`/`revision` 乐观锁与归档恢复（`include_archived=true`）生效；归档团队禁止修改/调度；预检 `POST /api/teams/{id}/preflight` 按任务检查就绪度。
+- **B3 账本与硬预算**：追加式 `UsagePosting` 账本（旧 `UsageRecord` 经 `legacy_id` 唯一映射，不双计）；`budget_policy`/`reservation` 四层预算（任务/角色/账号/团队）预占与结算；未决金额不因重启释放；未知余额保持 `null`；额度观测/快照按账号+窗口+采集时间索引。
+- **B4 控制意图与看门狗**：`POST /api/tasks/{id}/control` 接收幂等 `control_intent`（`idempotencyKey`）执行暂停/恢复/取消/改派/插话，重复请求返回同一结果；任务带 `revision` CAS；看门狗使用可注入假时钟（`watchdog`）检测无进展并安全停止/上报。
+- **B5 Harness**：`effort` 有效参数解析与下发（实际生效值可核对，不伪造）；`capability_matrix` 能力矩阵；`sessions` 隔离会话绑定；`tools`/`tool_bridge` 工具权限与桥接守卫（改权限/工具桥必跑 `test_runtime.py`）；`requirements`/`review` 独立双审与结构化结论（不可伪造，解析失败转人工）；`supply_chain` 清单/哈希/来源核对；`bridge_evidence` 证据落库（`GET /api/harness/status` 汇总）。
+- **B6 GitHub 导入**：`services/github_import.py` 走 GitHub OAuth（`github_api_base`/`github_oauth_base`/`github_web_base` 可离线指向 stub，`github_allow_local_stub` 仅测试）；`GET /api/connectors/github/account|repositories`、`POST /api/projects/import/github`（幂等键、分页/搜索、失败审计）；前端「添加项目」支持 `import|new|github` 三来源；对话框限高滚动、键盘陷阱与焦点恢复。
+- **B7 生命周期与更新门禁**：`services/lifecycle.py` 状态机 `visible ⇄ tray → draining → exited`、`close_behavior`（默认 `exit`，仅 `tray` 且托盘可用才隐藏）；`POST /api/lifecycle/quit` 支持 `wait|stop|cancel`，活动任务/未决写入未确认时返回 `confirmed:false`（不假退出）；更新与退出互斥（`reserve_update`）；`services/update_gate.py` 固定 `MajorYun/QuotaForge`，stable 取 `latest.json`、preview 分页取最高版本；SemVer 过滤、禁止跨仓库/降级/坏签/错文件名、摘要二次核对；`update_cache_v1` 按仓库+通道+架构缓存（ETag/304，过期只展示不放行安装）；仅 `update_installed` + `updater_public_key` + 架构受支持才允许安装；安装前 `POST /api/updates/backup` 做 SQLite 一致性备份+`quick_check`+指纹校验及恢复演练；`post_update_health` 检查版本/数据库/实体保留/授权未扩张/单端口。Rust 侧单实例互斥、托盘、关闭行为、确认后才 `app.exit(0)`；`cargo` 不在本机时相关测试标 `not_run`。
+
+### 7.6 当前已知限制
 - 真实 Codex/WorkBuddy 调用需在装有 CLI 且已登录的机器上验证；WorkBuddy 无官方余额 API。
 - NSIS 安装包未产出（便携版可用，见 `docs/FRONTEND-DESKTOP.md`）。
 - MCP 仅支持 stdio，不支持 HTTP/SSE 远程传输。
 - 本地单用户、无鉴权，仅监听 `127.0.0.1`；不可暴露公网。
 - 真实 Codex MCP 注入依赖 `codex` CLI 的 `mcp_servers` 配置字段；本机未安装 `codex`，仅通过配置结构断言验证，未做真实 Codex 调用。
 - 连接器工具执行注入任务链路、任务执行链路逐工具权限交集强制、来源签名校验流水线尚未实现；内置技能保持只读（托管技能可写）。
+- P0/P1 的 Rust/Tauri 改动（单实例、托盘、关闭行为、更新确认）未在本机编译验证：`cargo` 不可用，`cargo test --locked --offline` 记 `not_run`。
+- 真实 GitHub OAuth、真实更新安装与真机签名验证、真实模型效果对照实验均未运行（离线 stub/测试签名范围外），详见候选分支开发报告 `docs/P01-R1-DEVELOPMENT-REPORT.md`。
 
 ---
 

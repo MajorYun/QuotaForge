@@ -577,3 +577,136 @@ curl -X POST http://127.0.0.1:8765/api/tasks/1/approve -H "Content-Type: applica
 Desktop candidate only. Owner selects a time window (1–44640 minutes or timezone-aware start/end, maximum 31 days), project/team and accounts. Execution requires a separate opt-in on write/control. Use signed draft PROJECT src/new.py TITLE, schedule PROJECT TASK, then execute PROJECT TASK PLAN VERSION with that exact version. One new file per fresh draft. Two CLI launches reserved per task, no monetary guarantee. No merge, release, shell, MCP or paid API authority. Restart/revocation invalidates execution. Pending Windows isolation and provider enforcement validation. Do not use on production data.
 
 桌面端的独立签名业务接口、权限边界和验收步骤见 [CEO v2](CEO-V2.md)。
+
+## 2027-01-01 P0/P1 增量（B1–B7）
+
+> 对应 `QF-110-P01-R1` B1–B7。新增接口统一返回 `{"detail": {"code": "...", "message": "..."}}` 或成功 JSON；下表未列出字段以实际响应为准。所有接口仍只监听 `127.0.0.1`。
+
+### 错误形态与新增枚举
+
+- 结构化错误：`{"detail": {"code": "string", "message": "中文说明", ...}}`；HTTP 400（参数/业务）、403（工具/权限拒绝）、404、409（状态冲突/重放/过期）、422（Schema 校验）。
+- `control_intent.action`：`pause` / `resume` / `cancel` / `steer`；状态 `accepted` / `completed` / `failed` / `stop_unconfirmed`。
+- `close_behavior`：`exit`（默认，关闭即退出） / `tray`（最小化到托盘，仅在用户显式选择且托盘可用时生效）。
+- 生命周期 `lifecycle.phase`：`visible` / `tray` / `draining` / `exited`；`trayStatus`：`idle` / `running` / `paused` / `error`；退出 `mode`：`wait` / `stop` / `cancel`。
+- 更新通道 `channel`：`stable` / `preview`；架构 `arch`：`x64` / `arm64`；状态：`idle → checking → available/current/error → confirmed → downloading → verified → draining → backed_up → installing → health_check → ready/recovery`。
+- 审查角色 `review_role`：`code_review` / `security_review`；结论 `verdict`：`pass` / `changes_requested` / `blocked`；`review_decision.kind`：`code_review` / `security_review`。
+- 供应链审查状态：`discovered → quarantined → reviewed → approved → enabled`，分支 `blocked` / `revoked`。
+- `quota_source` 仍仅允许 `provider_reported` / `manual` / `estimated` / `simulated`；未知余额保持 `null`，不显示为 0。
+
+### 1. 问题分类、统一标题与全局约束（B1）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/tasks` / `PATCH /api/tasks/{id}` | 新增 `execution_plan`（允许字段 `tier`/`effort`/`timeoutSeconds`/`extensionSeconds`/`taskType`/`risk`/`callUpperBound`），非法返回 400；显式 `null` 表示删除该字段。`title` 经 `services/title_policy.py` 规范化与长度限制。 |
+
+示例（成功）：
+
+```json
+POST /api/tasks {"title":" 修复 登录  超时 ","role_id":2,"execution_plan":{"tier":"M","effort":"high","timeoutSeconds":300}}
+→ 201 {"task":{"execution_plan":{"tier":"M","effort":"high","timeoutSeconds":300}, ...}}
+```
+
+反例：`{"execution_plan":{"effort":"extreme"}}` → `400 {"detail":{"code":"invalid_execution_plan","message":"..."}}`；`{"execution_plan":{"callUpperBound":-1}}` → 400（错误已脱敏，不回显敏感值）。
+
+### 2. 按需团队、预检与归档（B2）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/teams/{id}/impact` | 归档/修改影响面（引用该团队的项目与任务计数）。 |
+| `GET /api/teams/{id}/preflight` | 绑定完整性、模型能力、账号可用性与缺失项清单。 |
+| `POST /api/teams/{id}/archive` / `restore` | 归档保留历史（`archived_at`）与恢复；`revision` 递增。 |
+| `POST /api/teams` | 角色绑定不再接受 `model_id` 以外的隐式回退；给出 `account_id` 且非空时返回 400（改为显式绑定）。 |
+| `GET/POST /api/model-pool/...`（`/api/model-pool/rules` 等） | 授权池配对、批选与范围期限；策略只作用于后续新任务，不追溯已运行任务。 |
+| `GET /api/teams/{id}/expected-revision` / `empty_roles` | 并发修改基于 `revision` 的 CAS 校验；空角色列表。 |
+
+示例：`POST /api/teams/1/archive` → 200 `{"team": {"archived_at": "2027-01-01T12:00:00Z", "revision": 3, ...}}`。
+反例：对已归档团队创建任务 → `409 {"detail":{"code":"team_archived","message":"团队已归档..."}}`。
+
+### 3. 幂等账本、四层硬预算与额度（B3）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/usage/ledger` | 只读查询 `usage_observations` / `usage_postings`（支持按任务、账号、provider 过滤）；未知值保持 `null`。 |
+| `POST /api/usage/ledger/observations` | 追加观测（`basis`: `delta`/`request_total`/`session_total`/`thread_total`/`balance_snapshot`；无稳定 `event_key` 的 `delta` 仅待复核，不计入确认合计）。 |
+| `GET/PUT /api/budget/policies` | 预算策略（scope: `task`/`account`/`project`/`global`；unit: `tokens`/`credits`/`usd`；window）。 |
+| `POST /api/budgets/reservations/{call_id}` (`reserve`/`settle` 流程由引擎内部调用) | 预留上限不直接释放；`settle` 以实际消耗结算并把差额退回。 |
+
+示例：预留 0.50 后实际结算 0.20 → 预算占用 0.20；同一 `call_id` + `policy_id` 重放返回原记录（不重复扣减）。
+反例：`cap=0` 或已用+未决 ≥ cap → 调度前 `409 budget_exceeded` / `budget_zero_cap` / `budget_frozen`，任务不派发。累计计数乱序或重复值以高水位处理（delta=0），不重复计费。
+
+### 4. 控制意图、假时钟看门狗（B4）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/tasks/{id}/control` | 请求体 `{commandId, action, expectedRevision?, runId?, payload?}`；`commandId` 幂等：相同内容返回 `duplicate:true`，不同内容 409 `command_conflict`；过期 `expectedRevision` → 409 `stale_revision`；终态写控制 → 409 `terminal_state`；取消优先于其他控制；无法确认停止返回 `status:"stop_unconfirmed"`（显式，不假装已停止）。 |
+| `GET /api/tasks/{id}/control/{commandId}` | 查询某控制令状态与结果。 |
+| `POST /api/tasks/{id}/control/watchdog`（或引擎内部 tick） | 假时钟驱动的超时/无进展守卫：超时由任务 `execution_plan` 与档位共同决定，先安全停止并保留证据，不静默续跑。 |
+
+示例：相同 `commandId=cmd-1` + `{"action":"steer","payload":{"message":"优先修复测试"}}` 两次 → 第二次 `duplicate:true` 且 `operationId` 相同。
+反例：`{"action":"steer","payload":{"message":" "}}` → 422；对已取消任务再次 pause → `409 {"detail":{"code":"terminal_state",...}}`。
+
+### 5. 有效参数、能力矩阵、会话隔离、工具面、清单与独立双审（B5）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/capabilities/matrix?kind=&provider_id=&account_id=` | 平台能力矩阵（session/effort/tools/streaming 等状态 `supported/unsupported/unknown/conditional`），`evidenceAt`/`contractErrors`。 |
+| `GET /api/tools/catalog?project_id=&task_id=&role_id=&provider_id=&platform_kind=&scope=&allow_write=&allow_commands=&allow_network=&allow_browser=` | 统一 15 个工具按平台通道（native/bridge/unsupported）、项目策略、角色、权限和 grant 裁剪后的可用目录。 |
+| `POST /api/tools/authorize` | 服务端在真实调用时复检；拒绝返回 403 `{"detail":{"code":"path_outside|sensitive_path|command_denied|platform_unsupported|...","message":"...","tool":"..."}}`。 |
+| `GET /api/tasks/{id}/evidence?kind=&limit=` | 任务证据（file/test/review/guard/manifest/params），payload 已脱敏。 |
+| `GET /api/tasks/{id}/reviews` | 该任务分类 `classification`、`dualReviewRequired`、最新 code/security 审查与决定（`review_decisions`）。 |
+| `GET /api/tasks/{id}/snapshot?run_id=&phase=` | 运行快照（`run_snapshots`），包含有效 effort/超时/预算预留、上下文包与工具范围。 |
+| `GET /api/tasks/{id}/sessions` | 会话绑定（`session_bindings`）视图：`resolve_binding`/隔离原因（如 `changed:model`、`sensitive_review_isolated`、`worktree_base_changed`）。 |
+| `GET /api/supply/reviews` / `POST /api/supply/reviews` | 第三方组件审查登记（201）；未知字段或类型错误 400。 |
+| `GET /api/supply/reviews/{id}` | 单条审查详情（静态检查项与状态）。 |
+| `POST /api/supply/reviews/{id}/approve` / `enable` / `revoke` | 状态迁移；`enable` 需通过 grant、摘要与审查校验。 |
+| `POST /api/supply/check-enable` | 启用前复检：`not_reviewed`/`revoked`/`blocked`/`not_approved`/`digest_mismatch`/`grant_denied`。 |
+| `POST /api/supply/check-url` | URL 与重定向白名单校验：仅 `https`、禁止凭据@与控制字符、本机地址拒绝 `url_host_local`，非法 `url_host_invalid`。 |
+| `GET /api/harness/status` | B5 harness 汇总（各子能力与已配置项）。 |
+
+示例：`POST /api/supply/reviews` 提交 `{itemKey:"skill:foo", ...}` → 201 `{review:{id, state:"discovered", ...}}`；经 `approve` 后 `{state:"approved"}`。
+反例：`POST /api/supply/check-url {"url":"http://example.com/a"}` → 400 `url_invalid`；`{"url":"https://localhost/a"}` → 400 `url_host_local`；未审查直接 `enable` → 409 `not_reviewed`。
+
+### 6. GitHub 正规授权与仓库导入（B6）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/connectors/github/account` | 当前授权账号别名、scope 来源（`scopeSource`，细粒度令牌/App 不可得时为空数组）、组织（`organizationsPartial` 部分失败标示）与验证说明。 |
+| `GET /api/connectors/github/repositories?cursor=&q=&owner=` | 分页列出可访问仓库：`items[{repositoryId, fullName, visibility, defaultBranch, canRead, archived}]`, `nextCursor`, `partial`, `error`, `observedAt`。游标绑定账号与查询；只跟随受信 `Link rel=next` 且限定同仓库 API；按 repositoryId 去重；`partial=true` 不冒充全量；撤销授权清空游标与受保护缓存。 |
+| `POST /api/projects/import/github` | 请求体 `{repositoryId, ref?, path, idempotencyKey, name?, description?, teamId?, codeDir?, artDir?}`；返回 `{project, import:{repositoryId, fullName, ref, requestedRef, headSha, path, projectId, webUrl, importedAt}, idempotent}`。服务端复验权限、官方地址与 ref；已有非空目录拒绝（409 `github_target_not_empty`）；隔离临时目录克隆，不执行钩子、子模块、外部过滤器或仓库脚本；成功核对 HEAD 并写项目；幂等键重放返回 200 与相同结果；失败仅回收本次创建的安全临时项。 |
+| `POST /api/connectors/github/oauth/start` | 返回 `{url, scope, redirect_uri, expires_in:600}`；PKCE S256 + 一次性 state；`QF_GITHUB_OAUTH_SCOPE` 可配置（默认 `read:user`；私有仓库需 `repo` 或只读 GitHub App）；未注册应用 409 `github_app_missing`。 |
+| `GET /api/connectors/github/oauth/callback?state=&code=&error=` | 成功后保存凭据并清空缓存；用户取消 `github_oauth_cancelled`，过期/状态不匹配 `github_oauth_state_invalid`（400）。 |
+| `DELETE /api/connectors/github/authorization` | 撤销并清空仓库缓存/游标。 |
+
+示例：`GET /api/connectors/github/repositories?q=quota` → 200 `{"items":[...],"nextCursor":"...","partial":false,"observedAt":"..."}`。
+反例：未连接 → 409 `github_not_connected`；401 `github_unauthorized`；403 限流 `github_rate_limited`（带 `retryAt`）/权限 `github_forbidden`；404 `github_not_found`；429 `github_rate_limited`；网络失败 `github_network_error`；非官方地址/跨仓库拒绝 `github_untrusted_source`。
+
+### 7. 生命周期、托盘、退出与签名更新门禁（B7）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/lifecycle/state` | 返回 `{phase, trayVisible, trayAvailable, trayStatus, trayLabel, closeBehavior, engineState, activeTaskIds, activeTasks, pendingReservations, quitMode, quitConfirmed, updateReserved, lastError, lastReceipt}`。 |
+| `POST /api/lifecycle/tray` | `{action:"hide"|"restore"|"probe", trayAvailable:bool}`；托盘不可用 `hide` 返回 409 `tray_unavailable` 且窗口保持可见；draining/已退出拒绝隐藏。 |
+| `POST /api/lifecycle/quit` | `{mode:"wait"|"stop"|"cancel", waitSeconds?:0..120}`。`wait`/`stop` 先冻结新调度；活动任务未确认停止返回 `confirmed:false, phase:"draining", reason:"active_tasks", activeTaskIds:[...]`（可重试或 `cancel`）；历史未决预算预留返回 `reason:"pending_writes"`；全部确认后 `phase:"exited", confirmed:true` 并停止调度，重复退出幂等返回 `alreadyExited:true`。`cancel` 仅在 draining 可用（409 `not_draining`），恢复调度。更新进行中退出/退出中更新均返回 409 `update_in_progress` / `update_busy`。 |
+| `PATCH /api/settings` | 新增 `close_behavior: "exit"|"tray"`（默认 `exit`）；非法值 422。桌面壳仅当 `close_behavior=="tray"` 且托盘可用且非 draining 时隐藏窗口，否则关闭窗口即退出；托盘左键恢复、菜单提供恢复窗口/查看任务/显式退出，tooltip 展示运行/暂停/错误与活动任务数。 |
+| `GET /api/updates/status` | 更新门禁当前状态、历史迁移、通道、仓库、安装能力（`supported`, `publicKeyConfigured`, `installed`, `reason`, `releasePage`）、缓存与确认记录。 |
+| `POST /api/updates/check` | `{channel:"stable"|"preview", arch?, currentVersion?}`。固定仓库 `MajorYun/QuotaForge`：stable 仅读 `releases/latest/download/latest.json`（404 → `stable_manifest_missing`「当前没有可用的正式版清单」，不切 RC）；preview 分页读取 releases（过滤 draft/缺资产/低版本，跟随受信 Link）。返回 `{state, channel, arch, currentVersion, offer, error, cache{etag, checkedAt, notModified, stale, cachedVersion}, source, observedAt, install{..., installAllowed}}`。ETag 合并/304 复用；离线失败仅展示过期缓存且 `installAllowed:false`。 |
+| `POST /api/updates/confirm` | `{channel, offer, arch?, currentVersion?}` 需先检查且能力受支持；报价/摘要/来源变化返回 409 `offer_changed`，过期 `offer_stale`，不支持 `install_unsupported`。返回 `{confirmation:{confirmationId,digest,offer,confirmedAt}, state:"confirmed"}`。 |
+| `POST /api/updates/verify-install` | `{channel, offer, confirmationId, arch?, currentVersion?}` 安装前复验；拒绝 `not_confirmed`/`offer_changed`/`offer_stale`/`downgrade_blocked`/`signature_mismatch`/`install_unsupported`。 |
+| `POST /api/updates/transition` | `{event, detail?}` 状态机迁移；非法迁移 409 `invalid_transition`。 |
+| `POST /api/updates/backup` | 仅 `confirmed` 状态可执行；预留更新互斥（活动任务/退出中 409 `update_busy`），冻结调度，推进 `downloading → verified → draining`，以 SQLite backup API 生成一致备份 `data_dir/backups/pre-update-<tag>.db` + 清单 JSON（完整性/外键/计数/授权面/账本摘要），推进到 `backed_up`；失败释放预留并恢复调度。 |
+| `POST /api/updates/verify-restore?backupPath=&manifestPath=` | 校验备份可恢复：`integrity_check`、`foreign_key_check`、项目/团队/任务计数与清单一致。 |
+| `POST /api/updates/health-check` | 安装后健康检查：版本匹配、数据库完整性、项目/团队/任务/账本不减少、授权面未扩张（`no_grant_expansion`）、唯一监听端口。 |
+
+错误分类（更新检查）：`stable_manifest_missing`、`rate_limited`（401/403/429 等区分；带 `retryAfter`/`retryAt`，来源 `Retry-After` 与 `X-RateLimit-Reset`）、`forbidden`、`unauthorized`、`not_found`、`server_error`、`timeout`、`dns_error`、`tls_error`、`network_error`、`manifest_untrusted`、`signature_invalid`、`signature_mismatch`、`downgrade_blocked`、`cache_missing`。不会借用用户 GitHub 登录绕过限流。
+
+### 新增 WebSocket / 事件
+
+- `lifecycle`：`{phase, mode?, trayVisible?, confirmed?, ...}`（托盘切换、draining、exited、cancel）。
+- `settings_update`：运行时设置变更（含 `close_behavior`）。
+- 既有 `quota_update`、`quota_alert`、`task_status`、`task_event`、`control` 等保持；所有事件仍仅为变更信号，权威状态经 REST 拉取。
+
+### 迁移与兼容
+
+- 当前 Alembic 单头：`5e8c68bc826b`（链：`fcac41c50705 → 0462b9b07f73 → 1494c4b3ba9f → 218ef69601ca → 7c1a9e5d2b04 → 9d4e6f8a1b23 → 461a89876d1a → 6f584486f804 → 3bb7195ecb5d → 5e8c68bc826b`）。
+- 新表：`budget_policies`、`budget_reservations`、`usage_observations`、`usage_postings`、`usage_session_aliases`、`control_intents`、`run_snapshots`、`session_bindings`、`evidence`、`review_decisions`、`supply_reviews`；`tasks` 新增 `execution_plan`（默认 `{}`）与 `revision` 等，`teams` 新增 `archived_at`/`revision`。
+- 旧 `usage_records` 保持不动；新账本表初始为空（不重复计量）。旧任务可查询，旧授权不扩张、未决运行重启后恢复为 interrupted/pending 并写恢复事件。
