@@ -81,9 +81,7 @@ async def test_audit_rejection_triggers_rework_then_passes(client, tmp_path):
 async def test_quota_exhausted_pauses_and_resumes(client, tmp_path):
     mock, account = await get_mock(client)
     await set_scenario(client, account["id"], "quota_exhausted", mock["id"], step_delay=0.01)
-    r = await client.post("/api/teams", json={"name": "额度团队", "account_id": account["id"]})
-    assert r.status_code == 201
-    team = r.json()
+    team = await create_team(client, "额度团队", "quota_exhausted")
     project = await create_project(client, tmp_path, "quota-pause", team["id"])
     plan = await generate_plan(client, project["id"], "实现额度不足演示功能")
     await confirm_plan(client, plan["id"])
@@ -122,7 +120,7 @@ async def test_quota_exhausted_pauses_and_resumes(client, tmp_path):
 async def test_auth_expired_blocks_until_account_restored(client, tmp_path):
     mock, account = await get_mock(client)
     await set_scenario(client, account["id"], "auth_expired", mock["id"], step_delay=0.01)
-    team = (await client.post("/api/teams", json={"name": "授权团队", "account_id": account["id"]})).json()
+    team = await create_team(client, "授权团队", "auth_expired")
     project = await create_project(client, tmp_path, "auth-block", team["id"])
     plan = await generate_plan(client, project["id"], "实现授权过期演示功能")
     await confirm_plan(client, plan["id"])

@@ -104,6 +104,9 @@ def team_to_dict(t: Any, roles: list[dict] | None = None) -> dict:
         "description": t.description,
         "roles": roles if roles is not None else [],
         "role_count": len(roles) if roles is not None else None,
+        "archived": getattr(t, "archived_at", None) is not None,
+        "archived_at": iso(getattr(t, "archived_at", None)),
+        "revision": getattr(t, "revision", 1),
         "created_at": iso(t.created_at),
         "updated_at": iso(t.updated_at),
     }

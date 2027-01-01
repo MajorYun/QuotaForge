@@ -23,6 +23,7 @@ from ..models import (
     Role,
     Task,
     Team,
+    Team,
     UsageRecord,
 )
 from ..schemas import PlanGenerate, ProjectCreate, ProjectUpdate, TaskCreate, TaskUpdate
@@ -272,6 +273,19 @@ async def update_project(project_id: int, payload: ProjectUpdate, db: AsyncSessi
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
     fields = payload.model_dump(exclude_unset=True)
+    if "team_id" in fields and fields["team_id"] != project.team_id:
+        active = await db.scalar(select(Task.id).where(
+            Task.project_id == project.id,
+            Task.status.in_(["pending", "running", "auditing", "awaiting_approval", "rework", "paused",
+                             "quota_exceeded", "blocked"])).limit(1))
+        if active:
+            raise HTTPException(status_code=409, detail="项目仍有在途任务，请先等待完成或安全停止后再迁移/解绑团队")
+        if fields["team_id"] is not None:
+            team = await db.get(Team, fields["team_id"])
+            if team is None:
+                raise HTTPException(status_code=400, detail="目标团队不存在")
+            if team.archived_at is not None:
+                raise HTTPException(status_code=409, detail="目标团队已归档，无法绑定")
     if fields.get("base_branch") and fields["base_branch"] != project.base_branch:
         if not await git_ops.branch_exists(project.path, fields["base_branch"]):
             raise HTTPException(status_code=400, detail=f"分支不存在：{fields['base_branch']}")

@@ -31,10 +31,21 @@ async def set_scenario(client, account_id: int, scenario: str, provider_id: int 
         assert r.status_code == 200, r.text
 
 
-async def create_team(client, name: str = "测试团队", scenario: str = "normal") -> dict:
+async def create_team(client, name: str = "测试团队", scenario: str = "normal",
+                      with_security: bool = False, empty_roles: bool = False) -> dict:
     mock, account = await get_mock(client)
     await set_scenario(client, account["id"], scenario, mock["id"])
-    r = await client.post("/api/teams", json={"name": name, "description": "自动化测试团队", "account_id": account["id"]})
+    provider = (await client.get(f"/api/providers/{mock['id']}")).json()
+    model_id = provider["models"][0]["id"]
+    keys = ["architect", "art_director", "developer", "qa", "reviewer", "release_engineer"]
+    if with_security:
+        keys.append("security_engineer")
+    bindings = [{"template_key": key, "provider_id": mock["id"], "account_id": account["id"],
+                 "model_id": model_id} for key in keys] if not empty_roles else []
+    r = await client.post("/api/teams", json={
+        "name": name, "description": "自动化测试团队", "bindings": bindings,
+        "empty_roles": empty_roles,
+    })
     assert r.status_code == 201, r.text
     return r.json()
 

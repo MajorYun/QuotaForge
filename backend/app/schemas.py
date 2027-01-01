@@ -74,11 +74,13 @@ class TeamCreate(BaseModel):
     description: str = ""
     account_id: Optional[int] = None
     bindings: list[RoleBindingIn] = Field(default_factory=list)
+    empty_roles: bool = False
 
 
 class TeamUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
+    expected_revision: Optional[int] = None
 
 
 class RoleCreate(BaseModel):
