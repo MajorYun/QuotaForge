@@ -568,3 +568,124 @@ class ExtensionInstallRecord(TimestampMixin, Base):
     local_dir: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     files: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# P0-07/08: append-only usage ledger and hard budget reservations
+# ---------------------------------------------------------------------------
+class UsageObservation(Base):
+    """Append-only raw usage evidence. Never mutate; derive postings from it."""
+
+    __tablename__ = "usage_observations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    call_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    project_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    role_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    account_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    model_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attempt: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    phase: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    session_ref: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
+    provider_request_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    event_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    epoch: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    metric: Mapped[str] = mapped_column(String(60), nullable=False)
+    value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit: Mapped[str] = mapped_column(String(30), default="tokens", nullable=False)
+    currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    basis: Mapped[str] = mapped_column(String(30), default="delta", nullable=False)
+    source: Mapped[str] = mapped_column(String(30), default="provider_reported", nullable=False)
+    confidence: Mapped[str] = mapped_column(String(20), default="reported", nullable=False)
+    price_version: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), unique=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="posted", nullable=False, index=True)
+    reason: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class UsagePosting(Base):
+    """Rebuildable accounting entries derived from observations (delta amounts)."""
+
+    __tablename__ = "usage_postings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    observation_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    call_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    project_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    role_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    account_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    model_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    session_ref: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    metric: Mapped[str] = mapped_column(String(60), nullable=False)
+    delta: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    unit: Mapped[str] = mapped_column(String(30), nullable=False)
+    currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    basis: Mapped[str] = mapped_column(String(30), nullable=False)
+    source: Mapped[str] = mapped_column(String(30), nullable=False)
+    confidence: Mapped[str] = mapped_column(String(20), nullable=False)
+    price_version: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    reversed_of_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    legacy_id: Mapped[int | None] = mapped_column(Integer, unique=True, nullable=True)
+    note: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class UsageSessionAlias(Base):
+    """Map provisional platform session/thread ids to one stable identity."""
+
+    __tablename__ = "usage_session_aliases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provisional: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
+    stable: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class BudgetPolicy(Base):
+    """Versioned hard cap per scope/unit/currency/window. cap 0 means hard stop."""
+
+    __tablename__ = "budget_policies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scope: Mapped[str] = mapped_column(String(20), nullable=False, index=True)  # task/account/project/global/role/model/grant
+    scope_id: Mapped[str] = mapped_column(String(80), default="", nullable=False, index=True)
+    unit: Mapped[str] = mapped_column(String(20), nullable=False)  # tokens/credits/money/calls
+    currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    window: Mapped[str] = mapped_column(String(20), default="total", nullable=False)
+    cap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    frozen: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class Reservation(Base):
+    """Outstanding upper-bound reservation for one call against one policy."""
+
+    __tablename__ = "budget_reservations"
+    __table_args__ = (UniqueConstraint("call_id", "policy_id", name="uq_reservation_call_policy"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    call_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    policy_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    scope: Mapped[str] = mapped_column(String(20), nullable=False)
+    scope_id: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    unit: Mapped[str] = mapped_column(String(20), nullable=False)
+    currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    consumed: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    state: Mapped[str] = mapped_column(String(20), default="reserved", nullable=False, index=True)
+    note: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
