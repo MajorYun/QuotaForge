@@ -34,6 +34,7 @@ os.environ["QF_DATA_DIR"] = str(DATA_DIR)
 os.environ["QF_WORKSPACE_DIR"] = str(WORKSPACE_DIR)
 os.environ["QF_SECRET_BACKEND"] = "vault"
 os.environ["QF_MOCK_STEP_DELAY"] = "0.01"
+os.environ["QF_ALLOW_MOCK"] = "1"
 os.environ["QF_MAX_PARALLEL"] = "2"
 os.environ["QF_REQUIRE_MERGE_APPROVAL"] = "true"
 

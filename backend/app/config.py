@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     verify_timeout_seconds: int = 120
     provider_timeout_seconds: int = 1800
     mock_step_delay: float = 0.12
+    # Test-only switch: production builds never seed or accept the simulated provider.
+    allow_mock: bool = False
 
     log_level: str = "INFO"
     frontend_dist: Optional[Path] = None

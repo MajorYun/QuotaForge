@@ -4,6 +4,7 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import get_settings
 from ..models import Account, AppSetting, ModelRecord, Provider
 from ..providers.mock import MOCK_MODELS
 from ..providers.registry import PROVIDER_KINDS
@@ -22,7 +23,7 @@ async def seed_defaults(db: AsyncSession) -> None:
     existing_kinds = {p.kind for p in (await db.execute(select(Provider))).scalars().all()}
     for spec in PROVIDER_KINDS:
         kind = spec["kind"]
-        if kind == "mock" and await db.get(AppSetting, "mock_seed_removed") is not None:
+        if kind == "mock" and (not get_settings().allow_mock or await db.get(AppSetting, "mock_seed_removed") is not None):
             continue
         if kind in existing_kinds:
             continue

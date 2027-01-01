@@ -15,6 +15,7 @@ from ..models import (Account, AppSetting, ModelRecord, Provider, QuotaBlock, Qu
                       Role, Task, TaskRun, Team, UsageRecord)
 from ..providers.base import CapabilityUnavailable
 from ..providers.mock import MOCK_MODELS
+from ..services import pool as pool_service
 from ..providers.registry import PROVIDER_KINDS, build_adapter
 from ..schemas import (
     AccountCreate,
@@ -71,6 +72,8 @@ async def list_providers(db: AsyncSession = Depends(get_db)):
     providers = (await db.execute(select(Provider).order_by(Provider.id))).scalars().all()
     out = []
     for p in providers:
+        if p.is_mock and not pool_service.mock_enabled():
+            continue
         models = (await db.execute(select(ModelRecord).where(ModelRecord.provider_id == p.id)
                                    .order_by(ModelRecord.id))).scalars().all()
         count = await db.scalar(select(func.count(Account.id)).where(Account.provider_id == p.id))
@@ -116,6 +119,8 @@ async def create_provider(payload: ProviderCreate, db: AsyncSession = Depends(ge
     spec = next((k for k in PROVIDER_KINDS if k["kind"] == payload.kind), None)
     if spec is None:
         raise HTTPException(status_code=400, detail="不支持的平台类型")
+    if payload.kind == "mock" and not pool_service.mock_enabled():
+        raise HTTPException(status_code=403, detail="生产环境已禁用模拟平台；仅隔离测试显式注入")
     name = (payload.name or payload.kind).strip().lower().replace(" ", "-")
     if await db.scalar(select(Provider).where(Provider.name == name)) is not None:
         raise HTTPException(status_code=409, detail=f"平台标识 {name} 已存在")
@@ -365,7 +370,7 @@ async def list_accounts(db: AsyncSession = Depends(get_db)):
 @router.post("/accounts", status_code=201)
 async def create_account(payload: AccountCreate, db: AsyncSession = Depends(get_db)):
     p = await db.get(Provider, payload.provider_id)
-    if p is None:
+    if p is None or (p.is_mock and not pool_service.mock_enabled()):
         raise HTTPException(status_code=404, detail="平台不存在")
     _validate_auth_mode(p.kind, payload.auth_mode)
     if p.kind == "openai_compatible":

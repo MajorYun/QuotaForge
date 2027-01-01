@@ -21,6 +21,7 @@ from .models import Account, ModelRecord, Plan, Project, Provider, Role, Task, T
 from .schemas import RoleUpdate, TaskCreate, TeamCreate
 from .services import ceo_scope
 from .services.bridge_evidence import public_text
+from .services.title_policy import TitleRejected, validate_title
 from .services.delegation import GrantError, Lease, fingerprint, identity, model_pin, read_identity
 
 ROUTE = "/api/ceo/v2"
@@ -66,8 +67,9 @@ async def business(db, engine, grant, op, args):
     targets = {pid: (tid, *grant["scope"])}
     if op == "team_create":
         # Provision an unbound team only. The owner must attach it and re-pair.
-        require(len(args) == 1 and public_text(args[0]) == args[0])
-        created = await create_team(TeamCreate(name=args[0]), db)
+        require(len(args) == 1)
+        name = validate_title(args[0], field="name")
+        created = await create_team(TeamCreate(name=name), db)
         return {"team": created["id"], "bound": False}
     if op in ("models", "bind", "prompt"):
         models = []
@@ -144,7 +146,9 @@ async def business(db, engine, grant, op, args):
             require(4 <= len(args) <= 11)
             role, title, instruction, *files = args
         require(1 <= len(files) <= 8)
-        require(public_text(title) == title and len(title) <= 120 and instruction.strip())
+        if op != "repair":
+            title = validate_title(title, field="title")
+        require(len(title) <= 120 and instruction.strip())
         require(all(ceo_scope.allowed(f) for f in files))
         require(set(rules["edit"]) <= set(files))
         require(not rules["edit"] or grant.get("lease"))
@@ -475,7 +479,11 @@ def install(app, port, log, vault):
             require(live(g))
             status = 200
             return response
+        except TitleRejected as exc:
+            payload = exc.to_dict(request.headers.get("x-request-id"))
+            status = exc.status_code
+            return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
         except Exception:
-            return JSONResponse({"error": "denied"}, 403)
+            return JSONResponse({"error": "denied", "code": "denied"}, 403)
         finally:
             log.warning("ceo client=%s op=%s status=%s", client, op, status)
