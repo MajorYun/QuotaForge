@@ -1,0 +1,41 @@
+name: diag-rust
+on: push
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          cd frontend
+          npm ci --no-audit --no-fund
+          npm run build
+          mkdir -p src-tauri/binaries
+          : > src-tauri/binaries/quotaforge-backend-x86_64-pc-windows-msvc.exe
+          cd src-tauri
+          cargo check --message-format=json > cargo.json 2> cargo.err || true
+          python - <<'PY'
+          import json, pathlib
+          def esc(s):
+              return s.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          count = 0
+          for line in pathlib.Path('cargo.json').read_text(encoding='utf-8', errors='replace').splitlines():
+              try:
+                  m = json.loads(line)
+              except Exception:
+                  continue
+              if m.get('reason') == 'compiler-message':
+                  msg = m.get('message') or {}
+                  if msg.get('level') == 'error':
+                      rendered = (msg.get('rendered') or msg.get('message') or '')[:2500]
+                      print('::error title=RustError::' + esc(rendered))
+                      count += 1
+          if count == 0:
+              err = pathlib.Path('cargo.err').read_text(encoding='utf-8', errors='replace')[-2000:]
+              print('::error title=RustDiag::' + esc('no json compiler errors; stderr tail: ' + err))
+          print('::notice::rust-diag-finished errors=' + str(count))
+          PY
