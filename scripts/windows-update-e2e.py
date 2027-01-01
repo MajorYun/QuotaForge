@@ -7,7 +7,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener, urlopen
 
 import psutil
 from playwright.sync_api import sync_playwright
@@ -66,11 +67,17 @@ for file in (config, rust / "Cargo.toml", rust / "Cargo.lock", Path("backend/app
     replace(file, version, old)
 cfg = json.loads(config.read_text("utf8"))
 cfg["plugins"]["updater"]["dangerousInsecureTransportProtocol"] = True
+# Pass CDP through Wry only in the disposable old binary. No debug switch
+# in the installer's environment or in the restarted, signed target.
+cfg["app"]["windows"][0]["additionalBrowserArgs"] = (
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection "
+    "--autoplay-policy=no-user-gesture-required --remote-debugging-port=0"
+)
 config.write_text(json.dumps(cfg), encoding="utf8")
 installer = build(old)
 os.environ.update(QF_DATA_DIR=str(root), QF_WORKSPACE_DIR=str(tmp / "work"),
                   WEBVIEW2_USER_DATA_FOLDER=str(tmp / "webview"),
-                  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--disable-gpu --remote-debugging-port=19342")
+                  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--disable-gpu")
 subprocess.run([str(installer), "/S", f"/D={path}"], check=True, timeout=150)
 assert exe.exists()
 
@@ -108,6 +115,56 @@ def wait(predicate, seconds=120):
 def healthy(v):
     with urlopen("http://127.0.0.1:8765/api/health", timeout=3) as response:
         return json.load(response)["version"] == v
+
+
+def connect_webview(pw, app, profile, seconds=120):
+    # WebView2 can nest Chromium's profile under EBWebView. Some runtimes
+    # expose only the discovery endpoint. Never attach to another desktop.
+    local = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + seconds
+    previous = None
+    last_error = "no CDP listener"
+    while time.monotonic() < deadline:
+        if app.poll() is not None:
+            raise RuntimeError(f"Desktop exited before CDP attachment: {app.returncode}")
+        children = psutil.Process(app.pid).children(recursive=True)
+        webviews = set()
+        flags = set()
+        for proc in children:
+            try:
+                if proc.name().lower() != "msedgewebview2.exe":
+                    continue
+                webviews.add(proc.pid)
+                flags.update(arg for arg in proc.cmdline() if arg.startswith("--remote-debugging-port="))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        listeners = [(c.pid, c.laddr.ip, c.laddr.port) for c in psutil.net_connections("tcp")
+                     if c.pid in webviews and c.status == "LISTEN" and c.laddr.ip in ("127.0.0.1", "::1")]
+        state = (len(webviews), sorted(flags), sorted(listeners))
+        if state != previous:
+            print(f"Desktop pid={app.pid}, WebView2 count/port flags/listeners={state}", flush=True)
+            previous = state
+        for pid, ip, port in listeners:
+            host = f"[::1]:{port}" if ip == "::1" else f"127.0.0.1:{port}"
+            try:
+                for folder in (profile / "EBWebView", profile):
+                    marker = folder / "DevToolsActivePort"
+                    lines = marker.read_text("utf8").splitlines() if marker.is_file() else []
+                    if len(lines) >= 2 and lines[0] == str(port):
+                        route = lines[1]
+                        break
+                else:
+                    with local.open(f"http://{host}/json/version", timeout=2) as response:
+                        route = urlsplit(json.load(response)["webSocketDebuggerUrl"]).path
+                if not route.startswith("/devtools/browser/"):
+                    raise ValueError("Unexpected browser endpoint")
+            except (OSError, KeyError, ValueError) as error:
+                last_error = f"{type(error).__name__}: {error}"
+                continue
+            print(f"Attaching to WebView2 pid={pid} on {host}", flush=True)
+            return pw.chromium.connect_over_cdp(f"ws://{host}{route}", timeout=30000)
+        time.sleep(1)
+    raise TimeoutError(f"WebView2 discovery failed: {previous}, {last_error}")
 
 
 def exercise(page):
@@ -162,13 +219,14 @@ def exercise(page):
 
 with ThreadingHTTPServer(("127.0.0.1", 19341), Feed) as server, sync_playwright() as pw:
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    app = subprocess.Popen([str(exe)])
+    app = subprocess.Popen([str(exe)], cwd=path, env=os.environ.copy())
     wait(lambda: healthy(old))
-    wait(lambda: urlopen("http://127.0.0.1:19342/json/version", timeout=2).close() is None)
-    browser = pw.chromium.connect_over_cdp("http://127.0.0.1:19342")
+    browser = connect_webview(pw, app, tmp / "webview")
     ctx = browser.contexts[0]
-    wait(lambda: any(p.url.startswith("http://127.0.0.1:8765/") for p in ctx.pages))
-    exercise(next(p for p in ctx.pages if p.url.startswith("http://127.0.0.1:8765/")))
+    page = ctx.pages[0] if ctx.pages else ctx.wait_for_event("page", timeout=60000)
+    page.wait_for_url("http://127.0.0.1:8765/**", timeout=60000)
+    page.wait_for_function("typeof window.__TAURI_INTERNALS__?.invoke === 'function'")
+    exercise(page)
     print("Confirmed update from Settings; waiting for NSIS restart")
     assert app.wait(timeout=150) == 0 and Feed.downloads == 3
     wait(lambda: healthy(version), 180)
