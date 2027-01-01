@@ -218,3 +218,49 @@ pub async fn healthy() -> bool {
                 && v["version"] == env!("CARGO_PKG_VERSION")
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signature_for(file: &str) -> String {
+        let raw = format!(
+            "untrusted comment: signature from tauri secret key\nRWTESTBASE64\ntrusted comment: timestamp:1700000000\tfile:{file}\nbytes\n"
+        );
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    }
+
+    #[test]
+    fn offer_validation_binds_source_url_digest_and_signed_filename() {
+        let offer = Offer {
+            version: "1.2.0".into(),
+            notes: "notes".into(),
+            sha256: "a".repeat(64),
+        };
+        let name = "QuotaForge_1.2.0_x64-setup.exe";
+        let url = format!("{RELEASES}/download/v1.2.0/{name}");
+        let sig = signature_for(name);
+        assert!(offer.validate(&url, &sig).is_ok());
+        // A validly signed installer for another version cannot be replayed for this offer.
+        let other = signature_for("QuotaForge_1.1.0_x64-setup.exe");
+        assert!(offer.validate(&url, &other).is_err());
+        // Foreign hosts / mirrors are rejected.
+        assert!(offer
+            .validate("https://evil.example/download/v1.2.0/QuotaForge_1.2.0_x64-setup.exe", &sig)
+            .is_err());
+        // Malformed digest is rejected.
+        let bad = Offer {
+            version: "1.2.0".into(),
+            notes: "notes".into(),
+            sha256: "not-a-digest".into(),
+        };
+        assert!(bad.validate(&url, &sig).is_err());
+    }
+
+    #[test]
+    fn feed_urls_are_pinned_to_the_canonical_repository() {
+        assert_eq!(RELEASES, "https://github.com/MajorYun/QuotaForge/releases");
+        let stable = tauri::async_runtime::block_on(feed(false)).unwrap();
+        assert_eq!(stable, format!("{RELEASES}/latest/download/latest.json"));
+    }
+}

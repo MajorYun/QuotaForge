@@ -88,6 +88,8 @@ export function SettingsPage() {
   const [approvalRequired, setApprovalRequired] = useState(true)
   const [verifyTimeout, setVerifyTimeout] = useState('120')
   const [logLevel, setLogLevel] = useState('INFO')
+  const [closeBehavior, setCloseBehavior] = useState<'exit' | 'tray'>('exit')
+  const [closeSaving, setCloseSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [confirmAutoMerge, setConfirmAutoMerge] = useState(false)
   const [confirmLog, setConfirmLog] = useState<string | null>(null)
@@ -102,6 +104,7 @@ export function SettingsPage() {
     setApprovalRequired(runtime.require_merge_approval !== false)
     setVerifyTimeout(String(runtime.verify_timeout_seconds ?? 120))
     setLogLevel(runtime.log_level || 'INFO')
+    setCloseBehavior(runtime.close_behavior === 'tray' ? 'tray' : 'exit')
   }, [runtime])
 
   const applyTheme = async (mode: ThemeMode) => {
@@ -110,6 +113,26 @@ export function SettingsPage() {
       await updateSettings.mutateAsync({ theme: mode === 'system' ? resolvedTheme : mode })
     } catch {
       // Theme preference is stored locally and still applies; backend sync is best-effort.
+    }
+  }
+
+  const changeCloseBehavior = async (next: 'exit' | 'tray') => {
+    if (next === closeBehavior || closeSaving) return
+    setCloseSaving(true)
+    try {
+      await updateSettings.mutateAsync({ close_behavior: next })
+      setCloseBehavior(next)
+      toast(
+        'success',
+        '关闭窗口行为已更新',
+        next === 'tray'
+          ? '关闭窗口将隐藏到系统托盘；授权与任务时钟继续运行，托盘不可用时会保持窗口可见。'
+          : '关闭窗口将退出应用（默认行为）。',
+      )
+    } catch (err) {
+      toast('error', '保存关闭行为失败', errorMessage(err))
+    } finally {
+      setCloseSaving(false)
     }
   }
 
@@ -577,6 +600,48 @@ export function SettingsPage() {
                     </div>
                   </div>
                 </section>
+
+                {isDesktop && (
+                  <section className="panel overflow-hidden">
+                    <div className="panel-head">
+                      <div>
+                        <h2 className="panel-title">关闭窗口行为</h2>
+                        <p className="mt-0.5 text-[11.5px] text-text-muted">
+                          默认保持原有行为：关闭窗口即退出。仅在你明确选择后才会最小化到系统托盘。
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2 px-4 py-3.5">
+                      {(
+                        [
+                          ['exit', '关闭窗口时退出', '停止接收新任务并安全退出应用。'],
+                          ['tray', '最小化到系统托盘', '隐藏窗口但后台与授权时钟继续运行；可在托盘恢复、查看任务或显式退出。'],
+                        ] as const
+                      ).map(([key, label, hint]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={closeSaving}
+                          onClick={() => void changeCloseBehavior(key)}
+                          className={clsx(
+                            'flex-1 rounded-[6px] border px-3 py-2.5 text-left transition-colors disabled:opacity-60',
+                            closeBehavior === key
+                              ? 'border-accent bg-accent-soft'
+                              : 'border-border bg-bg hover:border-border-strong',
+                          )}
+                        >
+                          <span className="block text-[12.5px] font-medium text-text">{label}</span>
+                          <span className="mt-0.5 block text-[11.5px] leading-relaxed text-text-muted">{hint}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {closeBehavior === 'tray' && (
+                      <p className="border-t border-border px-4 py-2.5 text-[11.5px] leading-relaxed text-text-muted">
+                        托盘不可用或创建失败时不会隐藏窗口；运行中的任务在退出前会等待完成或安全停止，未确认停止时会明确提示，不会显示为已退出。
+                      </p>
+                    )}
+                  </section>
+                )}
 
                 <Updates version={staticInfo.version} />
 

@@ -476,6 +476,7 @@ export interface RuntimeSettings {
   log_level: string
   theme: 'dark' | 'light'
   language: string
+  close_behavior?: 'exit' | 'tray'
   [key: string]: unknown
 }
 
@@ -1435,6 +1436,79 @@ export interface GitHubImportResponse {
     importedAt: string
   }
   idempotent: boolean
+}
+
+export type UpdateChannel = 'stable' | 'preview'
+
+export interface UpdateOffer {
+  version: string
+  notes: string
+  sha256: string
+  url?: string
+  signature?: string
+  channel?: string
+  arch?: string
+}
+
+export interface UpdateInstallCapability {
+  supported: boolean
+  publicKeyConfigured: boolean
+  installed: boolean
+  arch: string
+  reason: string
+  releasePage: string
+  installAllowed?: boolean
+}
+
+export interface UpdateCheckResult {
+  state: string
+  channel: UpdateChannel
+  arch: string
+  currentVersion: string
+  offer: UpdateOffer | null
+  error: { code: string; message: string; retryAfter?: number; retryAt?: string } | null
+  cache: {
+    etag?: string | null
+    checkedAt?: string | null
+    notModified?: boolean
+    stale?: boolean
+    cachedVersion?: string
+  }
+  source: { repository: string; manifestUrl: string }
+  observedAt: string
+  install: UpdateInstallCapability
+  notice?: string
+}
+
+export interface UpdateStatus {
+  state: string
+  channels: UpdateChannel[]
+  repository: string
+  releasePage: string
+  version: string
+  install: UpdateInstallCapability
+  cache: Record<string, unknown>
+}
+
+export interface UpdateConfirmResult {
+  confirmation: { confirmationId: string; digest: string; offer: UpdateOffer; confirmedAt: string }
+  state: string
+}
+
+export interface LifecycleState {
+  phase: 'visible' | 'tray' | 'draining' | 'exited'
+  trayVisible: boolean
+  trayAvailable: boolean
+  trayStatus: 'idle' | 'running' | 'paused' | 'error'
+  trayLabel: string
+  closeBehavior: 'exit' | 'tray'
+  engineState: 'idle' | 'running' | 'frozen'
+  activeTaskIds: number[]
+  activeTasks: Array<{ id: number; title: string; status: string }>
+  pendingReservations: number
+  quitMode: string | null
+  quitConfirmed: boolean
+  updateReserved: boolean
 }
 
 export interface ExtensionCatalogItem {

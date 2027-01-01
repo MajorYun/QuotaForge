@@ -11,6 +11,7 @@ import { Toaster } from '../ui/Toaster'
 import { OfflineBanner } from '../ui/primitives'
 import { QuotaStatusBar } from '../workbench/QuotaStatusBar'
 import { useAppState } from '../../lib/store'
+import { isDesktop } from '../../lib/desktop'
 import { useHealth, useProjects } from '../../lib/queries'
 
 const accountPages = [
@@ -50,13 +51,23 @@ function SectionNav({ path }: { path: string }) {
 }
 
 export function AppShell() {
-  const { setCommandOpen, toggleSidebar, toggleInspector, selectedProjectId, setSelectedProjectId } = useAppState()
+  const { setCommandOpen, toggleSidebar, toggleInspector, selectedProjectId, setSelectedProjectId, toast } = useAppState()
   const { data: projects = [] } = useProjects()
   const health = useHealth()
   const queryClient = useQueryClient()
   const location = useLocation()
   // The inspector is a task-aware panel: it is only shown on workbench routes where a task context exists.
   const inspectorRoute = ['/projects', '/tasks', '/collab', '/artifacts'].includes(location.pathname)
+
+  useEffect(() => {
+    if (!isDesktop) return
+    let off: (() => void) | undefined
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) => listen<string>('qf-lifecycle-notice', (event) => toast('error', '无法确认安全退出', event.payload)))
+      .then((fn) => { off = fn })
+      .catch(() => { /* browser preview has no desktop events */ })
+    return () => { off?.() }
+  }, [toast])
 
   // Keep the selected project valid as projects are created or removed.
   useEffect(() => {

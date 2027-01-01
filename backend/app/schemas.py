@@ -219,3 +219,4 @@ class SettingsUpdate(BaseModel):
     log_level: Optional[Literal["DEBUG", "INFO", "WARNING", "ERROR"]] = None
     theme: Optional[Literal["dark", "light"]] = None
     language: Optional[Literal["zh", "en"]] = None
+    close_behavior: Optional[Literal["exit", "tray"]] = None

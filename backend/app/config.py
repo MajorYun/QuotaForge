@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     github_oauth_scope: str = "read:user"
     # Test-only: allow loopback HTTP stubs / local file remotes for GitHub flows.
     github_allow_local_stub: bool = False
+    # Desktop updater capability markers. The installed installer build sets both;
+    # source/dev builds keep them empty so signed updates stay disabled.
+    updater_public_key: str = ""
+    update_installed: bool = False
 
     max_parallel: int = 2
     require_merge_approval: bool = True

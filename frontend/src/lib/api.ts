@@ -58,6 +58,12 @@ import type {
   SecuritySourceCreate,
   SecuritySourceUpdate,
   SettingsResponse,
+  LifecycleState,
+  UpdateChannel,
+  UpdateCheckResult,
+  UpdateConfirmResult,
+  UpdateOffer,
+  UpdateStatus,
   Skill,
   SkillAttachmentsResponse,
   SkillFileResponse,
@@ -384,6 +390,19 @@ export const api = {
   // ---- settings ----
   settings: () => request<SettingsResponse>('GET', '/api/settings'),
   updateSettings: (payload: Record<string, unknown>) => request<SettingsResponse>('PATCH', '/api/settings', payload),
+  lifecycleState: () => request<LifecycleState>('GET', '/api/lifecycle/state'),
+  updatesStatus: () => request<UpdateStatus>('GET', '/api/updates/status'),
+  checkUpdates: (payload: { channel: UpdateChannel; arch?: string }) =>
+    request<UpdateCheckResult>('POST', '/api/updates/check', payload),
+  confirmUpdate: (payload: { channel: UpdateChannel; offer: UpdateOffer; arch?: string }) =>
+    request<UpdateConfirmResult>('POST', '/api/updates/confirm', payload),
+  verifyUpdateInstall: (payload: {
+    channel: UpdateChannel
+    offer: UpdateOffer
+    confirmationId: string
+    arch?: string
+  }) =>
+    request<{ allowed: boolean; code?: string; message: string }>('POST', '/api/updates/verify-install', payload),
 
   // ---- phase 3: capability centre (experts / skills / devtools) ----
   expertCategories: () => request<ExpertCategoriesResponse>('GET', '/api/experts/categories'),

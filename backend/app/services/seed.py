@@ -16,6 +16,7 @@ DEFAULT_SETTINGS: dict = {
     "log_level": "INFO",
     "theme": "dark",
     "language": "zh",
+    "close_behavior": "exit",
 }
 
 

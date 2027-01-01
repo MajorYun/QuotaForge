@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.datastructures import Headers
 
-from .api import capability, devtools_ext, extensions, git_ext, harness, model_pool, projects, providers, quota, security, tasks, teams, terminal, usage, ws
+from .api import capability, devtools_ext, extensions, git_ext, harness, lifecycle, model_pool, projects, providers, quota, security, tasks, teams, terminal, usage, ws
 from .config import get_settings
 from .db import SessionLocal, dispose_engine
 from .events import bus
@@ -130,6 +130,7 @@ def create_app() -> FastAPI:
     app.include_router(security.router)
     app.include_router(devtools_ext.router)
     app.include_router(harness.router)
+    app.include_router(lifecycle.router)
     app.include_router(ws.router)
 
     @app.get("/api/health")

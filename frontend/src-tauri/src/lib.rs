@@ -88,6 +88,125 @@ mod winjob {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod single_instance {
+    use super::*;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    pub struct InstanceGuard(usize);
+
+    impl InstanceGuard {
+        pub fn acquire() -> Option<Self> {
+            unsafe {
+                let name: Vec<u16> = "Local\\QuotaForge.Desktop.SingleInstance.V1"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+                if handle.is_null() {
+                    // Cannot create the mutex (very unusual): continue and let the port check guard.
+                    return Some(Self(0));
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(handle);
+                    None
+                } else {
+                    Some(Self(handle as usize))
+                }
+            }
+        }
+    }
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0 as _);
+                }
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> *mut std::ffi::c_void;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    /// Bring the already running main window to the foreground (second launch activates it).
+    pub fn activate_existing() {
+        const SW_RESTORE: i32 = 9;
+        let title: Vec<u16> = "QuotaForge".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+const LIFECYCLE_URL: &str = "http://127.0.0.1:8765/api/lifecycle";
+
+async fn lifecycle_get(session: &str) -> Option<serde_json::Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let mut request = client.get(format!("{LIFECYCLE_URL}/state"));
+    if !session.is_empty() {
+        request = request.header("x-qf-desktop", session);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<serde_json::Value>().await.ok()
+}
+
+async fn lifecycle_post(session: &str, path: &str, body: serde_json::Value) -> Option<serde_json::Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let mut request = client.post(format!("{LIFECYCLE_URL}/{path}")).json(&body);
+    if !session.is_empty() {
+        request = request.header("x-qf-desktop", session);
+    }
+    let response = request.send().await.ok()?;
+    response.json::<serde_json::Value>().await.ok()
+}
+
+#[derive(Clone)]
+struct UiSnapshot {
+    close_behavior: String,
+    tray_available: bool,
+    phase: String,
+    tray_label: String,
+}
+
+impl Default for UiSnapshot {
+    fn default() -> Self {
+        // Default behavior stays "exit on close"; hiding to tray requires an explicit user choice.
+        Self { close_behavior: "exit".into(), tray_available: false, phase: "visible".into(), tray_label: "空闲".into() }
+    }
+}
+
 enum BackendEvent { Busy, Exit(Option<i32>) }
 
 #[derive(Default)]
@@ -95,8 +214,11 @@ struct BackendState {
     session: Mutex<String>,
     sidecar: Mutex<Option<(CommandChild, mpsc::Receiver<BackendEvent>)>>,
     dev_process: Mutex<Option<Child>>,
+    ui: Mutex<UiSnapshot>,
     #[cfg(target_os = "windows")]
     job: Mutex<Option<winjob::Job>>,
+    #[cfg(target_os = "windows")]
+    instance: Mutex<Option<single_instance::InstanceGuard>>,
 }
 
 fn log_path(_app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -364,6 +486,38 @@ fn startup_enabled(enabled: Option<bool>) -> Result<bool, String> {
     Err("仅支持 Windows".into())
 }
 
+fn spawn_lifecycle_poll(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        let session = {
+            let state = app.state::<BackendState>();
+            state.session.lock().map(|s| s.clone()).unwrap_or_default()
+        };
+        if let Some(value) = tauri::async_runtime::block_on(lifecycle_get(&session)) {
+            let behavior = value["closeBehavior"].as_str().unwrap_or("exit").to_string();
+            let phase = value["phase"].as_str().unwrap_or("visible").to_string();
+            let label = value["trayLabel"].as_str().unwrap_or("空闲").to_string();
+            let active = value["activeTaskIds"].as_array().map(|a| a.len()).unwrap_or(0);
+            let tooltip = format!("QuotaForge · {label}（活动任务 {active}）");
+            {
+                let state = app.state::<BackendState>();
+                if let Ok(mut ui) = state.ui.lock() {
+                    ui.close_behavior = behavior;
+                    ui.phase = phase.clone();
+                    ui.tray_label = label;
+                }
+            }
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                let _ = tray.set_tooltip(Some(tooltip.as_str()));
+            }
+            if phase == "exited" {
+                app.exit(0);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
+}
+
 mod updates;
 use updates::*;
 
@@ -381,23 +535,106 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![reveal_path, startup_enabled, updates::update_channel, updates::check_update])
         .setup(|app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "windows")]
+            {
+                let state = app.state::<BackendState>();
+                match single_instance::InstanceGuard::acquire() {
+                    Some(guard) => {
+                        *state.instance.lock().unwrap() = Some(guard);
+                    }
+                    None => {
+                        single_instance::activate_existing();
+                        return Err("QuotaForge 已在运行，已激活现有窗口".into());
+                    }
+                }
+            }
             if let Some(icon) = app.default_window_icon() {
-                tauri::tray::TrayIconBuilder::new()
+                use tauri::menu::{Menu, MenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                let restore_item = MenuItem::with_id(app, "qf-restore", "恢复窗口", true, None::<&str>)?;
+                let tasks_item = MenuItem::with_id(app, "qf-tasks", "查看任务", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "qf-quit", "显式退出", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&restore_item, &tasks_item, &quit_item])?;
+                let built = tauri::tray::TrayIconBuilder::with_id("main-tray")
                     .icon(icon.clone())
-                    .tooltip("QuotaForge")
+                    .tooltip("QuotaForge · 空闲")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                        "qf-restore" => {
+                            show_main_window(app_handle);
+                            let state = app_handle.state::<BackendState>();
+                            let session = state.session.lock().unwrap().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = lifecycle_post(&session, "tray", serde_json::json!({"action": "restore", "trayAvailable": true})).await;
+                            });
+                        }
+                        "qf-tasks" => {
+                            show_main_window(app_handle);
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                let _ = window.eval("window.location.assign('/tasks')");
+                            }
+                            let state = app_handle.state::<BackendState>();
+                            let session = state.session.lock().unwrap().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = lifecycle_post(&session, "tray", serde_json::json!({"action": "restore", "trayAvailable": true})).await;
+                            });
+                        }
+                        "qf-quit" => {
+                            let app_handle = app_handle.clone();
+                            let state = app_handle.state::<BackendState>();
+                            let session = state.session.lock().unwrap().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let result = lifecycle_post(
+                                    &session,
+                                    "quit",
+                                    serde_json::json!({"mode": "stop", "waitSeconds": 5}),
+                                )
+                                .await;
+                                let confirmed = result
+                                    .as_ref()
+                                    .and_then(|v| v.get("confirmed"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if confirmed {
+                                    app_handle.exit(0);
+                                } else {
+                                    show_main_window(&app_handle);
+                                    let message = result
+                                        .as_ref()
+                                        .and_then(|v| v.get("message"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("无法确认安全退出：后端未响应，请检查后重试")
+                                        .to_string();
+                                    let _ = app_handle.emit("qf-lifecycle-notice", message);
+                                }
+                            });
+                        }
+                        _ => {}
+                    })
                     .on_tray_icon_event(|tray, event| {
-                        use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
                         if let TrayIconEvent::Click {
                             button: MouseButton::Left, button_state: MouseButtonState::Up, ..
                         } = event {
-                            if let Some(window) = tray.app_handle().get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.unminimize();
-                                let _ = window.set_focus();
-                            }
+                            let app_handle = tray.app_handle();
+                            show_main_window(app_handle);
+                            let state = app_handle.state::<BackendState>();
+                            let session = state.session.lock().unwrap().clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = lifecycle_post(&session, "tray", serde_json::json!({"action": "restore", "trayAvailable": true})).await;
+                            });
                         }
                     })
-                    .build(app)?;
+                    .build(app);
+                match built {
+                    Ok(_) => {
+                        app.state::<BackendState>().ui.lock().unwrap().tray_available = true;
+                    }
+                    Err(err) => {
+                        // Tray creation failed: never hide the window to an unrecoverable state.
+                        log_line(&handle, &format!("tray creation failed: {err}"));
+                    }
+                }
             }
             let state = app.state::<BackendState>();
 
@@ -443,7 +680,43 @@ pub fn run() {
                     }
                 }
                 let _ = window.show();
+                let close_handle = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        let state = close_handle.state::<BackendState>();
+                        let (behavior, available, phase) = {
+                            let ui = state.ui.lock().unwrap();
+                            (ui.close_behavior.clone(), ui.tray_available, ui.phase.clone())
+                        };
+                        // Hide to tray only when the user explicitly enabled it, the tray exists,
+                        // and no quit/update drain is in progress. Otherwise close exits normally.
+                        if behavior == "tray" && available && phase != "draining" && phase != "exited" {
+                            api.prevent_close();
+                            if let Some(win) = close_handle.get_webview_window("main") {
+                                let _ = win.hide();
+                            }
+                            let session = state.session.lock().unwrap().clone();
+                            let handle = close_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let result = lifecycle_post(
+                                    &session,
+                                    "tray",
+                                    serde_json::json!({"action": "hide", "trayAvailable": true}),
+                                )
+                                .await;
+                                if result.is_none() {
+                                    // Backend unreachable: bring the window back instead of hiding.
+                                    show_main_window(&handle);
+                                } else if let Ok(mut ui) = handle.state::<BackendState>().ui.lock() {
+                                    ui.phase = "tray".into();
+                                }
+                                let _ = handle.emit("qf-lifecycle", "tray");
+                            });
+                        }
+                    }
+                });
             }
+            spawn_lifecycle_poll(handle.clone());
             Ok(())
         })
         .build(tauri::generate_context!())

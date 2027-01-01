@@ -145,6 +145,7 @@ class Engine:
         self._wake = asyncio.Event()
         self._mutex = asyncio.Lock()
         self._stopping = False
+        self._dispatch_frozen = False
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -153,7 +154,35 @@ class Engine:
         await self.recover()
         self._stop.clear()
         self._stopping = False
+        self._dispatch_frozen = False
         self._loop_task = asyncio.create_task(self._loop(), name="qf-scheduler-loop")
+
+    async def freeze_dispatch(self) -> None:
+        """Block new task dispatch without killing the scheduler loop (cancellable drain)."""
+        self._dispatch_frozen = True
+        self._wake.set()
+
+    def unfreeze_dispatch(self) -> None:
+        self._dispatch_frozen = False
+        self._wake.set()
+
+    def dispatch_frozen(self) -> bool:
+        return bool(self._dispatch_frozen or self._stop.is_set())
+
+    async def stop_active_for_shutdown(self, timeout: float = 8.0) -> list[int]:
+        """Mark active runs as shutdown (save checkpoints, return to pending) and wait."""
+        ids = list(self._active.keys())
+        for tid in ids:
+            self._control[tid] = "shutdown"
+        runners = [self._active[t] for t in ids if t in self._active and not self._active[t].done()]
+        for t in runners:
+            t.cancel()
+        if runners:
+            try:
+                await asyncio.wait_for(asyncio.gather(*runners, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+        return list(self._active.keys())
 
     async def reserve_update(self) -> bool:
         """Refuse active work and prevent the scheduler from winning a subsequent race."""
@@ -163,6 +192,14 @@ class Engine:
             self._stop.set()
             self._wake.set()
             return True
+
+    async def release_update_reservation(self) -> None:
+        """Undo an update reservation when pre-install steps fail (restore scheduling)."""
+        self._stop.clear()
+        if self._loop_task is None or self._loop_task.done():
+            self._stop.clear()
+            self._loop_task = asyncio.create_task(self._loop(), name="qf-scheduler-loop")
+        self._wake.set()
 
     async def stop(self) -> None:
         self._stopping = True
@@ -395,7 +432,7 @@ class Engine:
     async def schedule_once(self) -> list[int]:
         started: list[int] = []
         async with self._mutex:
-            if self._stop.is_set():
+            if self._stop.is_set() or self._dispatch_frozen:
                 return started
             async with self.sf() as db:
                 max_parallel = int(await self._setting(db, "max_parallel", self.settings.max_parallel) or 1)
