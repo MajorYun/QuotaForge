@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tauri::{Manager, RunEvent, Url};
+use tauri::{Emitter, Manager, RunEvent, Url};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
@@ -559,7 +559,8 @@ pub fn run() {
                     .icon(icon.clone())
                     .tooltip("QuotaForge · 空闲")
                     .menu(&menu)
-                    .show_menu_on_left_click(false)
+                    // Tauri 2.1.1 API name; false keeps left-click for our restore handler.
+                    .menu_on_left_click(false)
                     .on_menu_event(|app_handle, event| match event.id().as_ref() {
                         "qf-restore" => {
                             show_main_window(app_handle);
@@ -707,8 +708,11 @@ pub fn run() {
                                 if result.is_none() {
                                     // Backend unreachable: bring the window back instead of hiding.
                                     show_main_window(&handle);
-                                } else if let Ok(mut ui) = handle.state::<BackendState>().ui.lock() {
-                                    ui.phase = "tray".into();
+                                } else {
+                                    let state = handle.state::<BackendState>();
+                                    if let Ok(mut ui) = state.ui.lock() {
+                                        ui.phase = "tray".into();
+                                    }
                                 }
                                 let _ = handle.emit("qf-lifecycle", "tray");
                             });
