@@ -80,6 +80,12 @@ class ModelRecord(Base):
     discovered_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
 
+    def security_metadata(self):
+        """Stable model behavior/source metadata; display labels are not authority."""
+        return (self.context_window, tuple(sorted(self.reasoning_levels or [])), self.supports_tools,
+                tuple(sorted(self.capabilities or [])), self.available, self.source)
+
+
 class Team(TimestampMixin, Base):
     __tablename__ = "teams"
 

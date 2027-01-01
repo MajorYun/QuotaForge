@@ -267,6 +267,7 @@ async def discover_models(provider_id: int, account_id: Optional[int] = Query(de
                                available=mi.available, source=mi.source))
             created += 1
         else:
+            before = existing.security_metadata()
             existing.display_name = mi.display_name
             existing.context_window = mi.context_window
             existing.reasoning_levels = list(mi.reasoning_levels)
@@ -274,7 +275,8 @@ async def discover_models(provider_id: int, account_id: Optional[int] = Query(de
             existing.capabilities = list(mi.capabilities)
             existing.available = mi.available
             existing.source = mi.source
-            existing.discovered_at = utcnow()
+            if existing.security_metadata() != before:
+                existing.discovered_at = utcnow()
             updated += 1
     await db.commit()
     bus.publish("provider_update", {"provider_id": p.id})
@@ -318,9 +320,12 @@ async def update_model(model_id: int, payload: dict, db: AsyncSession = Depends(
     if m is None:
         raise HTTPException(status_code=404, detail="模型不存在")
     allowed = {"display_name", "available", "context_window", "capabilities", "supports_tools", "reasoning_levels"}
+    before = m.security_metadata()
     for key, value in payload.items():
         if key in allowed:
             setattr(m, key, value)
+    if m.security_metadata() != before:
+        m.discovered_at = utcnow()
     await db.commit()
     return model_to_dict(m)
 

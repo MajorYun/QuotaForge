@@ -21,7 +21,7 @@ from .models import Account, ModelRecord, Plan, Project, Provider, Role, Task, T
 from .schemas import RoleUpdate, TaskCreate, TeamCreate
 from .services import ceo_scope
 from .services.bridge_evidence import public_text
-from .services.delegation import GrantError, Lease, fingerprint, identity, read_identity
+from .services.delegation import GrantError, Lease, fingerprint, identity, model_pin, read_identity
 
 ROUTE = "/api/ceo/v2"
 PAIR_DOMAIN = b"QuotaForge.CEO.pair.v2\n"
@@ -56,7 +56,7 @@ async def model_pair(db, aid, mid):
         stamp = (provider.created_at, account.created_at, model.model_key)
     else:
         stamp = read_identity(provider, account, model)
-    return (stamp, model.discovered_at), account, model, provider
+    return (stamp, model_pin(model)), account, model, provider
 
 
 async def business(db, engine, grant, op, args):

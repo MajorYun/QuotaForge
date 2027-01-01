@@ -58,6 +58,11 @@ def role_stamp(r):
                   r.provider_id, r.permissions, r.allowed_tools, r.system_prompt, r.budget_limit, r.version)
 
 
+def model_pin(m):
+    # discovered_at changes on insertion or semantic change, not a heartbeat.
+    return digest("model-v2", m.id, m.provider_id, m.model_key, m.discovered_at, m.security_metadata())
+
+
 def read_identity(p, a, m):
     if not p or not a or not m or a.provider_id != p.id or m.provider_id != p.id:
         raise GrantError("角色缺少账号或模型，或两者平台不一致")
@@ -65,7 +70,7 @@ def read_identity(p, a, m):
         raise GrantError("执行要求启用的真实平台、活跃账号和可用模型")
     if a.credential_ref or (p.kind, a.auth_mode) not in {("workbuddy","cli_login"), ("codex","chatgpt_login")}:
         raise GrantError("执行只接受 WorkBuddy CLI 或 Codex ChatGPT 登录，不接受密钥账号")
-    return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, m.id, m.model_key)
+    return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, model_pin(m))
 
 
 def _field_names(fields):
@@ -122,7 +127,7 @@ class Lease:
             except GrantError as exc:
                 raise GrantError(f"{r.template_key}：{exc}") from None
             if self.ceo:
-                if (a.id, m.id) not in self.pairs or self.pairs[a.id, m.id] != (stamp, m.discovered_at):
+                if (a.id, m.id) not in self.pairs or self.pairs[a.id, m.id] != (stamp, model_pin(m)):
                     raise GrantError("执行角色没有匹配的授权账号和模型")
                 if r.template_key == "security_engineer" and (p.kind != "workbuddy" or "deepseek" not in m.model_key.lower()):
                     raise GrantError("安全工程师需要 WorkBuddy 的 DeepSeek 模型")
