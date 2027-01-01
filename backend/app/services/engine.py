@@ -778,6 +778,9 @@ class Engine:
             wt_path = task.worktree_path or str(
                 (Path(project.path) / ".quotaforge" / "worktrees" / f"task-{task.id}").resolve()
             )
+            if lease and lease.ceo and (Path(wt_path).exists() or await git_ops.branch_exists(project.path, branch)):
+                await self._precheck_fail(db, task, "permission_denied", "授权工作树或分支已存在")
+                return
             try:
                 await git_ops.worktree_add(project.path, wt_path, branch, base_commit)
             except git_ops.GitError as exc:
@@ -955,6 +958,19 @@ class Engine:
                     cwd=wt_path, check=False, timeout=10)
                 cmd_results.append(CommandResult("git diff --check", code, code == 0,
                     "差异格式检查通过" if code == 0 else "差异格式检查失败", 0).to_dict())
+            functional = "not_run"
+            if reviewed_head and lease.rules[task.id]["verify"] and code == 0:
+                from . import ceo_scope
+                await db.refresh(role)
+                if (not lease.valid() or (role.permissions or {}).get("run_commands") is not True
+                        or "run_tests" not in (role.allowed_tools or [])):
+                    raise PermissionError
+                check = await ceo_scope.verify(wt_path, lease.scope, extra_forbidden)
+                if (not lease.valid() or await git_ops.rev_parse(wt_path, "HEAD") != reviewed_head
+                        or await git_ops.is_dirty(wt_path)):
+                    check.update(passed=False, output="测试期间工作树或授权发生变化")
+                cmd_results.append(check)
+                functional = "passed" if check["passed"] else "failed" if check["exit_code"] is not None or check["timed_out"] else "not_run"
             for cmd in (task.verify_commands or []):
                 await db.refresh(role)
                 denial = runtime.task_denial(role, task)
@@ -991,7 +1007,10 @@ class Engine:
                 "adapter_selfcheck": adapter_check,
                 "verified_real_commands": any(type(r.get("exit_code")) is int for r in cmd_results),
                 "reviewed_head": reviewed_head,
-                "verification_kind": "diff_check" if reviewed_head else "commands" if cmd_results else "existence",
+                "functional_tests": functional if reviewed_head else "unknown",
+                "baseline": base_commit if reviewed_head else None,
+                "changed": changed if reviewed_head else None,
+                "verification_kind": "python-project" if functional != "not_run" else "diff_check" if reviewed_head else "commands" if cmd_results else "existence",
                 "checked_at": iso(utcnow()),
             }
             task.test_report = test_report
@@ -1008,7 +1027,7 @@ class Engine:
                 await db.commit()
                 return
 
-            await self._emit(db, task, run.id, "test_result", "差异格式检查通过，未执行功能测试" if reviewed_head else "检查通过" if cmd_results else "交付物存在，未执行验证命令", test_report)
+            await self._emit(db, task, run.id, "test_result", "项目功能测试通过" if functional == "passed" else "差异格式检查通过，未执行功能测试" if reviewed_head else "检查通过" if cmd_results else "交付物存在，未执行验证命令", test_report)
             for rel in changed[:80]:
                 full = Path(wt_path) / rel
                 if full.is_file():
@@ -1672,7 +1691,8 @@ class Engine:
                 if plan and plan.planner == "ceo-v2" and plan.raw.get("delegated_dot"):
                     runs = list(await db.scalars(select(TaskRun).where(TaskRun.task_id == task.id)
                                                  .order_by(TaskRun.id.desc()).limit(3)))
-                    if (actor == "auto" or head != (task.test_report or {}).get("reviewed_head")
+                    if (actor == "auto" or await git_ops.rev_parse(project.path, project.base_branch) != task.base_commit
+                            or head != (task.test_report or {}).get("reviewed_head")
                             or [r.phase for r in runs] != ["audit", "security", "execute"]
                             or any(r.status != "succeeded" for r in runs)
                             or any((r.audit or {}).get("verdict") != "pass" for r in runs[:2])):

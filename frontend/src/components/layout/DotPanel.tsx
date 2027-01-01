@@ -86,7 +86,7 @@ export function DotPanel() {
   </>
 }
 
-type Grant = {active:boolean; id:string; client:string; project:number; team:number; end:number; ops:string[]}
+type Grant = {target:string; persistent:boolean; active:boolean; id:string; client:string; project:number; team:number; end:number; ops:string[]}
 async function ceo(action:string, fields = {}):Promise<Grant> {
   const res = await fetch('/api/desktop/ceo', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action,...fields})})
@@ -102,7 +102,20 @@ function CeoPanel() {
   const providers = useQuery({queryKey:['ceo-providers'],queryFn:api.providers})
   const [error,setError] = useState('')
   const [busy,setBusy] = useState(false)
+  const [challenge,setChallenge] = useState('')
+  const [proof,setProof] = useState('')
   const g = grant.data
+  let fingerprint = ''
+  try {
+    const value = JSON.parse(proof).fingerprint
+    if (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) fingerprint = value
+  } catch { /* incomplete paste */ }
+  async function challengeClient() {
+    setError('')
+    setProof('')
+    try { setChallenge(JSON.stringify(await ceo('challenge'))) }
+    catch(e) {setError(String(e))}
+  }
   async function submit(form:FormData) {
     setBusy(true)
     setError('')
@@ -115,7 +128,12 @@ function CeoPanel() {
         if (form.has('plan') || form.has('execute')) ops.push('draft','card','adjust','reassign','pause','stop','repair')
         const limit = Number(form.get('limit'))
         if (form.has('execute')) ops.push('execute')
-        await ceo('pair',{project:project?.id,team:project?.team_id,public:form.get('public'),ops,
+        const answer = JSON.parse(proof)
+        const edits = String(form.get('edits')).split(/\r?\n/).map(s=>s.trim()).filter(Boolean)
+        const profiles = form.has('test') ? ['python-project'] : []
+        if (!fingerprint || !window.confirm('请对照独立客户端指纹确认配对\n'+fingerprint+'\n项目 '+project?.name+'\n'+ops.join(', ')+'\n'+edits.join('\n')+'\n'+profiles.join())) return
+        await ceo('pair',{project:project?.id,team:project?.team_id,public:answer.public,proof:answer.proof,fingerprint,ops,
+          edits,profiles,persistent:form.has('persistent'),
           pairs:form.getAll('pair').map(v=>String(v).split(':').map(Number)),minutes:Number(form.get('minutes')),
           ...(form.has('execute') ? {taskLimit:limit,requestLimit:limit*3} : {})})
       }
@@ -126,16 +144,21 @@ function CeoPanel() {
     <summary>独立 CEO v2 配对 · {g?.active?'已授权':'默认关闭'}</summary>
     <form className="space-y-2 break-all" onSubmit={e=>{e.preventDefault();void submit(new FormData(e.currentTarget))}}>
       {g?.active ? <>
-        <p>项目 #{g.project} · 团队 #{g.team} · 到期 {new Date(g.end*1000).toLocaleString()}</p>
+        <p>项目 #{g.project} · 团队 #{g.team} · {g.end ? new Date(g.end*1000).toLocaleString()+' 到期' : '持续至撤销'} · {g.persistent?'跨重启':'仅本次'}</p>
+        <p>目标 {g.target}</p>
         <p>公钥指纹 {g.client}</p><p>授权编号 {g.id}</p><p>{g.ops.join(' · ')}</p>
       </> : <>
-        <p>仅填写已核对的本机客户端 Ed25519 公钥，切勿填写私钥。可读任务、角色、脱敏证据和所选账户用量。重启失效，与 Dot 授权分别撤销。</p>
-        <input className="input w-full" name="public" required pattern="[a-f0-9]{64}" placeholder="64 位小写十六进制公钥" autoComplete="off"/>
+        <p>将挑战交给独立签名客户端。仅粘贴公钥证明，切勿填写私钥。可读任务、角色、脱敏证据和所选账户用量。与 Dot 授权分别撤销。</p>
+        <button type="button" className="btn" onClick={challengeClient}>生成一次性挑战（3 分钟）</button>
+        {challenge && <p className="select-text">{challenge}</p>}
+        <textarea className="input w-full" required value={proof} onChange={e=>setProof(e.target.value)} placeholder="粘贴 proof 命令输出的 JSON" autoComplete="off"/>
+        <p>请独立核对公钥指纹 {fingerprint}</p>
         <select name="project" className="btn" required defaultValue="">
           <option value="">选择项目与团队</option>
           {projects.data?.projects.filter(p=>p.team_id).map(p=><option key={p.id} value={p.id}>{p.name} · #{p.team_id}</option>)}
         </select>
-        <select name="minutes" className="btn" aria-label="配对时长">{[15,60,1440,10080,43200].map(m=><option key={m} value={m}>{m} 分钟</option>)}</select>
+        <select name="minutes" className="btn" aria-label="配对时长">{[15,60,1440,10080,43200].map(m=><option key={m} value={m}>{m} 分钟</option>)}<option value="0">持续至撤销（须勾选跨重启）</option></select>
+        <label className="block"><input type="checkbox" name="persistent"/> 在凭据管理器校验下跨重启保留授权及剩余额度</label>
         <div className="max-h-32 overflow-y-auto">
           {accounts.data?.accounts.filter(a=>!a.is_mock && a.status==='active' && !a.has_credential).map(a=>
             providers.data?.providers.find(p=>p.id===a.provider_id)?.models.filter(m=>m.available).map(m=>
@@ -143,11 +166,15 @@ function CeoPanel() {
         </div>
         <label className="block"><input name="manage" type="checkbox"/> 允许新建未绑定团队、修改空闲团队模型与提示词，影响今后任务</label>
         <label className="block"><input name="plan" type="checkbox"/> 允许草稿、改派、调度和停止排队任务</label>
-        <label className="block"><input name="execute" type="checkbox"/> 另行允许规划和执行新文件任务，含返工、DeepSeek 预审、独立审计和 git diff --check。每任务最多三次 CLI 启动，可能消耗订阅额度或积分，不能合并或发布。</label>
+        <label className="block"><input name="execute" type="checkbox"/> 另行允许规划和执行文件任务，含返工、DeepSeek 预审、独立审计和 git diff --check。每任务最多三次 CLI 启动，可能消耗订阅额度或积分，不能合并或发布。</label>
+        <label className="block">允许提交给模型并修改的已有文件，每行一个项目相对路径，最多 8 个。留空只允许新增。
+          <textarea name="edits" className="input w-full" placeholder="backend/src/example.py"/></label>
+        <label className="block"><input type="checkbox" name="test"/> 每次执行必须运行 python-project，使用当前基线 tests/qf_verify.py。此脚本以本机用户权限运行，工作树不提供系统沙箱。仅在已审查脚本及其依赖，且信任其处理模型输出的方式后启用。</label>
         <label>含返工的任务上限 <input name="limit" type="number" min="1" max="6" defaultValue="1" required/></label>
       </>}
+      {grant.isError && <button type="button" className="btn" onClick={async()=>{try{await ceo('revoke');await grant.refetch()}catch(e){setError(String(e))}}}>授权校验失败，清除授权</button>}
       {error && <p role="alert">{error}</p>}
-      <button type="submit" className="btn" disabled={!g||busy}>{g?.active?'撤销 CEO 授权':'确认配对并授权'}</button>
+      <button type="submit" className="btn" disabled={busy||!g||(!g.active&&(!fingerprint||!challenge))}>{g?.active?'撤销 CEO 授权':'确认配对并授权'}</button>
     </form>
   </details>
 }

@@ -1,5 +1,8 @@
 """Desktop ASGI owner and signed client; isolated Git and no model network calls."""
 import asyncio
+import hashlib
+from pathlib import Path
+from app.services import git_ops
 import json
 import secrets
 import time
@@ -28,7 +31,7 @@ async def paired(client, project, **options):
     private = Ed25519PrivateKey.generate()
     app = create_app()
     app.state.engine = client.app_engine
-    protect(app, owner_token, 36473, object())
+    protect(app, owner_token, 36473, SimpleNamespace(set_password=lambda *a: None))
     target = "127.0.0.1:36473"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://" + target) as http:
         owner_path = "/api/desktop/ceo"
@@ -37,7 +40,12 @@ async def paired(client, project, **options):
         async def owner(action, **kwargs):
             return await http.post(owner_path, headers={"x-qf-desktop": owner_token}, json=dict(action=action, **kwargs))
 
-        paired = await owner("pair", public=private.public_key().public_bytes_raw().hex(), minutes=10,
+        challenge = (await owner("challenge")).json()["challenge"]
+        raw = private.public_key().public_bytes_raw()
+        proof = private.sign(ceo.PAIR_DOMAIN + (target+"\n"+challenge).encode()).hex()
+        paired = await owner("pair", public=raw.hex(), minutes=10, persistent=False,
+                             fingerprint=hashlib.sha256(raw).hexdigest(), proof=proof,
+                             edits=options.pop("edits", []), profiles=options.pop("profiles", []),
                              project=project["id"], team=project["team_id"], **options)
         assert paired.status_code == 200, paired.text
 
@@ -133,8 +141,8 @@ async def test_revoke_in_flight_rolls_back(client, project_tmp, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("critical", [True, False])
-async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical):
+@pytest.mark.parametrize("critical,edit", [(True, None), (False, None), (False, "pass"), (False, "fail")])
+async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical, edit):
     calls = []
 
     class Stub:
@@ -143,6 +151,10 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
             calls.append(req.template_key)
             if req.mode == "execute":
                 text = json.dumps({"src/a.py": "a = 1", "src/b.py": "b = 2"})
+                if edit:
+                    assert "ORIGINAL" in req.description
+                    text = json.dumps({"backend/src/a.py": "a = 1" if edit == "pass" else "a = 9",
+                                       "frontend/src/b.ts": "export const b = 2"})
             else:
                 issues = [{"severity": "critical", "file": "src/a.py", "message": "缺少边界检查",
                            "advice": "增加范围校验"}] if critical else []
@@ -154,7 +166,23 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
     monkeypatch.setattr(engine, "build_adapter", lambda *a: Stub())
     monkeypatch.setattr(client.app_engine, "_should_sync_quota", lambda *a: False)
     team = await create_team(client, "review")
-    p = await create_project(client, project_tmp, "gate-" + str(critical), team["id"])
+    p = await create_project(client, project_tmp, "gate-" + str(critical) + str(edit), team["id"])
+    root = Path(p["path"])
+    if edit:
+        for directory in ("backend/src", "frontend/src", "tests"):
+            (root/directory).mkdir(exist_ok=True, parents=True)
+        (root/"backend/src/a.py").write_text("a = 0 # ORIGINAL")
+        (root/"frontend/src/b.ts").write_text("export const b = 0")
+        (root/"tests/qf_verify.py").write_text(
+            "import ast, pathlib, unittest\n"
+            "class Contract(unittest.TestCase):\n"
+            " def test_combined(self):\n"
+            "  a=ast.literal_eval(pathlib.Path('backend/src/a.py').read_text().split('=')[1])\n"
+            "  b=int(pathlib.Path('frontend/src/b.ts').read_text().split('=')[1])\n"
+            "  self.assertEqual(a+b,3)\n"
+            "unittest.main()\n")
+        await git_ops.commit_all(str(root), "owner approved contract")
+    edits = ["backend/src/a.py", "frontend/src/b.ts"] if edit else []
     response = await client.post(f"/api/teams/{team['id']}/roles", json={
         "template_key": "security_engineer", "name": "安全", "system_prompt": "Audit only"})
     assert response.status_code == 201 and response.json()["template_key"] == "security_engineer"
@@ -173,14 +201,26 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
                 dev = r.id
         await db.commit()
     async with paired(client, p, pairs=[[account.id, model.id]], taskLimit=1, requestLimit=3,
+                      edits=edits, profiles=["python-project"] if edit else [],
                       ops=["draft", "repair", "stop", "card", "schedule", "execute", "evidence", "usage", "events", "status"]) as (call, owner):
         card = dict(role=dev, title="新增模块", goal="Add modules", plan="Write two modules. " * 20,
                     nonGoals="No network", tests=["Check diff"], files=["src/a.py", "src/b.py"], dependencies=[])
         await call("card", json.dumps(dict(card, dependencies=[999999])), code=403)
+        if edit:
+            card.update(files=edits, edit=edits, verify=["python-project"])
+            for change in (dict(verify=["python evil.py"]), dict(edit=[]), dict(edit=["backend/other.py"]),
+                           dict(files=["/etc/passwd"]), dict(files=["backend/../bad.py"]), dict(verify=[])):
+                await call("card", json.dumps(dict(card, **change)), code=403)
         draft = await call("card", json.dumps(card))
         t = draft["task"]
         version = (await call("schedule", t))["version"]
         await call("execute", t, draft["plan"], "bad", code=403)
+        if edit:
+            baseline = (root/"backend/src/a.py").read_bytes()
+            (root/"backend/src/a.py").write_text("a = 4")
+            await call("execute", t, draft["plan"], version, code=403)
+            (root/"backend/src/a.py").write_bytes(baseline)
+            assert not calls
         await call("execute", t, draft["plan"], version)
 
         async def done():
@@ -189,6 +229,21 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
 
         result = await wait_until(done, timeout=15, desc="security review")
         evidence = await call("evidence", t)
+        if edit:
+            assert "ORIGINAL" in (root/"backend/src/a.py").read_text()
+            assert evidence["verification"]["functional_tests"] == ("passed" if edit == "pass" else "failed"), evidence
+            assert evidence["verification"]["results"][1]["exit_code"] == (0 if edit == "pass" else 1)
+            if edit == "fail":
+                assert calls == ["developer"] and result["status"] == "failed"
+                assert (await client.post(f"/api/tasks/{t}/approve")).status_code == 409
+            else:
+                assert calls == ["developer", "security_engineer", "reviewer"]
+                assert len(evidence["artifacts"]) == 2
+                assert (await client.post(f"/api/tasks/{t}/approve")).status_code == 200
+                assert (root/"backend/src/a.py").read_text() == "a = 1"
+            await owner("revoke")
+            await call("status", t, code=403)
+            return
         assert calls == ["developer", "security_engineer"] + ([] if critical else ["reviewer"]), evidence
         assert result["status"] == ("failed" if critical else "awaiting_approval")
         assert not result["merged"] and evidence["verified_real_commands"]
@@ -205,8 +260,6 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
             await call("repair", t, "Repeat", code=403)
             assert (await call("stop", replacement["task"]))["status"] == "cancelled"
         else:
-            from pathlib import Path
-            from app.services import git_ops
             async with SessionLocal() as db:
                 worktree = (await db.get(Task, t)).worktree_path
             (Path(worktree) / "src/a.py").write_text("a = 3", encoding="utf8")

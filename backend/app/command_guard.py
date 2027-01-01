@@ -244,6 +244,7 @@ async def run_verify_command(
     allowed: set[str] | None = None,
     extra_forbidden: list[str] | None = None,
     output_limit: int = 12000,
+    discard_output: bool = False,
 ) -> CommandResult:
     start = time.monotonic()
     try:
@@ -266,7 +267,7 @@ async def run_verify_command(
         proc = await asyncio.create_subprocess_exec(
             *resolved,
             cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL if discard_output else asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             stdin=asyncio.subprocess.DEVNULL,
             env=scrubbed_env(),
@@ -283,6 +284,9 @@ async def run_verify_command(
     timed_out = False
     try:
         out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        await _kill_tree(proc)
+        raise
     except asyncio.TimeoutError:
         timed_out = True
         await _kill_tree(proc)

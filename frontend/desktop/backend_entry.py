@@ -12,12 +12,15 @@ import multiprocessing
 import threading
 import os
 
-from app.main import app  # noqa: E402
 import uvicorn  # noqa: E402
 
 
 def main() -> None:
     multiprocessing.freeze_support()
+    if sys.argv[1:] == ["--ceo-forward"]:
+        from app.ceo_forward import forward
+        return forward()
+    from app.main import app
     if sys.argv[1:2] == ["--qf-tools"]:
         from app.services.tool_bridge import serve
         asyncio.run(serve(sys.argv[2:]))

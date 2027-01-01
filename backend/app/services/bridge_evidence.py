@@ -43,12 +43,17 @@ def audit_details(task):
         })
     report = task.test_report or {} if hasattr(task, "test_report") else {}
     commands = report.get("commands") or []
-    results = [dict(exit_code=r.get("exit_code") if type(r.get("exit_code")) is int else None,
+    results = [dict(profile="python-project" if r.get("command") == "python -I -B -S tests/qf_verify.py" else
+                            "diff_check" if r.get("command") == "git diff --check" else "other",
+                    summary="超时" if r.get("timed_out") else "通过" if r.get("passed") is True else "失败或未启动",
+                    exit_code=r.get("exit_code") if type(r.get("exit_code")) is int else None,
                     passed=r.get("passed") is True, timed_out=r.get("timed_out") is True)
                for r in commands[:12] if isinstance(r, dict)]
     kind = report.get("verification_kind")
-    return {"verification": dict(kind=kind if kind in ("diff_check","commands","existence") else "unknown",
-            functional_tests="not_run" if kind in ("diff_check","existence") else "unknown",
+    return {"verification": dict(kind=kind if kind in ("diff_check","commands","existence","python-project") else "unknown",
+            functional_tests=report.get("functional_tests") if report.get("functional_tests") in ("passed","failed","not_run") else "unknown",
+            baseline=report.get("baseline") if re.fullmatch("[0-9a-f]{40}", str(report.get("baseline"))) else None,
+            reviewed=report.get("reviewed_head") if re.fullmatch("[0-9a-f]{40}", str(report.get("reviewed_head"))) else None,
             delivery_ok=(report.get("deliverables") or {}).get("ok") is True,
             state="failed" if any(not r["passed"] for r in results) else
                   "passed" if results and len(results) == len(commands) and all(r["exit_code"] == 0 for r in results)

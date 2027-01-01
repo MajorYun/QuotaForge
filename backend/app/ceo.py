@@ -1,4 +1,4 @@
-"""Desktop-only public-key grants. No client secret, listener, or restored authority."""
+"""Desktop-only public-key grants. Optional vault-pinned restart state, never client secrets."""
 import asyncio
 import hashlib
 import json
@@ -16,13 +16,15 @@ from .api.projects import add_plan_task
 from .api.teams import create_team, update_role
 from .db import SessionLocal, engine as database
 from .dot import dispatch
-from .dot_views import safe_name, tag
+from .dot_views import tag
 from .models import Account, ModelRecord, Plan, Project, Provider, Role, Task, Team
 from .schemas import RoleUpdate, TaskCreate, TeamCreate
+from .services import ceo_scope
 from .services.bridge_evidence import public_text
 from .services.delegation import GrantError, Lease, fingerprint, identity
 
 ROUTE = "/api/ceo/v2"
+PAIR_DOMAIN = b"QuotaForge.CEO.pair.v2\n"
 DOMAIN = b"QuotaForge.CEO.v2\nPOST\n/api/ceo/v2\n"
 READ = {"tasks", "roles", "status", "schedule", "events", "usage", "evidence", "models"}
 WRITE = {"card", "repair", "stop", "draft", "bind", "reassign", "adjust", "pause", "prompt", "execute", "team_create"}
@@ -97,9 +99,15 @@ async def business(db, engine, grant, op, args):
         return dict(role=rid, version=role.version)
     if op in ("draft", "card", "repair"):
         meta, goal, criteria = {}, "", []
+        rules = {"edit": [], "verify": []}
         if op == "card":
             require(len(args) == 1)
             card = json.loads(args[0])
+            for k in rules:
+                rules[k] = card.pop(k, [])
+            require(type(rules["edit"]) is list and len(rules["edit"]) <= 8
+                    and all(f in grant["spec"]["edits"] for f in rules["edit"])
+                    and rules["verify"] in ([], grant["spec"]["profiles"]))
             require(set(card) == {"role", "title", "goal", "plan", "nonGoals", "tests", "files", "dependencies"})
             role, title, goal, files, criteria = (card[k] for k in ("role","title","goal","files","tests"))
             require(type(role) is int and type(files) is list and type(criteria) is list and 1 <= len(criteria) <= 10)
@@ -125,13 +133,22 @@ async def business(db, engine, grant, op, args):
             role, title, files = old.role_id, old.title, old.deliverables
             goal, criteria = old.goal, old.acceptance_criteria
             instruction = old.description + "\nTargeted correction: " + args[1]
+            rules = grant["lease"].rules[old.id]
             meta["repair_of"] = old.id
         else:
             require(4 <= len(args) <= 11)
             role, title, instruction, *files = args
         require(1 <= len(files) <= 8)
         require(public_text(title) == title and len(title) <= 120 and instruction.strip())
-        require(all(safe_name(f) and f.startswith(("docs/", "src/", "tests/")) for f in files))
+        require(all(ceo_scope.allowed(f) for f in files))
+        require(set(rules["edit"]) <= set(files))
+        require(not rules["edit"] or grant.get("lease"))
+        require(not rules["verify"] or grant.get("lease"))
+        if grant.get("lease"):
+            require(rules["verify"] == grant["spec"]["profiles"])
+            for f in files:
+                ceo_scope.inspect(grant["scope"][2], f, f in rules["edit"])
+        meta["rules"] = rules
         require(len({f.casefold() for f in files}) == len(files))
         plan = Plan(project_id=pid, team_id=tid, planner="ceo-v2", status="draft",
                     requirement=instruction, summary=title, raw={"grant": grant["id"], **meta})
@@ -144,6 +161,7 @@ async def business(db, engine, grant, op, args):
             previous.raw = {**previous.raw, "replacement": item["id"]}
         if grant.get("lease"):
             task = await db.get(Task, item["id"])
+            grant["lease"].rules[task.id] = rules
             grant["lease"].drafts[task.id] = fingerprint(await db.get(Project, pid), task)
         return dict(task=item["id"], plan=plan.id, status="draft")
     if op in ("reassign", "adjust", "pause", "stop", "execute"):
@@ -189,84 +207,173 @@ async def business(db, engine, grant, op, args):
     return await dispatch(db, engine, targets, False, op, [str(pid), *args], grant["accounts"], (), details=True)
 
 
-def install(app, port, log):
-    active = None
+def install(app, port, log, vault):
+    from .ceo_store import Store
+    active = challenge = None
     serial = asyncio.Lock()
     target = f"127.0.0.1:{port}"
+    store = Store(vault, target)
+    loaded = False
+    generation = 0
 
     def live(g):
-        return g is not None and active is g and time.monotonic() < g["deadline"] and time.time() < g["end"]
+        return (g is not None and active is g and time.monotonic() < g["deadline"]
+                and (not g["end"] or time.time() < g["end"]))
 
-    def invalidate(g):
-        nonlocal active
-        if g is not active or not g:
-            return
-        active = None
-        lease = g.get("lease")
-        if lease:
+    def invalidate():
+        nonlocal active, generation, challenge
+        generation += 1
+        challenge = None
+        g, active = active, None
+        if g and g.get("lease"):
             engine = app.state.engine
             engine.ceo_lease = None
-            for tid in lease.started:
+            for tid in g["lease"].started:
                 if tid in engine._active:
                     asyncio.create_task(engine._interrupt_active(tid, "cancel"))
 
+    def persist(g):
+        if not g["spec"]["persistent"]:
+            return
+        require(live(g))
+        lease = g.get("lease")
+        state = dict(spec=g["spec"], id=g["id"], end=g["end"], seen=g["seen"],
+                     snapshot=g["snapshot"], last=int(time.time()),
+                     limits=[lease.tasks, lease.calls] if lease else [])
+        try:
+            store.save(state)
+            g["saved"] = canonical(state)
+        except Exception:
+            invalidate()
+            store.clear()
+            raise
+
+    async def activate(spec, saved=None):
+        nonlocal active
+        epoch = generation
+        pid, tid, minutes = spec["project"], spec["team"], spec["minutes"]
+        require(all(type(n) is int and n > 0 for n in (pid, tid)))
+        require(type(spec["persistent"]) is bool and type(minutes) is int and 0 <= minutes <= 31*1440
+                and (minutes or spec["persistent"]))
+        until = saved["end"] if saved else int(time.time()) + minutes*60 if minutes else 0
+        require(not until or until > time.time())
+        ops = spec["ops"]
+        require(isinstance(ops, list) and ops and set(ops) <= READ | WRITE)
+        require(isinstance(spec["pairs"], list) and len(spec["pairs"]) <= 24)
+        require("execute" in ops or not (spec["edits"] or spec["profiles"]))
+        raw = bytes.fromhex(spec["public"])
+        pairs, accounts = {}, {}
+        async with SessionLocal() as db:
+            binding = await scope(db, pid, tid)
+            project = await db.get(Project, pid)
+            files = await ceo_scope.baseline(project, spec["edits"], spec["profiles"])
+            for aid, mid in spec["pairs"]:
+                require(type(aid) is int and type(mid) is int)
+                stamp, account, model = await model_pair(db, aid, mid)
+                pairs[aid, mid] = stamp
+                accounts[aid] = account.provider_id, account.created_at
+            snapshot = hashlib.sha256(repr((binding, project.base_branch, pairs, files)).encode()).hexdigest()
+            if saved:
+                require(saved["snapshot"] == snapshot and saved["last"] <= time.time() + 5)
+            candidate = dict(id=saved["id"] if saved else secrets.token_hex(24),
+                             client=hashlib.sha256(raw).hexdigest(), project=pid, team=tid,
+                             end=until, ops=ops, spec=spec, snapshot=snapshot,
+                             deadline=time.monotonic()+until-time.time() if until else float("inf"),
+                             key=Ed25519PublicKey.from_public_bytes(raw), seen=saved["seen"] if saved else {},
+                             scope=binding, pairs=pairs, accounts=accounts)
+            if "execute" in ops:
+                lease = Lease(dict(spec, mode="control"), lambda: live(candidate))
+                lease.ceo = True
+                lease.kinds = ("developer", "security_engineer", "reviewer")
+                lease.pairs, lease.scope, lease.rules = pairs, files, {}
+                require(lease.calls >= 3 and "schedule" in ops and "draft" in ops)
+                await lease.bind(db, [tid], accounts)
+                if saved:
+                    lease.tasks, lease.calls = saved["limits"]
+                candidate["lease"] = lease
+        require(epoch == generation and (not until or until > time.time()))
+        active = candidate
+        persist(candidate)
+        if "lease" in candidate:
+            app.state.engine.ceo_lease = candidate["lease"]
+        if until:
+            def expire():
+                if active is candidate:
+                    invalidate()
+                    if spec["persistent"]:
+                        store.clear()
+            asyncio.get_running_loop().call_later(max(0, until-time.time()), expire)
+        log.warning("ceo %s client=%s project=%s team=%s ops=%s", "restore" if saved else "pair",
+                    candidate["client"], pid, tid, ops)
+
+    async def restore():
+        nonlocal loaded
+        if not loaded:
+            loaded = True
+            try:
+                state = store.load()
+                if state and (not state["end"] or state["end"] > time.time()):
+                    await activate(state["spec"], state)
+                elif state:
+                    store.clear()
+            except Exception:
+                invalidate()
+                store.clear()
+                raise
+        elif live(active) and active["spec"]["persistent"]:
+            try:
+                state = store.load()
+                require(canonical(state) == active["saved"] and state["last"] <= time.time()+5)
+            except Exception:
+                invalidate()
+                store.clear()
+                raise
+
+    def status():
+        if not live(active):
+            return {"active": False}
+        return dict(active=True, target=target, persistent=active["spec"]["persistent"],
+                    **{k: active[k] for k in ("id", "client", "project", "team", "end", "ops")})
+
     @app.post("/api/desktop/ceo", include_in_schema=False)
     async def owner(request: Request):
-        nonlocal active
+        nonlocal challenge, loaded
         data = await request.json()
-        if data.get("action") == "revoke":
-            invalidate(active)  # close admission before draining outstanding work
+        try:
+            if data.get("action") == "revoke":
+                invalidate()
+                loaded = True
+                # Tombstone the pin even if the public state file is missing.
+                store.clear()
+                async with serial:
+                    log.warning("ceo revoked")
+                return {"active": False}
             async with serial:
-                log.warning("ceo revoked")
-            return {"active": False}
-        async with serial:
-            if data.get("action") == "status":
-                return (dict(active=True, **{k: active[k] for k in ("id", "client", "project", "team", "end", "ops")})
-                        if live(active) else {"active": False})
-            try:
-                require(not live(active) and data["action"] == "pair")
-                invalidate(active)
-                execute = "execute" in data["ops"]
-                fields = {"action", "project", "team", "public", "minutes", "ops", "pairs"}
-                require(set(data) == (fields | {"taskLimit", "requestLimit"} if execute else fields))
-                pid, tid, minutes = data["project"], data["team"], data["minutes"]
-                require(all(type(n) is int and n > 0 for n in (pid, tid, minutes)) and minutes <= 31*1440)
+                await restore()
+                if data.get("action") == "status":
+                    return status()
+                require(not live(active))
+                if data.get("action") == "challenge":
+                    challenge = (secrets.token_hex(24), time.monotonic()+180)
+                    return dict(challenge=challenge[0], target=target)
+                issued, challenge = challenge, None
+                require(issued and issued[1] > time.monotonic() and data.pop("action") == "pair")
                 require(re.fullmatch("[0-9a-f]{64}", data["public"]))
                 raw = bytes.fromhex(data["public"])
-                key = Ed25519PublicKey.from_public_bytes(raw)
-                ops = data["ops"]
-                require(isinstance(ops, list) and ops and set(ops) <= READ | WRITE)
-                require(isinstance(data["pairs"], list) and len(data["pairs"]) <= 24)
-                pairs, accounts = {}, {}
-                async with SessionLocal() as db:
-                    binding = await scope(db, pid, tid)
-                    for aid, mid in data["pairs"]:
-                        require(type(aid) is int and type(mid) is int)
-                        stamp, account, model = await model_pair(db, aid, mid)
-                        pairs[aid, mid] = stamp
-                        accounts[aid] = account.provider_id, account.created_at
-                public = dict(id=secrets.token_hex(24), client=hashlib.sha256(raw).hexdigest(),
-                              project=pid, team=tid, end=int(time.time()) + minutes*60, ops=ops)
-                candidate = dict(public, deadline=time.monotonic()+minutes*60, key=key, seen=set(),
-                              scope=binding, pairs=pairs, accounts=accounts)
-                if execute:
-                    lease = Lease(dict(data, mode="control"), lambda: live(candidate))
-                    lease.ceo = True
-                    lease.kinds = ("developer", "security_engineer", "reviewer")
-                    lease.pairs = pairs
-                    require(lease.calls >= 3 and "schedule" in ops and "draft" in ops)
-                    async with SessionLocal() as db:
-                        await lease.bind(db, [tid], accounts)
-                    candidate["lease"] = lease
-                    app.state.engine.ceo_lease = lease
-                active = candidate
-                asyncio.get_running_loop().call_later(minutes*60, invalidate, candidate)
-                log.warning("ceo pair client=%s project=%s team=%s ops=%s", public["client"], pid, tid, ops)
-                return dict(active=True, **public)
-            except GrantError as exc:
-                return JSONResponse({"error": str(exc)}, 400)
-            except Exception:
-                return JSONResponse({"error": "配对失败，请核对现有授权、公钥、项目和账号模型范围"}, 400)
+                require(data.pop("fingerprint") == hashlib.sha256(raw).hexdigest())
+                Ed25519PublicKey.from_public_bytes(raw).verify(bytes.fromhex(data.pop("proof")),
+                    PAIR_DOMAIN + (target+"\n"+issued[0]).encode())
+                fields = {"project","team","public","minutes","ops","pairs","edits","profiles","persistent"}
+                require(set(data) == (fields | {"taskLimit","requestLimit"} if "execute" in data["ops"] else fields))
+                invalidate()
+                if store.path.exists():
+                    store.clear()
+                await activate(data)
+                return status()
+        except GrantError as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        except Exception:
+            return JSONResponse({"error": "配对或存储验证失败，请检查凭据库、授权范围和基线，重新生成挑战"}, 400)
 
     @app.post(ROUTE, include_in_schema=False)
     async def call(request: Request):
@@ -277,6 +384,8 @@ def install(app, port, log):
                     and "transfer-encoding" not in request.headers
                     and 0 < int(request.headers.get("content-length", 0)) <= 8192)
             body = await request.body()
+            async with serial:
+                await restore()
             g = active
             require(live(g))
             sig = request.headers["x-qf-ceo"]
@@ -287,14 +396,19 @@ def install(app, port, log):
             require(canonical(d) == body and set(d) == {"grant","target","project","team","nonce","time","op","args"})
             require(d["grant"] == g["id"] and d["target"] == target
                     and all(type(d[k]) is int and d[k] == g[k] for k in ("project","team"))
-                    and type(d["time"]) is int and abs(time.time()-d["time"]) <= 15)
-            require(re.fullmatch("[0-9a-f]{32}", d["nonce"]) and len(g["seen"]) < 4096
+                    and type(d["time"]) is int and -10 <= time.time()-d["time"] <= 120)
+            require(re.fullmatch("[0-9a-f]{32}", d["nonce"])
                     and d["nonce"] not in g["seen"])
-            g["seen"].add(d["nonce"])
+
             require(d["op"] in g["ops"] and type(d["args"]) is list)
             op = d["op"]
             async with serial, app.state.engine._mutex, database.connect() as conn:
-                require(live(g) and abs(time.time()-d["time"]) <= 15)
+                require(live(g) and -10 <= time.time()-d["time"] <= 120)
+                require(d["nonce"] not in g["seen"])
+                g["seen"] = {k:v for k,v in g["seen"].items() if v >= time.time()-130}
+                require(len(g["seen"]) < 4096)
+                g["seen"][d["nonce"]] = d["time"]
+                persist(g)
                 # Route helpers commit internally. Keep those commits inside
                 # savepoints so revocation can roll back the entire request.
                 await conn.exec_driver_sql("BEGIN IMMEDIATE" if op in WRITE else "BEGIN")
@@ -304,6 +418,7 @@ def install(app, port, log):
                 response = JSONResponse(result, headers={"Cache-Control": "no-store"})
                 require(live(g))
                 if op in WRITE:
+                    persist(g)
                     await conn.commit()
             require(live(g))
             status = 200

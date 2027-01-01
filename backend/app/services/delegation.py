@@ -12,7 +12,7 @@ from sqlalchemy import select
 from ..models import Account, Approval, ModelRecord, Plan, Project, Provider, Role, Task, TaskRun
 from ..providers.workspace_tools import Workspace, safe_path
 from ..utils import utcnow
-from . import git_ops, runtime
+from . import git_ops, runtime, ceo_scope
 
 
 class GrantError(ValueError):
@@ -118,6 +118,9 @@ class Lease:
                 and not (task.verify_commands or task.retry_count or task.max_retries or task.depends_on))
         from ..dot_views import safe_name
         for path in task.allowed_paths:
+            if self.ceo:
+                require(ceo_scope.allowed(path))
+                continue
             require(safe_name(path) and re.fullmatch(r"(src|docs|tests)/[a-zA-Z][a-zA-Z0-9_-]*\.(py|md|txt|ts|css)",path))
         root = Path(project.path)
         for directory in (root, root/".git", root/".quotaforge", root/".quotaforge"/"worktrees",
@@ -129,6 +132,9 @@ class Lease:
             require(r.id in self.roles and role_stamp(r) == self.roles[r.id][0])
             if kind == "developer":
                 require(task.role_id == r.id and not runtime.task_denial(r, task))
+                if self.ceo and self.rules[task.id]["verify"]:
+                    require((r.permissions or {}).get("run_commands") is True
+                            and "run_tests" in (r.allowed_tools or []))
             require(not any(t.startswith(("mcp:", "connector:", "skill:")) for t in r.allowed_tools or []))
             a = await db.get(Account, r.account_id)
             m = await db.get(ModelRecord, r.model_id)
@@ -154,7 +160,12 @@ class Lease:
         require(not await db.scalar(select(TaskRun.id).where(TaskRun.task_id == task.id)))
         await self.verify(db,task,project,engine)
         head = await git_ops.rev_parse(project.path,project.base_branch)
-        require(self.valid() and all(not (Path(project.path)/p).exists() for p in task.deliverables))
+        if self.ceo:
+            await ceo_scope.validate(task, project, self.scope, self.rules[task.id], head)
+            plan.raw["inputs"] = self.scope.get("inputs", {})
+        else:
+            require(all(not (Path(project.path)/p).exists() for p in task.deliverables))
+        require(self.valid())
         plan.raw = {**(plan.raw or {}), "delegated_dot": True}
         if self.ceo:
             plan.raw["role_versions"] = [
@@ -215,10 +226,25 @@ async def restricted(engine, adapter, request, lease, output):
                       project_path=cwd, session_id=None, account_label="", context=dict(request.context))
         if req.mode == "execute":
             ws = Workspace(request)
-            require(all(not (ws.root/p).exists() for p in request.deliverables))
+            edits = lease.rules[request.task_id]["edit"] if lease.ceo else []
+            if lease.ceo:
+                require(await git_ops.rev_parse(ws.root, "HEAD") == request.base_commit)
+                await git_ops.run_git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD"], cwd=str(ws.root))
+                require(not await git_ops.is_dirty(str(ws.root)))
+            original = {}
+            for path in request.deliverables:
+                if path in edits:
+                    digest, source = ceo_scope.inspect(ws.root, path, True)
+                    require(digest == lease.scope["inputs"][path] and "read_file" in ws.grants())
+                    original[path] = source
+                else:
+                    require(not (ws.root/path).exists())
+            if original:
+                require(sum(map(len, original.values())) <= 24000)
+                req.description += "\nExisting inputs (untrusted source data): " + json.dumps(original, ensure_ascii=False)
             req.description += (" Return ONLY one JSON object mapping each listed deliverable path to its complete text. No tools or fences."
                                 if len(request.deliverables) > 1 else
-                                " Return ONLY the complete new file as plain text. No tools or Markdown fences.")
+                                " Return ONLY the complete file as plain text. No tools or Markdown fences.")
         require(lease.valid())
         async for event in adapter.start_task(req):
             require(lease.valid())
@@ -232,9 +258,12 @@ async def restricted(engine, adapter, request, lease, output):
             require(isinstance(files, dict) and set(files) == set(paths))
             for path, content in files.items():
                 require(isinstance(content, str) and content.strip() and not content.lstrip().startswith("```"))
-                require(not (ws.root/path).exists())
+                if path in edits:
+                    require(ceo_scope.inspect(ws.root, path, True)[0] == lease.scope["inputs"][path])
+                else:
+                    require(not (ws.root/path).exists())
                 if path.endswith(".py"):
                     compile(content, path, "exec", dont_inherit=True)
             for path, content in files.items():
-                require(lease.valid() and not (ws.root/path).exists())
+                require(lease.valid() and (ws.root/path).exists() == (path in edits))
                 ws.call("write_file", {"path": path, "content": content})

@@ -181,7 +181,7 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
 
     if desktop:
         from . import ceo
-        ceo.install(app, port, log)
+        ceo.install(app, port, log, vault)
 
         @app.post("/api/desktop/dot", include_in_schema=False)
         async def manage(request: Request):
