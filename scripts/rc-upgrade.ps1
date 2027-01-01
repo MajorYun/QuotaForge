@@ -46,16 +46,19 @@ if ((Get-FileHash $rc).Hash -ne 'd510fa84ae0affe6dcdb39a3c47f706fedf47f1c44503b5
 $rc2 = "$root\rc2.exe"
 Invoke-WebRequest 'https://github.com/MajorYun/QuotaForge/releases/download/v1.1.0-rc.2/QuotaForge_1.1.0-rc.2_x64-setup.exe' -OutFile $rc2
 if ((Get-FileHash $rc2).Hash -ne 'ab16c0f482eb09ca80ecf7625a7e1c403626e972276e2ef1d64f94e285275a4e') { throw 'RC2 digest' }
+$rc3 = "$root\rc3.exe"
+Invoke-WebRequest 'https://github.com/MajorYun/QuotaForge/releases/download/v1.1.0-rc.3/QuotaForge_1.1.0-rc.3_x64-setup.exe' -OutFile $rc3
+if ((Get-FileHash $rc3).Hash -ne 'dde826615723c244001af6ab151c04640bc2e645c84d87427f56a8151a5dd896') { throw 'RC3 digest' }
 $version = (Get-Content 'frontend/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
 $setup = (Resolve-Path "frontend/release/QuotaForge_${version}_x64-setup.exe").Path
 $first = 'D:\Work\QuotaForge'
 $folders = @([Environment]::GetFolderPath('DesktopDirectory'), [Environment]::GetFolderPath('Programs'))
 $ws = New-Object -ComObject WScript.Shell
-foreach ($base in @('1.0.0','1.1.0-rc.1','1.1.0-rc.2','clean')) {
+foreach ($base in @('1.0.0','1.1.0-rc.1','1.1.0-rc.2','1.1.0-rc.3','clean')) {
     $env:QF_DATA_DIR = "$root\data-$base"
     $db = "$env:QF_DATA_DIR\quotaforge.db"
     if ($base -ne 'clean') {
-        $previous = if ($base -eq '1.0.0') { $old } elseif ($base -eq '1.1.0-rc.1') { $rc } else { $rc2 }
+        $previous = if ($base -eq '1.0.0') { $old } elseif ($base -eq '1.1.0-rc.1') { $rc } elseif ($base -eq '1.1.0-rc.2') { $rc2 } else { $rc3 }
         Invoke-Installer $previous "/S /D=$first"
         if ((Test-Desktop $base) -ne $first) { throw 'Custom location' }
         foreach ($folder in $folders) {

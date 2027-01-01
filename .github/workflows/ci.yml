@@ -98,7 +98,7 @@ jobs:
         working-directory: frontend
       - run: python scripts/package-windows.py
       - name: Isolated V1 upgrade and signed bridge
-        if: (github.ref == 'refs/heads/candidate/signed-updater-rc2' || github.ref == 'refs/heads/candidate/ceo-p0-rc3') && github.event.repository.private == false
+        if: (github.ref == 'refs/heads/candidate/signed-updater-rc2' || github.ref == 'refs/heads/candidate/ceo-p0-rc3' || github.ref == 'refs/heads/candidate/ceo-auth-rc4') && github.event.repository.private == false
         timeout-minutes: 20
         run: ./scripts/rc-upgrade.ps1
       - uses: actions/upload-artifact@v4
