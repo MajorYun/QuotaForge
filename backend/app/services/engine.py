@@ -173,7 +173,7 @@ class Engine:
         """Mark active runs as shutdown (save checkpoints, return to pending) and wait."""
         ids = list(self._active.keys())
         for tid in ids:
-            self._control[tid] = "shutdown"
+            self._mark_control(tid, "shutdown")
         runners = [self._active[t] for t in ids if t in self._active and not self._active[t].done()]
         for t in runners:
             t.cancel()
@@ -206,7 +206,7 @@ class Engine:
         self._stop.set()
         self._wake.set()
         for tid in list(self._active):
-            self._control[tid] = "shutdown"
+            self._mark_control(tid, "shutdown")
         for t in list(self._active.values()):
             if not t.done():
                 t.cancel()
@@ -879,7 +879,7 @@ class Engine:
             logger.exception("task %s crashed", task_id)
             await self._unexpected_failure(task_id, exc)
         finally:
-            self._active.pop(task_id, None)
+            self._release_runner(task_id)
             self.notify()
 
     async def _unexpected_failure(self, task_id: int, exc: Exception) -> None:
@@ -2035,8 +2035,23 @@ class Engine:
             except (CapabilityUnavailable, Exception):
                 pass
 
-    async def _interrupt_active(self, task_id: int, reason: str) -> None:
+    def _release_runner(self, task_id: int) -> None:
+        """Only the runner that owns the active slot may clear it.
+
+        A cancelled or finished runner must never evict a newer entry written for
+        the same task id (for example a replacement slot installed while stopping).
+        """
+        if self._active.get(task_id) is asyncio.current_task():
+            self._active.pop(task_id, None)
+
+    def _mark_control(self, task_id: int, reason: str) -> None:
+        """Record why an active run is being interrupted; cancel wins over pause/shutdown."""
+        if self._control.get(task_id) == "cancel" and reason != "cancel":
+            return
         self._control[task_id] = reason
+
+    async def _interrupt_active(self, task_id: int, reason: str) -> None:
+        self._mark_control(task_id, reason)
         await self._cancel_adapter(task_id)
         runner = self._active.get(task_id)
         if runner is not None and not runner.done():

@@ -6,6 +6,7 @@ queued steer/pause commands.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 
@@ -113,14 +114,26 @@ async def submit(engine, task_id: int, *, command_id: str, action: str, payload:
             updated = await engine.resume_task(task_id)
             result = {"taskStatus": updated.status}
         elif action == "cancel":
+            # Capture the exact runner that owns the slot before cancelling: the task
+            # runner clears its own slot on exit, so looking it up only afterwards can
+            # lose the reference and falsely report a confirmed stop.
+            active_slots = getattr(engine, "_active", None)
+            runner_before = active_slots.get(task_id) if active_slots is not None else None
             updated = await engine.cancel_task(task_id)
-            runner = (getattr(engine, "_active", {}) or {}).get(task_id)
+            latest_slots = getattr(engine, "_active", None)
+            if runner_before is not None:
+                runner = runner_before
+            elif latest_slots is not None:
+                runner = latest_slots.get(task_id)
+            else:
+                runner = None
             for _ in range(40):
                 if runner is None or runner.done():
                     break
-                import asyncio
                 await asyncio.sleep(0.05)
-            if runner is not None and not runner.done():
+            terminal = updated.status in ("cancelled", "done", "failed")
+            stopped = (runner is None or runner.done()) and terminal
+            if not stopped:
                 status = "stop_unconfirmed"
                 result = {"taskStatus": updated.status, "stopped": False,
                           "note": "停止尚未确认；已阻止再次派发，请稍候复查"}

@@ -78,35 +78,41 @@ async def test_steer_idempotency_revision_and_terminal_state(client, project_tmp
 async def test_cancel_priority_over_pause_and_stop_unconfirmed(client, project_tmp, monkeypatch):
     team = await create_team(client, "priority")
     project = await create_project(client, project_tmp, "p01-priority", team["id"])
-    task = await _manual_task(client, project["id"], team, "优先级任务", "src/p.py")
-    async with SessionLocal() as db:
-        db.add(ControlIntent(task_id=task["id"], command_id="pending-cancel", action="cancel",
-                             payload_digest="x", status="accepted"))
-        await db.commit()
-    blocked = await client.post(f"/api/tasks/{task['id']}/control", json={
-        "commandId": "pause-1", "action": "pause"})
-    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "cancel_pending"
-    # Stop that could not be confirmed must not be reported as successful cancellation.
     engine = client.app_engine
-
-    async def not_stopped(task_id):
-        async with SessionLocal() as db:
-            row = await db.get(Task, task_id)
-            row.status = "paused"
-            await db.commit()
-            return row
-
-    monkeypatch.setattr(engine, "cancel_task", not_stopped)
-    stuck = asyncio.get_running_loop().create_future()
-    engine._active[task["id"]] = stuck
+    # Keep the manual pending task from being picked up by the background scheduler
+    # while this test drives the control contract with a deliberately stuck runner.
+    engine.freeze_dispatch()
     try:
-        result = await client.post(f"/api/tasks/{task['id']}/control", json={
-            "commandId": "cancel-unconfirmed", "action": "cancel"})
-        assert result.status_code == 200, result.text
-        body = result.json()
-        assert body["status"] == "stop_unconfirmed" and body["result"]["stopped"] is False
+        task = await _manual_task(client, project["id"], team, "优先级任务", "src/p.py")
+        async with SessionLocal() as db:
+            db.add(ControlIntent(task_id=task["id"], command_id="pending-cancel", action="cancel",
+                                 payload_digest="x", status="accepted"))
+            await db.commit()
+        blocked = await client.post(f"/api/tasks/{task['id']}/control", json={
+            "commandId": "pause-1", "action": "pause"})
+        assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "cancel_pending"
+        # Stop that could not be confirmed must not be reported as successful cancellation.
+
+        async def not_stopped(task_id):
+            async with SessionLocal() as db:
+                row = await db.get(Task, task_id)
+                row.status = "paused"
+                await db.commit()
+                return row
+
+        monkeypatch.setattr(engine, "cancel_task", not_stopped)
+        stuck = asyncio.get_running_loop().create_future()
+        engine._active[task["id"]] = stuck
+        try:
+            result = await client.post(f"/api/tasks/{task['id']}/control", json={
+                "commandId": "cancel-unconfirmed", "action": "cancel"})
+            assert result.status_code == 200, result.text
+            body = result.json()
+            assert body["status"] == "stop_unconfirmed" and body["result"]["stopped"] is False
+        finally:
+            engine._active.pop(task["id"], None)
     finally:
-        engine._active.pop(task["id"], None)
+        engine.unfreeze_dispatch()
 
 
 @pytest.mark.asyncio
@@ -155,3 +161,116 @@ async def test_stale_run_id_rejected(client, project_tmp):
     assert r.status_code == 409 and r.json()["detail"]["code"] == "stale_run"
     assert (await client.post(f"/api/tasks/{task['id']}/control", json={
         "commandId": "x", "action": "delete"})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_cancel_unconfirmed_when_slot_missing_and_task_not_terminal(client, project_tmp, monkeypatch):
+    """Regression: a missing active slot must not turn an unconfirmed cancel into success.
+
+    A finishing runner used to pop the active slot unconditionally. After that the
+    cancel handler saw no runner and reported ``completed`` even though the task was
+    still paused (not terminal) and the stop was never confirmed.
+    """
+    team = await create_team(client, "missing-slot")
+    project = await create_project(client, project_tmp, "p01-missing-slot", team["id"])
+    engine = client.app_engine
+    engine.freeze_dispatch()
+    try:
+        task = await _manual_task(client, project["id"], team, "无槽位取消", "src/p.py")
+
+        async def not_stopped(task_id):
+            async with SessionLocal() as db:
+                row = await db.get(Task, task_id)
+                row.status = "paused"
+                await db.commit()
+                return row
+
+        monkeypatch.setattr(engine, "cancel_task", not_stopped)
+        engine._active.pop(task["id"], None)
+        result = await client.post(f"/api/tasks/{task['id']}/control", json={
+            "commandId": "cancel-missing-slot", "action": "cancel"})
+        assert result.status_code == 200, result.text
+        body = result.json()
+        assert body["status"] == "stop_unconfirmed"
+        assert body["result"]["stopped"] is False
+        assert body["result"]["taskStatus"] == "paused"
+    finally:
+        engine.unfreeze_dispatch()
+
+
+@pytest.mark.asyncio
+async def test_cancel_reports_stopped_only_when_runner_exited_and_task_terminal(client, project_tmp, monkeypatch):
+    team = await create_team(client, "confirmed-stop")
+    project = await create_project(client, project_tmp, "p01-confirmed-stop", team["id"])
+    engine = client.app_engine
+    engine.freeze_dispatch()
+    try:
+        task = await _manual_task(client, project["id"], team, "确认停止", "src/p.py")
+        runner = asyncio.get_running_loop().create_future()
+        engine._active[task["id"]] = runner
+
+        async def stopped(task_id):
+            async with SessionLocal() as db:
+                row = await db.get(Task, task_id)
+                row.status = "cancelled"
+                await db.commit()
+            if not runner.done():
+                runner.set_result(None)
+            return row
+
+        monkeypatch.setattr(engine, "cancel_task", stopped)
+        try:
+            result = await client.post(f"/api/tasks/{task['id']}/control", json={
+                "commandId": "cancel-confirmed", "action": "cancel"})
+            assert result.status_code == 200, result.text
+            body = result.json()
+            assert body["status"] == "completed"
+            assert body["result"]["stopped"] is True
+            assert body["result"]["taskStatus"] == "cancelled"
+        finally:
+            engine._active.pop(task["id"], None)
+    finally:
+        engine.unfreeze_dispatch()
+
+
+@pytest.mark.asyncio
+async def test_runner_release_only_clears_its_own_slot(client):
+    """A stale runner exiting must not evict a replacement slot for the same task id."""
+    engine = client.app_engine
+    task_id = 987654
+    slot = asyncio.get_running_loop().create_future()
+    engine._active[task_id] = slot
+    try:
+        async def stale_runner():
+            engine._release_runner(task_id)
+
+        await asyncio.create_task(stale_runner())
+        assert engine._active.get(task_id) is slot
+
+        async def owning_runner():
+            engine._active[task_id] = asyncio.current_task()
+            engine._release_runner(task_id)
+
+        await asyncio.create_task(owning_runner())
+        assert task_id not in engine._active
+    finally:
+        engine._active.pop(task_id, None)
+        if not slot.done():
+            slot.cancel()
+
+
+@pytest.mark.asyncio
+async def test_cancel_reason_takes_priority_over_pause(client):
+    engine = client.app_engine
+    task_id = 424242
+    try:
+        engine._control[task_id] = "cancel"
+        engine._mark_control(task_id, "pause")
+        engine._mark_control(task_id, "shutdown")
+        assert engine._control[task_id] == "cancel"
+        engine._control.pop(task_id, None)
+        engine._mark_control(task_id, "pause")
+        engine._mark_control(task_id, "cancel")
+        assert engine._control[task_id] == "cancel"
+    finally:
+        engine._control.pop(task_id, None)
