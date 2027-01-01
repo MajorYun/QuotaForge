@@ -390,4 +390,7 @@ async def test_loopback_cli_isolated_vault(client, project_tmp, monkeypatch, cap
         delete_password=lambda service, port: store.pop((service, port)),
     )
     monkeypatch.setitem(sys.modules, "keyring.backends.Windows", SimpleNamespace(WinVaultKeyring=lambda: vault))
-    await test_dot_local(client, project_tmp, monkeypatch, capsys)
+    # Keep the emulated vault scenario separate from the real Windows vault test.
+    isolated_project_tmp = project_tmp / "isolated-vault"
+    isolated_project_tmp.mkdir()
+    await test_dot_local(client, isolated_project_tmp, monkeypatch, capsys)
