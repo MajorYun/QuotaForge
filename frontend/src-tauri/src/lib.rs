@@ -500,7 +500,10 @@ fn spawn_lifecycle_poll(app: tauri::AppHandle) {
             let tooltip = format!("QuotaForge · {label}（活动任务 {active}）");
             {
                 let state = app.state::<BackendState>();
-                if let Ok(mut ui) = state.ui.lock() {
+                // Bind the guard before matching: `if let` keeps scrutinee temporaries alive
+                // until the end of the block, which would outlive `state` (E0597).
+                let locked = state.ui.lock();
+                if let Ok(mut ui) = locked {
                     ui.close_behavior = behavior;
                     ui.phase = phase.clone();
                     ui.tray_label = label;
@@ -710,7 +713,9 @@ pub fn run() {
                                     show_main_window(&handle);
                                 } else {
                                     let state = handle.state::<BackendState>();
-                                    if let Ok(mut ui) = state.ui.lock() {
+                                    // Same E0597 guard: bind the lock result before `if let`.
+                                    let locked = state.ui.lock();
+                                    if let Ok(mut ui) = locked {
                                         ui.phase = "tray".into();
                                     }
                                 }
