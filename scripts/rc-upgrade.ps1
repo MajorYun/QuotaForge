@@ -43,15 +43,19 @@ function Test-Desktop($version) {
 $rc = "$root\rc1.exe"
 Invoke-WebRequest 'https://github.com/MajorYun/QuotaForge/releases/download/v1.1.0-rc.1/QuotaForge_1.1.0-rc.1_x64-setup.exe' -OutFile $rc
 if ((Get-FileHash $rc).Hash -ne 'd510fa84ae0affe6dcdb39a3c47f706fedf47f1c44503b52f1a0e75f612aa4e2') { throw 'RC1 digest' }
-$setup = (Resolve-Path 'frontend/release/QuotaForge_1.1.0-rc.2_x64-setup.exe').Path
+$rc2 = "$root\rc2.exe"
+Invoke-WebRequest 'https://github.com/MajorYun/QuotaForge/releases/download/v1.1.0-rc.2/QuotaForge_1.1.0-rc.2_x64-setup.exe' -OutFile $rc2
+if ((Get-FileHash $rc2).Hash -ne 'ab16c0f482eb09ca80ecf7625a7e1c403626e972276e2ef1d64f94e285275a4e') { throw 'RC2 digest' }
+$version = (Get-Content 'frontend/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+$setup = (Resolve-Path "frontend/release/QuotaForge_${version}_x64-setup.exe").Path
 $first = 'D:\Work\QuotaForge'
 $folders = @([Environment]::GetFolderPath('DesktopDirectory'), [Environment]::GetFolderPath('Programs'))
 $ws = New-Object -ComObject WScript.Shell
-foreach ($base in @('1.0.0','1.1.0-rc.1','clean')) {
+foreach ($base in @('1.0.0','1.1.0-rc.1','1.1.0-rc.2','clean')) {
     $env:QF_DATA_DIR = "$root\data-$base"
     $db = "$env:QF_DATA_DIR\quotaforge.db"
     if ($base -ne 'clean') {
-        $previous = if ($base -eq '1.0.0') { $old } else { $rc }
+        $previous = if ($base -eq '1.0.0') { $old } elseif ($base -eq '1.1.0-rc.1') { $rc } else { $rc2 }
         Invoke-Installer $previous "/S /D=$first"
         if ((Test-Desktop $base) -ne $first) { throw 'Custom location' }
         foreach ($folder in $folders) {
@@ -63,7 +67,7 @@ foreach ($base in @('1.0.0','1.1.0-rc.1','clean')) {
         if ($LASTEXITCODE) { throw 'Fixture' }
     }
     Invoke-Installer $setup
-    $second = Test-Desktop '1.1.0-rc.2'
+    $second = Test-Desktop $version
     if ((Get-Identity).DisplayName -ne 'QuotaForge') { throw 'Display name' }
     foreach ($folder in $folders) {
         if ((Test-Path "$folder\QuotaForge 1.lnk") -or $ws.CreateShortcut("$folder\QuotaForge.lnk").TargetPath -ne "$second\quotaforge-desktop.exe") { throw 'Shortcut migration' }
