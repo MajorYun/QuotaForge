@@ -81,7 +81,7 @@ export function DotPanel() {
           {mode!=='read' && <p>可取消 Dot 创建的任务。调度与纠偏还允许调整待执行任务，并可能增加运行中的模型用量。</p>}
         </div>}
       {error && <p role="alert">{error}</p>}
-      <div className="mt-5 flex justify-end gap-2"><button className="btn btn-primary" disabled={busy||!status||state.isError||(!active&&(!selected.length||(!minutes&&!end)))} onClick={submit>{active?'立即撤销旧授权':'开启旧授权'}</button></div></details>
+      <div className="mt-5 flex justify-end gap-2"><button className="btn btn-primary" disabled={busy||!status||state.isError||(!active&&(!selected.length||(!minutes&&!end)))} onClick={submit}>{active?'立即撤销旧授权':'开启旧授权'}</button></div></details>
       <div className="mt-4 flex justify-end"><button className="btn" onClick={()=>dialog.current?.close()}>关闭</button></div>
     </dialog>
   </>
