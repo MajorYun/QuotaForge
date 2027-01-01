@@ -52,6 +52,8 @@ from .base import (
 )
 from .cli_common import (
     cancel_registered,
+    delegated_binary,
+    delegated_env,
     classify_cli_error,
     kill_process_tree,
     register_process,
@@ -72,14 +74,16 @@ ALLOWED_SANDBOX_MODES = {"read-only", "workspace-write"}
 ALLOWED_REASONING = {"low", "medium", "high"}
 
 
-async def supports_ephemeral(binary: str) -> bool:
+async def supports_ephemeral(binary: str, roots: list[str] | None = None) -> bool:
     """Probe the installed app-server schema without a login, user profile or prompt."""
     try:
         with tempfile.TemporaryDirectory(prefix="qf-schema-") as folder:
             out = Path(folder) / "schema"
             out.mkdir()
-            proc = await spawn_cli([binary, "app-server", "generate-json-schema", "--out", str(out)],
-                                   cwd=folder, env=scrubbed_env({"CODEX_HOME": folder}))
+            env = scrubbed_env({"CODEX_HOME":folder})
+            if roots is not None:
+                env = delegated_env(env,roots)
+            proc = await spawn_cli([binary, "app-server", "generate-json-schema", "--out", str(out)], cwd=folder, env=env)
             try:
                 await asyncio.wait_for(proc.communicate(), timeout=8)
             finally:
@@ -324,7 +328,7 @@ class CodexAdapter(ProviderAdapter):
         except _AppServerUnavailable as exc:
             if str(exc) == "cancelled":
                 return
-            if req.context.get("mcp_config") or not self._mcp_overrides(req)["features.shell_tool"]:
+            if req.context.get("_delegated_cli_roots") is not None or req.context.get("mcp_config") or not self._mcp_overrides(req)["features.shell_tool"]:
                 yield ProviderEvent("error", "App Server 不可用，无法保留工具限制", data={"code": "unavailable"})
                 return
             yield ProviderEvent("log", f"Codex App Server 不可用，回退到 codex exec：{exc}")
@@ -335,6 +339,8 @@ class CodexAdapter(ProviderAdapter):
     @staticmethod
     def _mcp_overrides(req: TaskRequest) -> dict[str, Any]:
         """Nested ``-c`` style config for official Codex ``mcp_servers`` entries (empty when none)."""
+        if req.context.get("_delegated_cli_roots") is not None:
+            return {"mcp_servers": {}, "features.shell_tool": False}
         raw = req.context.get("mcp_config") or {}
         out: dict[str, Any] = {}
         if not isinstance(raw, dict):
@@ -362,11 +368,16 @@ class CodexAdapter(ProviderAdapter):
         timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
         model = req.model_key or str(self.config.get("default_model") or "")
         sandbox = str(self.config.get("sandbox_mode") or "workspace-write")
-        if req.mode != "execute" or req.role_permissions.get("edit_files") is not True:
+        roots = req.context.get("_delegated_cli_roots")
+        if roots is not None or req.mode != "execute" or req.role_permissions.get("edit_files") is not True:
             sandbox = "read-only"
         elif sandbox not in ALLOWED_SANDBOX_MODES:
             sandbox = "workspace-write"
-        host = get_host(self.provider, self.account)
+        try:
+            binary = delegated_binary("codex",roots) if roots is not None else self._binary()
+        except (OSError,ValueError):
+            raise _AppServerUnavailable("受限执行需要项目目录之外的官方 Codex CLI") from None
+        host = get_host(self.provider,self.account,binary,roots) if roots is not None else get_host(self.provider,self.account)
         token = f"r{req.run_id}"
         try:
             stream = await asyncio.wait_for(host.open_stream(token), timeout=40)
@@ -382,7 +393,7 @@ class CodexAdapter(ProviderAdapter):
                     params = {
                         "threadId": req.session_id,
                         "cwd": cwd,
-                        "approvalPolicy": "on-request",
+                        "approvalPolicy": "never" if roots is not None else "on-request",
                         "sandbox": sandbox,
                     }
                     params["config"] = self._mcp_overrides(req)
@@ -394,7 +405,7 @@ class CodexAdapter(ProviderAdapter):
             if thread_id is None:
                 params = {
                     "cwd": cwd,
-                    "approvalPolicy": "on-request",
+                    "approvalPolicy": "never" if roots is not None else "on-request",
                     "sandbox": sandbox,
                 }
                 if model:
@@ -403,7 +414,7 @@ class CodexAdapter(ProviderAdapter):
                 if mcp_names:
                     yield ProviderEvent("log", f"已向 Codex 注入 MCP 服务器：{', '.join(mcp_names)}")
                 if req.mode in ("audit", "review") and not resume and not req.session_id:
-                    if await supports_ephemeral(self._binary()):
+                    if await (supports_ephemeral(binary,roots) if roots is not None else supports_ephemeral(binary)):
                         params["ephemeral"] = True
                         yield ProviderEvent("log", "Codex 单次审计使用临时线程，证据与用量仍记录在项目中")
                     else:
@@ -440,7 +451,7 @@ class CodexAdapter(ProviderAdapter):
 
             def _approval(approval: dict) -> str:
                 mode = str(self.config.get("approval_policy") or "decline")
-                if (mode != "accept_in_workspace" or sandbox != "workspace-write"
+                if (roots is not None or mode != "accept_in_workspace" or sandbox != "workspace-write"
                         or not self._mcp_overrides(req)["features.shell_tool"]
                         or approval.get("kind") != "command" or not approval.get("cwd") or not req.worktree_path):
                     return "decline"

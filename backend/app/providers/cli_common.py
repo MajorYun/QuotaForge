@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
+import shutil
 import subprocess
 from weakref import WeakSet
 from typing import AsyncIterator
@@ -12,6 +14,36 @@ from ..command_guard import resolve_binary
 
 _CANCELLED: WeakSet[asyncio.subprocess.Process] = WeakSet()
 _ACTIVE_PROCESSES: dict[str, asyncio.subprocess.Process] = {}
+
+
+def delegated_binary(name: str, roots: list[str], *, executable: bool = True) -> str:
+    binary = Path(name)
+    if binary.is_absolute():
+        candidates = [binary]
+    else:
+        if not executable or binary.name != name:
+            raise PermissionError("受限执行不使用相对启动器路径")
+        candidates = [Path(directory)/binary for directory in os.get_exec_path() if Path(directory).is_absolute()]
+    excluded = [Path(root).resolve() for root in roots if root]
+    for candidate in candidates:
+        found = shutil.which(str(candidate)) if executable else str(candidate) if candidate.is_file() else None
+        if found:
+            source = Path(found).absolute()
+            resolved = source.resolve(strict=True)
+            if any(resolved.is_relative_to(root) or source.is_relative_to(root) for root in excluded):
+                raise PermissionError("受限执行禁止使用项目目录内的启动器")
+            return str(resolved)
+    raise FileNotFoundError("未在系统 PATH 或官方安装目录找到 CLI")
+
+
+def delegated_env(env: dict[str, str], roots: list[str]) -> dict[str, str]:
+    excluded = [Path(root).resolve() for root in roots if root]
+    paths = [v for k,v in env.items() if k.upper() == "PATH"]
+    normalized = {"PATH": paths[0] if len(set(paths)) == 1 else ""}
+    directories = (Path(directory) for directory in os.get_exec_path(normalized))
+    path = os.pathsep.join(str(p) for p in directories if p.is_absolute()
+                           and not any(p.resolve().is_relative_to(root) for root in excluded))
+    return {**{k:v for k,v in env.items() if k.upper() != "PATH"}, "PATH": path}
 
 
 async def spawn_cli(argv: list[str], cwd: str, env: dict[str, str], *, rpc: bool = False) -> asyncio.subprocess.Process:

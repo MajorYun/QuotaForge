@@ -45,6 +45,8 @@ from .base import (
 )
 from .cli_common import (
     cancel_registered,
+    delegated_binary,
+    delegated_env,
     kill_process_tree,
     classify_cli_error,
     register_process,
@@ -244,8 +246,8 @@ class WorkBuddyAdapter(ProviderAdapter):
                 return str(max(candidates, key=lambda p: p.stat().st_mtime))
         return binary
 
-    def _command(self) -> list[str]:
-        binary = self._binary()
+    def _command(self, binary: str | None = None) -> list[str]:
+        binary = binary or self._binary()
         path = Path(shutil.which(binary) or binary)
         if path.name.lower() == "codebuddy.cmd":
             script = path.parent / "node_modules/@tencent-ai/codebuddy-code/bin/codebuddy"
@@ -309,9 +311,10 @@ class WorkBuddyAdapter(ProviderAdapter):
     def resume_task(self, request: TaskRequest) -> AsyncIterator[ProviderEvent]:
         return self._run(request, resume=True)
 
-    def _build_argv(self, req: TaskRequest, resume: bool) -> list[str]:
+    def _build_argv(self, req: TaskRequest, resume: bool, command: list[str] | None = None) -> list[str]:
         model = req.model_key or str(self.config.get("default_model") or "")
-        perm = str(self.config.get("permission_mode") or "auto")
+        delegated = req.context.get("_delegated_cli_roots") is not None
+        perm = "plan" if delegated else str(self.config.get("permission_mode") or "auto")
         if perm not in ALLOWED_PERMISSION_MODES:
             perm = "auto"
         tools = ["Read", "Glob", "Grep"] if "read_files" in req.role_allowed_tools else []
@@ -320,9 +323,9 @@ class WorkBuddyAdapter(ProviderAdapter):
             tools.extend(["Edit", "Write"])
         if req.mode == "execute" and req.role_permissions.get("run_commands") is True and "run_commands" in req.role_allowed_tools:
             tools.append("Bash")
-        argv = [*self._command(), "-p", "--output-format", "stream-json", "--strict-mcp-config",
-                "--tools", ",".join(tools)]
-        if resume and req.session_id:
+        argv = [*(command or self._command()), "-p", "--output-format", "stream-json", "--strict-mcp-config",
+                "--tools", "" if delegated else ",".join(tools)]
+        if not delegated and resume and req.session_id:
             argv += ["-r", req.session_id]
         if model:
             argv += ["--model", model]
@@ -333,7 +336,7 @@ class WorkBuddyAdapter(ProviderAdapter):
         argv += ["--permission-mode", perm]
         if req.system_prompt:
             argv += ["--append-system-prompt", req.system_prompt]
-        if req.context.get("mcp_config"):
+        if not delegated and req.context.get("mcp_config"):
             servers = {k: {field: v[field] for field in ("command", "args", "cwd", "env")}
                        for k, v in req.context["mcp_config"].items()}
             approved = [f"mcp__{key}__{name}" for key, cfg in req.context["mcp_config"].items()
@@ -346,20 +349,36 @@ class WorkBuddyAdapter(ProviderAdapter):
         return argv
 
     async def _run(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
-        binary = self._binary()
-        if shutil.which(binary) is None and not Path(binary).exists():
-            yield ProviderEvent("error", "未找到 codebuddy CLI，无法执行任务", data={"code": "unavailable"})
-            return
+        roots = req.context.get("_delegated_cli_roots")
+        command = None
+        if roots is not None:
+            try:
+                try:
+                    binary = delegated_binary("codebuddy",roots)
+                except FileNotFoundError:
+                    binary = delegated_binary(self._installed_binary() or "codebuddy",roots)
+                command = [delegated_binary(arg,roots,executable=i==0) for i,arg in enumerate(self._command(binary))]
+                if Path(command[0]).suffix.lower() in (".cmd",".bat",".ps1"):
+                    raise PermissionError("受限执行要求官方 Node 或 CLI 启动器")
+            except (OSError,ValueError):
+                yield ProviderEvent("error","受限执行需要项目目录之外的官方 CodeBuddy CLI",data={"code":"unavailable"})
+                return
+        else:
+            binary = self._binary()
+            if shutil.which(binary) is None and not Path(binary).exists():
+                yield ProviderEvent("error", "未找到 codebuddy CLI，无法执行任务", data={"code":"unavailable"})
+                return
         if req.mode == "execute" and not req.worktree_path:
             yield ProviderEvent("error", "缺少隔离工作目录（worktree）", data={"code": "config_error"})
             return
         cwd = req.worktree_path or req.project_path or str(Path.home())
-        argv = self._build_argv(req, resume)
+        argv = self._build_argv(req,resume,command)
         timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
         provisional_sid = req.session_id or f"wb-{req.run_id}"
         yield ProviderEvent("session", message="WorkBuddy CLI 会话启动", data={"session_id": provisional_sid})
         try:
-            proc = await spawn_cli(argv, cwd=cwd, env=self._env())
+            env = self._env()
+            proc = await spawn_cli(argv,cwd=cwd,env=delegated_env(env,roots) if roots is not None else env)
         except (FileNotFoundError, OSError) as exc:
             yield ProviderEvent("error", f"无法启动 codebuddy CLI: {exc}", data={"code": "unavailable"})
             return

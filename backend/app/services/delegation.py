@@ -244,7 +244,7 @@ async def restricted(engine, adapter, request, lease, output):
     with tempfile.TemporaryDirectory(prefix="qf-delegated-") as cwd:
         require(not request.context.get("mcp_config") and not request.context.get("skills"))
         req = replace(request, role_allowed_tools=[], role_permissions={}, worktree_path=cwd,
-                      project_path=cwd, session_id=None, account_label="", context=dict(request.context))
+                      project_path=cwd, session_id=None, account_label="", context={**request.context,"_delegated_cli_roots":[request.project_path,request.worktree_path]})
         if req.mode == "execute":
             ws = Workspace(request)
             edits = lease.rules[request.task_id]["edit"] if lease.ceo else []

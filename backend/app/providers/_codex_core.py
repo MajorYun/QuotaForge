@@ -9,6 +9,7 @@ from typing import Any
 from ..command_guard import scrubbed_env
 from ..secrets_store import SecretStore
 from .codex_appserver import AppServerHost
+from .cli_common import delegated_env
 
 _HOSTS: dict[tuple, AppServerHost] = {}
 
@@ -36,21 +37,24 @@ def codex_env(provider: Any, account: Any) -> dict[str, str]:
     return env
 
 
-def host_key(provider: Any, account: Any) -> tuple:
+def host_key(provider: Any, account: Any, binary: str | None = None) -> tuple:
     """Cache key identifying one pooled app-server host (one login / one account)."""
     config = dict(getattr(provider, "config", None) or {})
-    binary = codex_binary(config)
+    binary = binary or codex_binary(config)
     env = codex_env(provider, account)
     home = env.get("CODEX_HOME") or ""
     return (binary, str(getattr(provider, "id", "")), str(getattr(account, "id", "") if account else ""), home)
 
 
-def get_host(provider: Any, account: Any) -> AppServerHost:
+def get_host(provider: Any, account: Any, binary: str | None = None, roots: list[str] | None = None) -> AppServerHost:
     """Return (or create) the shared app-server pool for a provider/account pair."""
     config = dict(getattr(provider, "config", None) or {})
-    binary = codex_binary(config)
+    binary = binary or codex_binary(config)
     env = codex_env(provider, account)
-    key = host_key(provider, account)
+    key = host_key(provider, account, binary)
+    if roots is not None:
+        env = delegated_env(env,roots)
+        key += ("delegated",env["PATH"])
     host = _HOSTS.get(key)
     if host is None:
         host = AppServerHost(binary, str(Path.home()), lambda _exc, _env=env: dict(_env))
