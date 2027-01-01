@@ -5,6 +5,7 @@ from pathlib import Path
 from app.services import git_ops
 import json
 import secrets
+import os
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -19,7 +20,10 @@ from app.db import SessionLocal
 from app.desktop_session import protect
 from app.main import create_app
 from app.models import Account, ModelRecord, Provider, Role, RoleVersion, Task, TaskRun
-from app.providers.base import ProviderEvent
+from app.providers.base import ProviderEvent, ConnectionResult, ModelInfo, TaskRequest
+from app.providers.cli_common import delegated_binary, delegated_env
+from app.providers.codex import CodexAdapter
+from app.providers.workbuddy import WorkBuddyAdapter
 from app.services import engine
 from app.services.bridge_evidence import audit_details, public_text, tool_metadata
 from tests.helpers import create_project, create_team, wait_until
@@ -63,6 +67,153 @@ async def paired(client, project, **options):
             yield call, owner
         finally:
             await owner("revoke")
+
+
+@asynccontextmanager
+async def desktop(client,vault=None):
+    token=secrets.token_hex(32)
+    app=create_app()
+    app.state.engine=client.app_engine
+    protect(app,token,36473,vault or SimpleNamespace(set_password=lambda *a:None))
+    target="127.0.0.1:36473"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://"+target) as http:
+        async def owner(action,**kwargs):
+            return await http.post("/api/desktop/ceo",headers={"x-qf-desktop":token},json=dict(action=action,**kwargs))
+        yield owner,http,target
+
+
+def proof_fields(signer,challenge):
+    raw=signer.public_key().public_bytes_raw()
+    return dict(public=raw.hex(),fingerprint=hashlib.sha256(raw).hexdigest(),
+                proof=signer.sign(ceo.PAIR_DOMAIN+(challenge["target"]+"\n"+challenge["challenge"]).encode()).hex())
+
+
+async def catalog_login(client,monkeypatch,kind,**config):
+    cls=WorkBuddyAdapter if kind=="workbuddy" else CodexAdapter
+    key="deepseek-synthetic" if kind=="workbuddy" else "codex-synthetic"
+    mode="cli_login" if kind=="workbuddy" else "chatgpt_login"
+    async def check(self):
+        return ConnectionResult(True,"available","fixture")
+    async def discover(self):
+        return [ModelInfo(key,"测试模型",supports_tools=True,capabilities=["repo_edit","review","chat"])]
+    monkeypatch.setattr(cls,"check_connection",check)
+    monkeypatch.setattr(cls,"discover_models",discover)
+    response=await client.post("/api/providers",json={"kind":kind,"name":kind+"-catalog-test","display_name":"测试平台","config":config})
+    assert response.status_code==201,response.text
+    pid=response.json()["id"]
+    response=await client.post("/api/accounts",json={"provider_id":pid,"label":"测试账号","auth_mode":mode})
+    assert response.status_code==201,response.text
+    aid=response.json()["id"]
+    assert (await client.post(f"/api/accounts/{aid}/check")).json()["account"]["status"]=="active"
+    response=await client.post(f"/api/providers/{pid}/discover-models",params={"account_id":aid})
+    assert response.status_code==200,response.text
+    return pid,aid,response.json()["models"][0]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,config,blocked",[("workbuddy",{"base_url":"fixture-private-value"},"base_url"),("codex",{"approval_policy":"accept_in_workspace"},"approval_policy"),("workbuddy",{"cli_path":"custom/path"},"cli_path")])
+async def test_preflight_recoverable_scope(client,project_tmp,monkeypatch,kind,config,blocked):
+    _,aid,mid=await catalog_login(client,monkeypatch,kind,**config)
+    team=await create_team(client,"compat")
+    p=await create_project(client,project_tmp,"compat-"+blocked,team["id"])
+    fields=dict(project=p["id"],team=team["id"],minutes=10,persistent=False,edits=[],profiles=[],pairs=[[aid,mid]])
+    execute=dict(fields,ops=["roles","draft","schedule","execute"],taskLimit=1,requestLimit=3)
+    read=dict(fields,ops=["roles","models"])
+    signer=Ed25519PrivateKey.generate()
+    async with desktop(client) as (owner,http,target):
+        assert (await http.post("/api/desktop/ceo",json={"action":"preflight",**read})).status_code==403
+        bad=await owner("preflight",**execute)
+        assert bad.status_code==400 and blocked in bad.text and "fixture-private-value" not in bad.text
+        assert (await owner("preflight",**read)).json()["ready"]
+        proof=proof_fields(signer,(await owner("challenge")).json())
+        assert (await owner("pair",**execute,**proof)).status_code==400
+        good=await owner("pair",**read,**proof)
+        assert good.status_code==200,good.text
+        grant=good.json()
+        async def call(op):
+            body=ceo.canonical(dict(grant=grant["id"],target=target,project=p["id"],team=team["id"],nonce=secrets.token_hex(16),time=int(time.time()),op=op,args=[]))
+            return await http.post(ceo.ROUTE,headers={"x-qf-ceo":signer.sign(ceo.DOMAIN+body).hex()},content=body)
+        assert (await call("models")).status_code==200
+        assert (await call("execute")).status_code==403
+        await owner("revoke")
+        assert (await owner("pair",**read,**proof)).status_code==400
+        assert (await call("models")).status_code==403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change",["capability","config","replace"])
+async def test_refresh_preserves_persistent_grant(client,project_tmp,monkeypatch,change):
+    pid,aid,mid=await catalog_login(client,monkeypatch,"workbuddy")
+    team=await create_team(client,"refresh")
+    p=await create_project(client,project_tmp,"refresh-"+change,team["id"])
+    fields=dict(project=p["id"],team=team["id"],minutes=0,persistent=True,edits=[],profiles=[],pairs=[[aid,mid]],ops=["models","roles"])
+    signer=Ed25519PrivateKey.generate()
+    pins={}
+    vault=SimpleNamespace(get_password=lambda s,k:pins.get((s,k)),set_password=lambda s,k,v:pins.update({(s,k):v}))
+    async def refresh():
+        result=await client.post(f"/api/providers/{pid}/discover-models",params={"account_id":aid})
+        assert result.status_code==200
+        return result.json()["models"][0]
+    first=await refresh()
+    async def call(http,target,grant):
+        body=ceo.canonical(dict(grant=grant["id"],target=target,project=p["id"],team=team["id"],nonce=secrets.token_hex(16),time=int(time.time()),op="models",args=[]))
+        return await http.post(ceo.ROUTE,headers={"x-qf-ceo":signer.sign(ceo.DOMAIN+body).hex()},content=body)
+    async with desktop(client,vault) as (owner,http,target):
+        pair=await owner("pair",**fields,**proof_fields(signer,(await owner("challenge")).json()))
+        assert pair.status_code==200,pair.text
+        grant=pair.json()
+        assert (await refresh())["discovered_at"]==first["discovered_at"]
+        assert (await call(http,target,grant)).status_code==200
+    async with desktop(client,vault) as (owner,http,target):
+        assert (await owner("status")).json()["id"]==grant["id"]
+        assert (await call(http,target,grant)).status_code==200
+        if change=="capability":
+            async def changed(self):
+                return [ModelInfo("deepseek-synthetic","测试模型",supports_tools=False,capabilities=["chat"])]
+            monkeypatch.setattr(WorkBuddyAdapter,"discover_models",changed)
+            assert (await refresh())["supports_tools"] is False
+        elif change=="config":
+            async with SessionLocal() as db:
+                provider=await db.get(Provider,pid)
+                provider.config={**provider.config,"effort":"high"}
+                await db.commit()
+        else:
+            assert (await client.delete(f"/api/models/{mid}")).status_code==200
+            assert (await refresh())["model_key"]==first["model_key"]
+        assert (await call(http,target,grant)).status_code==403
+    async with desktop(client,vault) as (owner,http,target):
+        assert (await owner("status")).status_code==400
+        assert (await call(http,target,grant)).status_code==403
+        await owner("revoke")
+
+
+def test_restricted_cli(tmp_path,monkeypatch):
+    project=tmp_path/"project"
+    trusted=tmp_path/"system"
+    filename="codebuddy.exe" if os.name=="nt" else "codebuddy"
+    for folder in (project,trusted):
+        folder.mkdir()
+        launcher=folder/filename
+        launcher.write_text("fixture",encoding="utf8")
+        launcher.chmod(0o700)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH","."+os.pathsep+str(trusted))
+    assert delegated_binary("codebuddy",[str(project)])==str((trusted/filename).resolve())
+    path=os.pathsep.join((str(project),str(trusted)))
+    monkeypatch.setenv("PATH",path)
+    with pytest.raises(PermissionError):
+        delegated_binary("codebuddy",[str(project)])
+    assert delegated_env({"Path":path},[str(project)])["PATH"]==str(trusted)
+    assert delegated_env({"Path":path,"PATH":"."},[str(project)])["PATH"]==""
+    req=TaskRequest(1,2,3,mode="execute",model_key="deepseek-synthetic",session_id="old",
+                    role_allowed_tools=["read_files","run_commands"],role_permissions={"edit_files":True,"run_commands":True},
+                    context={"_delegated_cli_roots":[],"mcp_config":{"fake":{}}})
+    provider=SimpleNamespace(config={"permission_mode":"dontAsk"})
+    argv=WorkBuddyAdapter(provider)._build_argv(req,True,["codebuddy"])
+    assert argv[argv.index("--permission-mode")+1]=="plan"
+    assert argv[argv.index("--tools")+1]=="" and "--mcp-config" not in argv and "-r" not in argv
+    assert provider.config=={"permission_mode":"dontAsk"}
+    assert CodexAdapter._mcp_overrides(req)=={"mcp_servers":{},"features.shell_tool":False}
 
 
 @pytest.mark.asyncio
@@ -186,23 +337,19 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
     response = await client.post(f"/api/teams/{team['id']}/roles", json={
         "template_key": "security_engineer", "name": "安全", "system_prompt": "Audit only"})
     assert response.status_code == 201 and response.json()["template_key"] == "security_engineer"
+    wb,wa,wm=await catalog_login(client,monkeypatch,"workbuddy")
+    codex,ca,cm=await catalog_login(client,monkeypatch,"codex")
     async with SessionLocal() as db:
-        provider = Provider(kind="workbuddy", name="isolated", display_name="Fixture")
-        db.add(provider)
-        await db.flush()
-        account = Account(provider_id=provider.id, label="fixture", auth_mode="cli_login", status="active")
-        model = ModelRecord(provider_id=provider.id, model_key="deepseek-stub", display_name="stub",
-                            supports_tools=True, capabilities=["repo_edit", "review", "chat"])
-        db.add_all([account, model])
-        await db.flush()
-        for r in await db.scalars(select(Role).where(Role.team_id == team["id"])):
-            r.account_id, r.provider_id, r.model_id = account.id, provider.id, model.id
-            if r.template_key == "developer":
-                dev = r.id
+        for r in await db.scalars(select(Role).where(Role.team_id==team["id"])):
+            r.provider_id,r.account_id,r.model_id=(codex,ca,cm) if r.template_key=="reviewer" else (wb,wa,wm)
+            if r.template_key=="developer":
+                dev=r.id
         await db.commit()
-    async with paired(client, p, pairs=[[account.id, model.id]], taskLimit=1, requestLimit=3,
+    async with paired(client, p, pairs=[[wa,wm],[ca,cm]], taskLimit=1, requestLimit=3,
                       edits=edits, profiles=["python-project"] if edit else [],
-                      ops=["draft", "repair", "stop", "card", "schedule", "execute", "evidence", "usage", "events", "status"]) as (call, owner):
+                      ops=["draft", "repair", "stop", "card", "schedule", "execute", "evidence", "usage", "events", "status","models","team_create","bind","prompt"]) as (call, owner):
+        assert len(await call("models"))==2
+        assert (await call("team_create","未绑定测试团队"))["bound"] is False
         card = dict(role=dev, title="新增模块", goal="Add modules", plan="Write two modules. " * 20,
                     nonGoals="No network", tests=["Check diff"], files=["src/a.py", "src/b.py"], dependencies=[])
         await call("card", json.dumps(dict(card, dependencies=[999999])), code=403)

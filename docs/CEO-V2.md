@@ -2,7 +2,7 @@
 
 ## 使用与信任边界
 
-仅在带桌面会话守卫的现有 IPv4 回环服务中注册。没有新增监听器。Dot 面板内展开独立配对，先核对客户端 Ed25519 公钥和项目。默认仅开放任务、计划、角色和脱敏证据。选中的账号和模型限定用量与绑定。管理、草稿、执行分别授权，执行包含草稿管理。原 Dot 授权单独撤销。仅允许一个配对。可选最长 31 天或持续至撤销。跨重启模式以 Windows 凭据管理器中的摘要校验本机公开授权状态，保留期限、剩余启动次数与防重放记录。重启不恢复正在执行的任务或未启动草稿的执行权。基线、身份或存储校验失败须重新配对。撤销立即关闭新请求准入，未提交的处理在返回前复查，活动执行请求中断。已经发送给提供方的信息、已消耗额度和已经提交的操作无法追回。配对、调用结果和撤销写入本地日志。
+仅在带桌面会话守卫的现有 IPv4 回环服务中注册。没有新增监听器。使用「奶龙授权」主入口，旧 Dot 授权独立折叠显示。默认只读、持续到主人撤销。管理与规划可调整空闲团队和草稿；管理与执行开发同时允许运行受限任务、调整团队。角色版本仍固定，改变后原执行任务安全停止。仅允许一个配对。可选最长 31 天或持续至撤销。跨重启模式以 Windows 凭据管理器中的摘要校验本机公开授权状态，保留期限、剩余启动次数与防重放记录。重启不恢复正在执行的任务或未启动草稿的执行权。基线、身份或存储校验失败须重新配对。撤销立即关闭新请求准入，未提交的处理在返回前复查，活动执行请求中断。已经发送给提供方的信息、已消耗额度和已经提交的操作无法追回。配对、调用结果和撤销写入本地日志。
 
 客户端必须在独立于 QF 的受保护环境生成并保管私钥，通过可信通道核对公钥与本机目标。勿把私钥放进应用、共享目录、日志或参数。客户端使用专属 POSIX 文件，跨机传递需要已有的可信通道。签名只认证请求，客户端必须另行确认真实服务端。不能防御已控制同用户会话、凭据管理器、桌面进程或客户端的恶意程序。
 
@@ -12,7 +12,7 @@
 
 ## 协议
 
-桌面会话 POST `/api/desktop/ceo` 支持 action 为 status、revoke、challenge 或 pair。pair 还需 proof、fingerprint、persistent、edits、profiles、 project、team、public（小写 64 位十六进制）、minutes、ops、pairs（账号和模型整数 ID 二元组列表）。execute 另需 taskLimit、requestLimit，每个任务预留三次 CLI 启动。订阅额度或积分可能消耗，启动次数不是金额保证。限制不接受 API 密钥账号。公钥指纹为 SHA256。
+桌面会话 POST `/api/desktop/ceo` 支持 action 为 status、revoke、challenge、preflight 或 pair。preflight 接收 pair 的范围但不含证明、公钥或指纹，返回 {ready:true,models:[{label,execution_error}]}，或安全中文错误。不启动模型、不签发授权、不消耗挑战。先检查范围再生成配对码；范围问题可在有效期内修正。当前仍需一次手工复制证明来回，不提供自动配对。pair 还需 proof、fingerprint、persistent、edits、profiles、 project、team、public（小写 64 位十六进制）、minutes、ops、pairs（账号和模型整数 ID 二元组列表）。execute 另需 taskLimit、requestLimit，每个任务预留三次 CLI 启动。订阅额度或积分可能消耗，启动次数不是金额保证。限制不接受 API 密钥账号。公钥指纹为 SHA256。模型的能力、来源或可用性改变会固定新身份；同样信息刷新不会改变授权。旧版带模型的持续授权需重新配对。受限执行仅使用项目目录之外官方启动器，Codex 只读且拒绝审批，WorkBuddy plan 且无模型工具，Windows npm 启动器仍需真机验证。
 
 客户端向 `/api/ceo/v2` POST，无查询、Origin 或分块传输。最多 8192 字节，JSON 对象仅含 grant（配对返回的 id）、target（127.0.0.1 加冒号及实际端口）、project、team、time（整数 Unix 秒，过去 120 秒至未来 10 秒）、nonce（16 随机字节的小写十六进制，单次，最多 4096 次）、op、args（字符串数组）。使用 Python json.dumps 的 sort_keys=True、ensure_ascii=False、separators=(',',':') 编码 UTF-8。对 ASCII 前缀 `QuotaForge.CEO.v2\nPOST\n/api/ceo/v2\n` 加原始请求体做 Ed25519 签名，在 X-QF-CEO 中发送小写十六进制。可运行示例见 tests/test_ceo_v2.py 的 paired。
 

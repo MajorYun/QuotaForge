@@ -237,13 +237,16 @@ class WorkBuddyAdapter(ProviderAdapter):
         raise CapabilityUnavailable(Capability.GET_USAGE.value,
                                     "WorkBuddy CLI 不提供实时积分余额查询；可在官方控制台查看并手动补录")
 
+    @staticmethod
+    def _installed_binary():
+        versions = Path.home() / ".workbuddy" / "binaries" / "node" / "versions"
+        candidates = list(versions.glob("*/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy"))
+        return str(max(candidates,key=lambda p:p.stat().st_mtime)) if candidates else None
+
     def _binary(self) -> str:
         binary = str(self.config.get("cli_path") or "codebuddy")
         if binary == "codebuddy" and not shutil.which(binary):
-            versions = Path.home() / ".workbuddy" / "binaries" / "node" / "versions"
-            candidates = list(versions.glob("*/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy"))
-            if candidates:
-                return str(max(candidates, key=lambda p: p.stat().st_mtime))
+            return self._installed_binary() or binary
         return binary
 
     def _command(self, binary: str | None = None) -> list[str]:

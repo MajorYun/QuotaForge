@@ -15,6 +15,10 @@
 - 时间格式：ISO-8601 UTC，带 `Z` 后缀（例如 `2026-12-29T04:10:00Z`）
 - 鉴权：本地单用户应用，仅监听 `127.0.0.1`，不提供登录鉴权；不要将端口暴露到公网
 
+## 桌面 CEO 授权
+
+桌面守卫保护的 POST /api/desktop/ceo 新增 action: preflight，与 pair 发送同样的授权范围但不发送公钥、证明、指纹。预检仅检查权限和执行兼容性，不运行模型、不发放权限、不消耗挑战。返回 {ready:true,models:[{label,execution_error}]} 或中文 {error}。模型 discovered_at 为首次加入或安全元数据改变时间，相同发现结果刷新不会改变。详情见 [CEO 桌面授权](CEO-V2.md)。
+
 ## 枚举
 
 **任务状态 `task.status`**
