@@ -21,7 +21,7 @@ from .models import Account, ModelRecord, Plan, Project, Provider, Role, Task, T
 from .schemas import RoleUpdate, TaskCreate, TeamCreate
 from .services import ceo_scope
 from .services.bridge_evidence import public_text
-from .services.delegation import GrantError, Lease, fingerprint, identity
+from .services.delegation import GrantError, Lease, fingerprint, identity, read_identity
 
 ROUTE = "/api/ceo/v2"
 PAIR_DOMAIN = b"QuotaForge.CEO.pair.v2\n"
@@ -55,8 +55,8 @@ async def model_pair(db, aid, mid):
     if provider.kind == "mock" and provider.is_mock and not account.credential_ref:
         stamp = (provider.created_at, account.created_at, model.model_key)
     else:
-        stamp = identity(provider, account, model)
-    return (stamp, model.discovered_at), account, model
+        stamp = read_identity(provider, account, model)
+    return (stamp, model.discovered_at), account, model, provider
 
 
 async def business(db, engine, grant, op, args):
@@ -72,7 +72,7 @@ async def business(db, engine, grant, op, args):
     if op in ("models", "bind", "prompt"):
         models = []
         for (aid, mid), expected in grant["pairs"].items():
-            stamp, account, model = await model_pair(db, aid, mid)
+            stamp, account, model, provider = await model_pair(db, aid, mid)
             require(stamp == expected)
             models.append(dict(account=aid, model=mid, key=tag(model.model_key)))
         if op == "models":
@@ -89,10 +89,15 @@ async def business(db, engine, grant, op, args):
         if op == "bind":
             aid, mid = map(int, args[2:])
             require((aid, mid) in grant["pairs"])
-            account = await db.get(Account, aid)
+            _, account, model, provider = await model_pair(db, aid, mid)
+            if not provider.is_mock:
+                identity(provider, account, model)
             change = RoleUpdate(provider_id=account.provider_id, account_id=aid, model_id=mid)
         else:
             require(args[2].strip() and (role.account_id, role.model_id) in grant["pairs"])
+            _, account, model, provider = await model_pair(db, role.account_id, role.model_id)
+            if not provider.is_mock:
+                identity(provider, account, model)
             change = RoleUpdate(system_prompt=args[2])
         change.note = "CEO v2 " + grant["client"][:12]
         await update_role(rid, change, db)
@@ -248,49 +253,87 @@ def install(app, port, log, vault):
             store.clear()
             raise
 
-    async def activate(spec, saved=None):
+    async def prepare(spec):
+        """Owner-only scope validation, without consuming a challenge or granting authority."""
+        fields = {"project","team","minutes","ops","pairs","edits","profiles","persistent"}
+        ops = spec.get("ops")
+        if type(ops) is not list or not ops or any(type(op) is not str or op not in READ | WRITE for op in ops):
+            raise GrantError("请选择有效的权限范围")
+        execute = "execute" in ops
+        if set(spec) != fields | ({"taskLimit","requestLimit"} if execute else set()):
+            raise GrantError("授权范围参数不完整，请重新选择权限")
+        pid,tid,minutes = spec["project"],spec["team"],spec["minutes"]
+        if not all(type(n) is int and n > 0 for n in (pid,tid)):
+            raise GrantError("请选择已绑定团队的项目")
+        if type(minutes) is not int or not 0 <= minutes <= 31*1440 or type(spec["persistent"]) is not bool or (not minutes and not spec["persistent"]):
+            raise GrantError("请选择有效的授权时长")
+        if type(spec["pairs"]) is not list or len(spec["pairs"]) > 24 or any(type(pair) is not list or len(pair)!=2 or any(type(n) is not int or n<=0 for n in pair) for pair in spec["pairs"]):
+            raise GrantError("最多选择 24 个有效的账号与模型组合")
+        if not execute and (spec["edits"] or spec["profiles"]):
+            raise GrantError("只有执行开发权限可以指定已有文件或项目测试")
+        pairs,accounts,compatibility = {},{},[]
+        async with SessionLocal() as db:
+            try:
+                binding = await scope(db,pid,tid)
+            except PermissionError:
+                raise GrantError("项目已停用或团队已变更，请重新选择") from None
+            project = await db.get(Project,pid)
+            try:
+                files = await ceo_scope.baseline(project,spec["edits"],spec["profiles"])
+            except (PermissionError, TypeError, ValueError, OSError, ceo_scope.git_ops.GitError):
+                raise GrantError("项目基线或文件校验失败；请确认已有文件与项目测试已审查并提交") from None
+            for aid,mid in spec["pairs"]:
+                try:
+                    stamp,account,model,provider = await model_pair(db,aid,mid)
+                except PermissionError:
+                    raise GrantError("账号或模型已不可用，请刷新后重新选择") from None
+                reason = None
+                try:
+                    identity(provider,account,model)
+                except GrantError as exc:
+                    reason = str(exc)
+                label = f"{public_text(account.label) or '所选账号'} · {public_text(model.display_name) or '所选模型'}"
+                compatibility.append(dict(label=label,execution_error=reason))
+                if execute and reason:
+                    raise GrantError(f"{label}：{reason}。可改选只读查看，原配置不会被修改")
+                pairs[aid,mid] = stamp
+                accounts[aid] = account.provider_id,account.created_at
+            snapshot = hashlib.sha256(repr((binding,project.base_branch,pairs,files)).encode()).hexdigest()
+            lease = None
+            if execute:
+                try:
+                    lease = Lease(dict(spec,mode="control"),lambda:False)
+                except ValueError:
+                    raise GrantError("执行开发需要有效的任务和调用次数上限") from None
+                lease.ceo = True
+                lease.kinds = ("developer","security_engineer","reviewer")
+                lease.pairs, lease.scope, lease.rules = pairs,files,{}
+                if lease.calls < 3 or not {"schedule","draft"}.issubset(ops):
+                    raise GrantError("执行开发需要任务编排权限及至少三次调用额度")
+                await lease.bind(db,[tid],accounts)
+        return binding,pairs,accounts,snapshot,lease,compatibility
+
+    async def activate(spec,saved=None,prepared=None):
         nonlocal active
         epoch = generation
-        pid, tid, minutes = spec["project"], spec["team"], spec["minutes"]
-        require(all(type(n) is int and n > 0 for n in (pid, tid)))
-        require(type(spec["persistent"]) is bool and type(minutes) is int and 0 <= minutes <= 31*1440
-                and (minutes or spec["persistent"]))
+        pid,tid,minutes,ops = spec["project"],spec["team"],spec["minutes"],spec["ops"]
         until = saved["end"] if saved else int(time.time()) + minutes*60 if minutes else 0
         require(not until or until > time.time())
-        ops = spec["ops"]
-        require(isinstance(ops, list) and ops and set(ops) <= READ | WRITE)
-        require(isinstance(spec["pairs"], list) and len(spec["pairs"]) <= 24)
-        require("execute" in ops or not (spec["edits"] or spec["profiles"]))
         raw = bytes.fromhex(spec["public"])
-        pairs, accounts = {}, {}
-        async with SessionLocal() as db:
-            binding = await scope(db, pid, tid)
-            project = await db.get(Project, pid)
-            files = await ceo_scope.baseline(project, spec["edits"], spec["profiles"])
-            for aid, mid in spec["pairs"]:
-                require(type(aid) is int and type(mid) is int)
-                stamp, account, model = await model_pair(db, aid, mid)
-                pairs[aid, mid] = stamp
-                accounts[aid] = account.provider_id, account.created_at
-            snapshot = hashlib.sha256(repr((binding, project.base_branch, pairs, files)).encode()).hexdigest()
+        binding,pairs,accounts,snapshot,lease,_ = prepared if prepared is not None else await prepare({k:v for k,v in spec.items() if k!="public"})
+        if saved:
+            require(saved["snapshot"] == snapshot and saved["last"] <= time.time()+5)
+        candidate = dict(id=saved["id"] if saved else secrets.token_hex(24),
+                         client=hashlib.sha256(raw).hexdigest(),project=pid,team=tid,
+                         end=until,ops=ops,spec=spec,snapshot=snapshot,
+                         deadline=time.monotonic()+until-time.time() if until else float("inf"),
+                         key=Ed25519PublicKey.from_public_bytes(raw),seen=saved["seen"] if saved else {},
+                         scope=binding,pairs=pairs,accounts=accounts)
+        if lease:
+            lease.valid = lambda:live(candidate)
             if saved:
-                require(saved["snapshot"] == snapshot and saved["last"] <= time.time() + 5)
-            candidate = dict(id=saved["id"] if saved else secrets.token_hex(24),
-                             client=hashlib.sha256(raw).hexdigest(), project=pid, team=tid,
-                             end=until, ops=ops, spec=spec, snapshot=snapshot,
-                             deadline=time.monotonic()+until-time.time() if until else float("inf"),
-                             key=Ed25519PublicKey.from_public_bytes(raw), seen=saved["seen"] if saved else {},
-                             scope=binding, pairs=pairs, accounts=accounts)
-            if "execute" in ops:
-                lease = Lease(dict(spec, mode="control"), lambda: live(candidate))
-                lease.ceo = True
-                lease.kinds = ("developer", "security_engineer", "reviewer")
-                lease.pairs, lease.scope, lease.rules = pairs, files, {}
-                require(lease.calls >= 3 and "schedule" in ops and "draft" in ops)
-                await lease.bind(db, [tid], accounts)
-                if saved:
-                    lease.tasks, lease.calls = saved["limits"]
-                candidate["lease"] = lease
+                lease.tasks,lease.calls = saved["limits"]
+            candidate["lease"] = lease
         require(epoch == generation and (not until or until > time.time()))
         active = candidate
         persist(candidate)
@@ -332,43 +375,52 @@ def install(app, port, log, vault):
     def status():
         if not live(active):
             return {"active": False}
-        return dict(active=True, target=target, persistent=active["spec"]["persistent"],
+        return dict(active=True, target=target, persistent=active["spec"]["persistent"], pairs=active["spec"]["pairs"],
                     **{k: active[k] for k in ("id", "client", "project", "team", "end", "ops")})
 
     @app.post("/api/desktop/ceo", include_in_schema=False)
     async def owner(request: Request):
         nonlocal challenge, loaded
-        data = await request.json()
         try:
-            if data.get("action") == "revoke":
+            data = await request.json()
+            action = data.pop("action")
+            if action == "revoke":
                 invalidate()
                 loaded = True
-                # Tombstone the pin even if the public state file is missing.
                 store.clear()
                 async with serial:
                     log.warning("ceo revoked")
-                return {"active": False}
+                return {"active":False}
             async with serial:
                 await restore()
-                if data.get("action") == "status":
+                if action == "status":
                     return status()
-                require(not live(active))
-                if data.get("action") == "challenge":
-                    challenge = (secrets.token_hex(24), time.monotonic()+180)
-                    return dict(challenge=challenge[0], target=target)
-                issued, challenge = challenge, None
-                require(issued and issued[1] > time.monotonic() and data.pop("action") == "pair")
-                require(re.fullmatch("[0-9a-f]{64}", data["public"]))
-                raw = bytes.fromhex(data["public"])
-                require(data.pop("fingerprint") == hashlib.sha256(raw).hexdigest())
-                Ed25519PublicKey.from_public_bytes(raw).verify(bytes.fromhex(data.pop("proof")),
-                    PAIR_DOMAIN + (target+"\n"+issued[0]).encode())
-                fields = {"project","team","public","minutes","ops","pairs","edits","profiles","persistent"}
-                require(set(data) == (fields | {"taskLimit","requestLimit"} if "execute" in data["ops"] else fields))
+                if live(active):
+                    raise GrantError("已有授权，请先撤销旧授权")
+                if action == "challenge":
+                    challenge = (secrets.token_hex(24),time.monotonic()+180)
+                    return dict(challenge=challenge[0],target=target)
+                if action == "preflight":
+                    *_, compatibility = await prepare(data)
+                    return {"ready":True,"models":compatibility}
+                if action!="pair" or not challenge or challenge[1]<=time.monotonic():
+                    raise GrantError("配对码已过期或已用完，请生成新的配对码")
+                public,fingerprint,proof = data.pop("public",""),data.pop("fingerprint",""),data.pop("proof","")
+                prepared = await prepare(data)
+                issued,challenge = challenge,None
+                if not issued or issued[1]<=time.monotonic():
+                    raise GrantError("配对码已过期或已撤销，请生成新的配对码")
+                try:
+                    require(re.fullmatch("[0-9a-f]{64}",public) and re.fullmatch("[0-9a-f]{128}",proof))
+                    raw = bytes.fromhex(public)
+                    require(fingerprint==hashlib.sha256(raw).hexdigest())
+                    Ed25519PublicKey.from_public_bytes(raw).verify(bytes.fromhex(proof),PAIR_DOMAIN+(target+"\n"+issued[0]).encode())
+                except Exception:
+                    raise GrantError("客户端证明不匹配；请核对指纹后重新生成配对码") from None
                 invalidate()
                 if store.path.exists():
                     store.clear()
-                await activate(data)
+                await activate({**data,"public":public},prepared=prepared)
                 return status()
         except GrantError as exc:
             return JSONResponse({"error": str(exc)}, 400)

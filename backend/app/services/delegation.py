@@ -58,20 +58,41 @@ def role_stamp(r):
                   r.provider_id, r.permissions, r.allowed_tools, r.system_prompt, r.budget_limit, r.version)
 
 
-def identity(p, a, m):
+def read_identity(p, a, m):
     if not p or not a or not m or a.provider_id != p.id or m.provider_id != p.id:
         raise GrantError("角色缺少账号或模型，或两者平台不一致")
     if not p.enabled or p.is_mock or a.status != "active" or not m.available:
         raise GrantError("执行要求启用的真实平台、活跃账号和可用模型")
     if a.credential_ref or (p.kind, a.auth_mode) not in {("workbuddy","cli_login"), ("codex","chatgpt_login")}:
         raise GrantError("执行只接受 WorkBuddy CLI 或 Codex ChatGPT 登录，不接受密钥账号")
-    if set(p.config or {}) - {"timeout_seconds","permission_mode","effort","reasoning_level","sandbox_mode"}:
-        raise GrantError("平台包含执行白名单之外的配置，未授权启动")
+    return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, m.id, m.model_key)
+
+
+def _field_names(fields):
+    from .bridge_evidence import public_text
+    names = sorted(k for k in fields if re.fullmatch(r"[a-z][a-z0-9_]{0,23}", k) and public_text(k))
+    if len(names) != len(fields):
+        names.append("存在其他未识别字段")
+    return "、".join(names[:8])
+
+
+def identity(p, a, m):
+    stamp = read_identity(p, a, m)
+    cfg = p.config or {}
+    allowed = {"timeout_seconds","permission_mode","effort","reasoning_level","sandbox_mode","cli_path"}
+    if p.kind == "codex":
+        allowed.add("approval_policy")
+    if set(cfg) - allowed:
+        raise GrantError("平台配置不支持受限执行：" + _field_names(set(cfg)-allowed))
+    if "cli_path" in cfg and cfg["cli_path"] != {"codex":"codex","workbuddy":"codebuddy"}[p.kind]:
+        raise GrantError("cli_path 不是内置官方启动器名称；自定义路径仅用于手动任务")
+    if p.kind == "codex" and cfg.get("approval_policy","decline") not in ("on-request","decline"):
+        raise GrantError("approval_policy 启用了非受限审批")
     if set(a.config or {}) - {"_quota_alert"}:
-        raise GrantError("账号包含执行白名单之外的配置，未授权启动")
+        raise GrantError("账号配置不支持受限执行：" + _field_names(set(a.config or {})-{"_quota_alert"}))
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}", m.model_key):
         raise GrantError("模型标识格式不在执行白名单中")
-    return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, m.id, m.model_key)
+    return stamp
 
 
 class Lease:
