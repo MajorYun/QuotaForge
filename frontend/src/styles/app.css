@@ -340,6 +340,8 @@
     background: var(--bg-elev);
     border-color: var(--border-strong);
     max-height: min(86vh, 860px);
+    max-height: min(86dvh, 860px);
+    overflow: hidden;
   }
   .qf-dialog::backdrop {
     background: var(--overlay);
@@ -350,14 +352,25 @@
   }
   .dialog-head {
     @apply flex items-start justify-between gap-4 border-b px-5 py-4;
+    flex-shrink: 0;
+    overflow-wrap: anywhere;
   }
   .dialog-body {
     @apply overflow-y-auto px-5 py-4;
     max-height: calc(86vh - 134px);
+    max-height: calc(86dvh - 134px);
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .dialog-foot {
-    @apply flex items-center justify-end gap-2 border-t px-5 py-3;
+    @apply flex flex-wrap items-center justify-end gap-2 border-t px-5 py-3;
+    flex-shrink: 0;
     background: var(--bg-elev);
+  }
+  .dialog-foot > * {
+    flex-shrink: 0;
+    max-width: 100%;
   }
 
   /* ---------- misc ---------- */

@@ -28,6 +28,9 @@ import type {
   GitPrResult,
   GitPushResult,
   GitStageResult,
+  GitHubAccount,
+  GitHubImportResponse,
+  GitHubRepositoriesResponse,
   McpServer,
   McpServerCreate,
   McpTestResult,
@@ -124,12 +127,20 @@ async function request<T>(method: string, path: string, body?: unknown, timeoutM
       }
     }
     if (!response.ok) {
-      const detail =
-        (data && typeof data === 'object' && (data.detail || data.message)) ||
+      const raw =
+        (data && typeof data === 'object' && (data.detail ?? data.message)) ||
         (typeof data === 'string' && data) ||
         `请求失败（HTTP ${response.status}）`
-      const code = data && typeof data === 'object' ? data.code : undefined
-      throw new ApiError(response.status, typeof detail === 'string' ? detail : JSON.stringify(detail), code)
+      let code: string | undefined = data && typeof data === 'object' && typeof data.code === 'string' ? data.code : undefined
+      let detail: string
+      if (raw && typeof raw === 'object') {
+        const obj = raw as Record<string, unknown>
+        if (typeof obj.code === 'string') code = obj.code as string
+        detail = typeof obj.message === 'string' ? (obj.message as string) : JSON.stringify(raw)
+      } else {
+        detail = typeof raw === 'string' ? raw : JSON.stringify(raw)
+      }
+      throw new ApiError(response.status, detail, code)
     }
     return data as T
   } catch (error) {
@@ -508,6 +519,20 @@ export const api = {
       `/api/connectors/${encodeURIComponent(kind)}/tools`,
     ),
   revokeConnector: (kind: string) => request<Connector>('DELETE', `/api/connectors/${encodeURIComponent(kind)}/authorization`),
+  githubAccount: () => request<GitHubAccount>('GET', '/api/connectors/github/account'),
+  githubRepositories: (params: { cursor?: string; q?: string; owner?: string } = {}) =>
+    request<GitHubRepositoriesResponse>('GET', withQuery('/api/connectors/github/repositories', params)),
+  importGitHubProject: (payload: {
+    repositoryId: number
+    ref?: string | null
+    path: string
+    idempotencyKey: string
+    name?: string | null
+    description?: string
+    teamId?: number | null
+    codeDir?: string
+    artDir?: string
+  }) => request<GitHubImportResponse>('POST', '/api/projects/import/github', payload, 180000),
 
   // ---- phase 3 extension: source versions / rollback / local file inventory ----
   sourceVersions: (sourceId: number) => request<SourceVersionsResponse>('GET', `/api/security/sources/${sourceId}/versions`),

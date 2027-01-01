@@ -5,13 +5,14 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..command_guard import CommandRejected, parse_command
 from ..events import bus
 from ..services import git_ops
+from ..services import github_import
 from ..models import (
     Account,
     Approval,
@@ -26,7 +27,7 @@ from ..models import (
     Team,
     UsageRecord,
 )
-from ..schemas import PlanGenerate, ProjectCreate, ProjectUpdate, TaskCreate, TaskUpdate
+from ..schemas import GitHubImportIn, PlanGenerate, ProjectCreate, ProjectUpdate, TaskCreate, TaskUpdate
 from ..serializers import artifact_to_dict, plan_to_dict, project_to_dict, task_to_dict
 from ..services import planner as planner_service
 from ..services.worktree import (
@@ -309,6 +310,33 @@ async def create_project(payload: ProjectCreate, db: AsyncSession = Depends(get_
     await db.commit()
     bus.publish("project_update", {"project_id": project.id})
     return await _project_payload(db, project)
+
+
+@router.post("/projects/import/github", status_code=201)
+async def import_github_project(payload: GitHubImportIn, response: Response, db: AsyncSession = Depends(get_db)):
+    try:
+        result = await github_import.import_repository(
+            db,
+            repository_id=payload.repositoryId,
+            ref=payload.ref,
+            path=payload.path,
+            idempotency_key=payload.idempotencyKey,
+            name=payload.name,
+            description=payload.description,
+            team_id=payload.teamId,
+            code_dir=payload.codeDir,
+            art_dir=payload.artDir,
+        )
+    except github_import.GitHubError as exc:
+        try:
+            github_import.record_failure(db, "github.import", f"{exc.code}: {exc.message}")
+            await db.commit()
+        except Exception:
+            await db.rollback()
+        raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from None
+    if result.get("idempotent"):
+        response.status_code = 200
+    return result
 
 
 @router.get("/projects/{project_id}")

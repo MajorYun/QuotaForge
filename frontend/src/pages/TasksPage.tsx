@@ -229,34 +229,6 @@ export function TasksPage() {
   if (isLoading) return <LoadingBlock label="正在读取任务看板…" rows={6} />
   if (isError) return <ErrorState title="无法读取任务" message={error?.message || '未知错误'} onRetry={() => void refetch()} />
 
-  if (!tasks.length) {
-    return (
-      <div className="flex h-full items-center justify-center">
-        <EmptyState
-          icon={<SquareCheckBig size={20} />}
-          title="还没有任务"
-          description="任务可以由架构师根据目标规划生成，也可以手动创建。确认计划后，任务会进入调度队列并按依赖与并发约束执行。"
-          action={
-            <>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={!selectedProjectId}
-                onClick={() => navigate('/projects?plan=1')}
-              >
-                去项目生成计划
-              </button>
-              <button type="button" className="btn" onClick={() => navigate('/projects')}>
-                打开项目工作台
-              </button>
-            </>
-          }
-          className="max-w-[520px]"
-        />
-      </div>
-    )
-  }
-
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border px-5 pb-2.5 pt-3.5">
@@ -335,7 +307,31 @@ export function TasksPage() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-hidden">
-        {filtered.length === 0 ? (
+        {!tasks.length ? (
+          <div className="flex h-full items-center justify-center">
+            <EmptyState
+              icon={<SquareCheckBig size={20} />}
+              title="还没有任务"
+              description="任务可以由架构师根据目标规划生成，也可以手动创建。确认计划后，任务会进入调度队列并按依赖与并发约束执行。"
+              action={
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!selectedProjectId}
+                    onClick={() => navigate('/projects?plan=1')}
+                  >
+                    去项目生成计划
+                  </button>
+                  <button type="button" className="btn" onClick={() => navigate('/projects')}>
+                    打开项目工作台
+                  </button>
+                </>
+              }
+              className="max-w-[520px]"
+            />
+          </div>
+        ) : filtered.length === 0 ? (
           <EmptyState
             icon={<ListFilter size={18} />}
             title="没有符合条件的任务"

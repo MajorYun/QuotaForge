@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Cable, KeyRound, PlugZap, ShieldQuestion, Wrench } from 'lucide-react'
 import clsx from 'clsx'
@@ -8,7 +8,8 @@ import { useConnectors } from '../../lib/queries'
 import { ConfirmDialog, Modal } from '../ui/Modal'
 import { EmptyState, ErrorState, InlineLoading } from '../ui/primitives'
 import { StateBadge } from './common'
-import type { Connector, ConnectorTool } from '../../lib/types'
+import { ProjectDialog } from '../dialogs/ProjectDialog'
+import type { Connector, ConnectorTool, GitHubAccount } from '../../lib/types'
 
 const CONNECTOR_STATUS: Record<string, { label: string; tone: 'success' | 'info' | 'danger' | 'neutral' | 'warn' }> = {
   unauthorized: { label: '未授权', tone: 'neutral' },
@@ -34,6 +35,7 @@ export function ConnectorsPanel() {
   const [revokeTarget, setRevokeTarget] = useState<Connector | null>(null)
   const [toolsOpen, setToolsOpen] = useState<string | null>(null)
   const [testing, setTesting] = useState<string | null>(null)
+  const [githubImportOpen, setGithubImportOpen] = useState(false)
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['connectors'] })
@@ -131,6 +133,15 @@ export function ConnectorsPanel() {
                         base_url: {c.base_url}
                       </div>
                     )}
+                    {c.kind === 'github' && (
+                      <div className="mt-0.5 text-[10.5px] leading-relaxed text-text-faint">
+                        授权范围 scope：<span className="mono">{c.oauth_scope || 'read:user'}</span>
+                        （私有仓库需包含 repo，或改用只读 GitHub App）
+                      </div>
+                    )}
+                    {c.kind === 'github' && c.has_secret && (
+                      <GitHubAccountLine onImport={() => setGithubImportOpen(true)} />
+                    )}
                     {c.last_checked_at && (
                       <div className="mt-0.5 text-[10.5px] text-text-faint">
                         最近测试：{new Date(c.last_checked_at).toLocaleString('zh-CN', { hour12: false })}
@@ -223,6 +234,11 @@ export function ConnectorsPanel() {
                   autoComplete="new-password" value={clientSecret} onChange={e => setClientSecret(e.target.value)} />
                 <p className="hint">应用密钥仅保存到本机凭据存储。也可跳过此步骤，直接填写下方访问令牌。</p>
               </fieldset>}
+              <p className="text-[11px] leading-relaxed text-text-muted">
+                请求的授权范围（scope）：<span className="mono">{authTarget.oauth_scope || 'read:user'}</span>。
+                私有仓库需要 <span className="mono">repo</span> scope（通过环境变量 <span className="mono">QF_GITHUB_OAUTH_SCOPE</span> 配置），更推荐只读 GitHub App；
+                应用密钥仅保存在本机后端凭据库，不会下发到前端。未注册 GitHub OAuth 应用时，可在下方直接粘贴访问令牌。
+              </p>
               <button type="button" className="btn" onClick={async () => {
                 try {
                   setOauthUrl((await api.startGitHubOAuth(clientId, clientSecret)).url)
@@ -283,6 +299,15 @@ export function ConnectorsPanel() {
         </div>
       </Modal>
 
+      <ProjectDialog
+        open={githubImportOpen}
+        onClose={() => {
+          setGithubImportOpen(false)
+          invalidate()
+        }}
+        initialSource="github"
+      />
+
       <ConfirmDialog
         open={!!revokeTarget}
         title={`撤销「${revokeTarget?.label ?? ''}」的授权？`}
@@ -313,5 +338,61 @@ function ToolList({ tools }: { tools: ConnectorTool[] }) {
         </li>
       ))}
     </ul>
+  )
+}
+
+function GitHubAccountLine({ onImport }: { onImport: () => void }) {
+  const [account, setAccount] = useState<GitHubAccount | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    api.githubAccount()
+      .then((data) => {
+        if (!alive) return
+        setAccount(data)
+        setError(null)
+      })
+      .catch((err) => {
+        if (!alive) return
+        setAccount(null)
+        setError(errorMessage(err))
+      })
+      .finally(() => {
+        if (alive) setLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] leading-relaxed text-text-faint">
+      {loading ? (
+        <span>正在读取 GitHub 账号…</span>
+      ) : account ? (
+        <>
+          <span className="text-text-muted">
+            账号：<span className="mono text-text">{account.login}</span>
+            {account.name ? `（${account.name}）` : ''}
+          </span>
+          <span>
+            scope：
+            <span className="mono">{account.scopes.length ? account.scopes.join(', ') : '不可用（细粒度令牌或 GitHub App）'}</span>
+          </span>
+          <span>
+            组织 {account.organizations.length}
+            {account.organizationsPartial ? '（部分加载）' : ''}
+          </span>
+        </>
+      ) : (
+        <span role="alert" className="text-warn">
+          {error || '无法读取 GitHub 账号'}
+        </span>
+      )}
+      <button type="button" className="btn btn-xs" onClick={onImport}>
+        选择仓库导入
+      </button>
+    </div>
   )
 }

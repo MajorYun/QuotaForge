@@ -134,6 +134,18 @@ class ProjectCreate(BaseModel):
     test_command: Optional[str] = None
 
 
+class GitHubImportIn(BaseModel):
+    repositoryId: int = Field(gt=0)
+    ref: Optional[str] = Field(default=None, max_length=200)
+    path: str = Field(min_length=1, max_length=600)
+    idempotencyKey: str = Field(min_length=1, max_length=128)
+    name: Optional[str] = Field(default=None, max_length=120)
+    description: str = ""
+    teamId: Optional[int] = None
+    codeDir: str = "src"
+    artDir: str = "assets"
+
+
 class ProjectUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None

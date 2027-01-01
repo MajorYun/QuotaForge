@@ -10,14 +10,28 @@ import { isDesktop, pickDirectory } from '../../lib/desktop'
 import { useAppState } from '../../lib/store'
 import { useTeams } from '../../lib/queries'
 import { basename } from '../../lib/format'
+import { makeImportIdempotencyKey } from '../../lib/githubImport'
+import { GitHubImportFields, type GitHubRepoSelection } from './GitHubImportFields'
 
-export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+type ProjectSource = 'import' | 'new' | 'github'
+
+export function ProjectDialog({
+  open,
+  onClose,
+  initialSource = 'import',
+}: {
+  open: boolean
+  onClose: () => void
+  initialSource?: ProjectSource
+}) {
   const { toast, setSelectedProjectId, setSelectedTaskId, setSidebarCollapsed } = useAppState()
   const { data: teams = [] } = useTeams()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
 
-  const [source, setSource] = useState<'import' | 'new'>('import')
+  const [source, setSource] = useState<ProjectSource>(initialSource)
+  const [githubRepo, setGithubRepo] = useState<GitHubRepoSelection | null>(null)
+  const [sessionNonce, setSessionNonce] = useState('')
   const [name, setName] = useState('')
   const [path, setPath] = useState('')
   const [description, setDescription] = useState('')
@@ -33,7 +47,9 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
 
   useEffect(() => {
     if (!open) return
-    setSource('import')
+    setSource(initialSource)
+    setGithubRepo(null)
+    setSessionNonce(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`)
     setName('')
     setPath('')
     setDescription('')
@@ -49,6 +65,13 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
+  const selectSource = (next: ProjectSource) => {
+    if (saving) return
+    setSource(next)
+    setError(null)
+    if (next !== 'github') setGithubRepo(null)
+  }
+
   const chooseFolder = async () => {
     const selected = await pickDirectory()
     if (!selected) {
@@ -63,11 +86,53 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
   const submit = async () => {
     setError(null)
     if (!name.trim()) return setError('请填写项目名称')
-    if (!path.trim()) return setError('请选择或填写本地文件夹的绝对路径')
-    if (!/^[a-zA-Z]:[\\/]|^\//.test(path.trim())) return setError('项目路径需要是绝对路径，例如 D:\\Projects\\my-app')
+    if (!path.trim()) {
+      return setError(source === 'github' ? '请填写导入目标文件夹（工作区内的相对名称或不存在的绝对路径）' : '请选择或填写本地文件夹的绝对路径')
+    }
+    if (source !== 'github' && !/^[a-zA-Z]:[\\/]|^\//.test(path.trim())) {
+      return setError('项目路径需要是绝对路径，例如 D:////Projects////my-app')
+    }
+    if (source === 'github' && !githubRepo) return setError('请先选择要导入的 GitHub 仓库')
     if (codeDir.trim() === artDir.trim()) return setError('代码目录与美术资源目录不能相同')
     setSaving(true)
     try {
+      if (source === 'github' && githubRepo) {
+        const ref = baseBranch.trim() || githubRepo.defaultBranch || null
+        const idempotencyKey = makeImportIdempotencyKey([
+          sessionNonce,
+          githubRepo.repositoryId,
+          ref || '',
+          path.trim(),
+          teamId || '',
+        ])
+        const imported = await api.importGitHubProject({
+          repositoryId: githubRepo.repositoryId,
+          ref,
+          path: path.trim(),
+          idempotencyKey,
+          name: name.trim(),
+          description: description.trim(),
+          teamId: teamId || null,
+          codeDir: codeDir.trim() || 'src',
+          artDir: artDir.trim() || 'assets',
+        })
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['projects'] }),
+          queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+          queryClient.invalidateQueries({ queryKey: ['connectors'] }),
+        ])
+        setSelectedTaskId(null)
+        setSelectedProjectId(imported.project.id)
+        setSidebarCollapsed(false)
+        toast(
+          'success',
+          imported.idempotent ? '已复用相同导入结果' : 'GitHub 仓库已导入',
+          `${imported.project.name} · 分支 ${imported.project.base_branch} · HEAD ${imported.import.headSha.slice(0, 10)}`,
+        )
+        onClose()
+        navigate('/projects')
+        return
+      }
       const created = await api.createProject({
         name: name.trim(),
         path: path.trim(),
@@ -101,7 +166,11 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
       open={open}
       onClose={saving ? () => undefined : onClose}
       title="添加本地项目"
-      description="QuotaForge 只读取你选择的本地 Git 仓库；不会上传代码，也不会自动推送到远程。"
+      description={
+        source === 'github'
+          ? '从已授权的 GitHub 账号选择仓库，克隆到本地空目录并记录基准提交；不执行仓库脚本、钩子或子模块，也不会推送。'
+          : 'QuotaForge 只读取你选择的本地 Git 仓库；不会上传代码，也不会自动推送到远程。'
+      }
       className="max-w-[600px]"
       footer={
         <>
@@ -109,7 +178,15 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
             取消
           </button>
           <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={saving}>
-            {saving ? '正在检查仓库…' : source === 'new' ? '创建并初始化项目' : '导入本地仓库'}
+            {saving
+              ? source === 'github'
+                ? '正在导入…'
+                : '正在检查仓库…'
+              : source === 'new'
+                ? '创建并初始化项目'
+                : source === 'github'
+                  ? '导入 GitHub 仓库'
+                  : '导入本地仓库'}
           </button>
         </>
       }
@@ -122,7 +199,7 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => setSource('import')}
+              onClick={() => selectSource('import')}
               className={clsx(
                 'flex items-start gap-2.5 rounded-[6px] border px-3 py-2.5 text-left transition-colors',
                 source === 'import' ? 'border-accent bg-accent-soft' : 'border-border bg-bg hover:border-border-strong',
@@ -136,7 +213,7 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
             </button>
             <button
               type="button"
-              onClick={() => setSource('new')}
+              onClick={() => selectSource('new')}
               className={clsx(
                 'flex items-start gap-2.5 rounded-[6px] border px-3 py-2.5 text-left transition-colors',
                 source === 'new' ? 'border-accent bg-accent-soft' : 'border-border bg-bg hover:border-border-strong',
@@ -148,12 +225,47 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
                 <span className="mt-0.5 block text-[11.5px] leading-relaxed text-text-muted">目标目录必须为空或尚不存在，将初始化 Git 仓库。</span>
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => selectSource('github')}
+              className={clsx(
+                'col-span-2 flex items-start gap-2.5 rounded-[6px] border px-3 py-2.5 text-left transition-colors',
+                source === 'github' ? 'border-accent bg-accent-soft' : 'border-border bg-bg hover:border-border-strong',
+              )}
+            >
+              <GitBranch size={15} className={clsx('mt-0.5 shrink-0', source === 'github' ? 'text-accent-strong' : 'text-text-faint')} />
+              <span>
+                <span className="block text-[12.5px] font-medium text-text">从 GitHub 导入</span>
+                <span className="mt-0.5 block text-[11.5px] leading-relaxed text-text-muted">
+                  使用已授权的 GitHub 账号选择仓库与分支，服务端复验权限后克隆到本地空目录。
+                </span>
+              </span>
+            </button>
           </div>
         </div>
 
+        {source === 'github' && (
+          <div>
+            <div className="label">GitHub 仓库</div>
+            <GitHubImportFields
+              selected={githubRepo}
+              disabled={saving}
+              onSelect={(repo) => {
+                setGithubRepo(repo)
+                setError(null)
+                if (!repo) return
+                const shortName = repo.fullName.split('/')[1] || repo.fullName
+                if (!name.trim()) setName(shortName)
+                if (!path.trim()) setPath(shortName)
+                setBaseBranch((prev) => (prev.trim() ? prev : repo.defaultBranch))
+              }}
+            />
+          </div>
+        )}
+
         <div>
           <label className="label" htmlFor="project-path">
-            本地文件夹 <span className="text-danger">*</span>
+            {source === 'github' ? '导入目标文件夹' : '本地文件夹'} <span className="text-danger">*</span>
           </label>
           <div className="flex gap-2">
             <input
@@ -170,7 +282,12 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
             </button>
           </div>
           <p className="hint">
-            {pathHint ?? (isDesktop ? '由 Windows 原生对话框选择，后端会验证目录、Git 状态与访问权限。' : '开发预览环境无法调用原生选择器，可直接粘贴绝对路径。')}
+            {pathHint ??
+              (source === 'github'
+                ? '相对名称会创建在工作区目录下；目标目录必须为空或尚不存在，已有非空目录会被拒绝且不会覆盖。'
+                : isDesktop
+                  ? '由 Windows 原生对话框选择，后端会验证目录、Git 状态与访问权限。'
+                  : '开发预览环境无法调用原生选择器，可直接粘贴绝对路径。')}
           </p>
         </div>
 
@@ -217,10 +334,20 @@ export function ProjectDialog({ open, onClose }: { open: boolean; onClose: () =>
             className="input mono text-[12px]"
             value={baseBranch}
             onChange={(e) => setBaseBranch(e.target.value)}
-            placeholder={source === 'import' ? '留空自动读取仓库当前分支' : 'main'}
+            placeholder={
+              source === 'import'
+                ? '留空自动读取仓库当前分支'
+                : source === 'github'
+                  ? '留空使用仓库默认分支'
+                  : 'main'
+            }
             spellCheck={false}
           />
-          <p className="hint">所有任务的隔离分支从这里创建；只有经你批准的任务才会合并回这个分支。</p>
+          <p className="hint">
+            {source === 'github'
+              ? '服务端会重新校验仓库读取权限与该分支是否存在，并核对克隆后的 HEAD 提交。'
+              : '所有任务的隔离分支从这里创建；只有经你批准的任务才会合并回这个分支。'}
+          </p>
         </div>
 
         <div>

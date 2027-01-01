@@ -69,3 +69,21 @@ test('工作台与全局项目入口共享弹窗，导入后保留选中仓库',
   expect(git('rev-parse', 'HEAD')).toBe(head)
   expect(git('status', '--porcelain')).toBe('')
 })
+
+test('添加项目对话框提供 GitHub 导入入口并明确未连接状态', async ({ page }) => {
+  await page.goto('/projects')
+  const trigger = page.getByRole('button', { name: '添加本地项目' }).first()
+  await trigger.click()
+  const dialog = page.locator('dialog[open]')
+  await expect(dialog).toHaveCount(1)
+  await dialog.getByRole('button', { name: /从 GitHub 导入/ }).click()
+  await expect(dialog.getByText('GitHub 仓库', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('无法读取 GitHub 账号')).toBeVisible()
+  await expect(dialog.getByText('完成 GitHub 授权后返回刷新')).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '导入 GitHub 仓库' })).toBeVisible()
+  // 回到本地导入仍保持原有入口与按钮
+  await dialog.getByRole('button', { name: /导入已有 Git 仓库/ }).click()
+  await expect(dialog.getByRole('button', { name: '导入本地仓库' })).toBeVisible()
+  await dialog.getByRole('button', { name: '取消' }).click()
+  await expect(dialog).toHaveCount(0)
+})

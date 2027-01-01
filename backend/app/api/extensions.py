@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..models import MCPServer, TrustedSource
 from ..services import capability as cap
 from ..services import connectors as connector_svc
+from ..services import github_import as github_import_svc
 from ..services import extension_catalog as catalog_svc
 from ..services import mcp_service
 from ..services.mcp_service import McpError
@@ -313,10 +314,30 @@ async def github_oauth_start(payload: GitHubAppIn | None = None):
 
 
 @router.get("/connectors/github/oauth/callback")
-async def github_oauth_finish(state: str = "", code: str = "", db: AsyncSession = Depends(get_db)):
-    await connector_svc.github_oauth_finish(db, state, code)
+async def github_oauth_finish(state: str = "", code: str = "", error: str = "", db: AsyncSession = Depends(get_db)):
+    await connector_svc.github_oauth_finish(db, state, code, error)
     return PlainTextResponse("GitHub 授权已保存。请返回 QuotaForge 刷新并测试连接。",
                              headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+def _github_http_error(exc: github_import_svc.GitHubError) -> HTTPException:
+    return HTTPException(status_code=exc.status, detail=exc.as_dict())
+
+
+@router.get("/connectors/github/account")
+async def github_account(db: AsyncSession = Depends(get_db)):
+    try:
+        return await github_import_svc.account_identity(db)
+    except github_import_svc.GitHubError as exc:
+        raise _github_http_error(exc) from None
+
+
+@router.get("/connectors/github/repositories")
+async def github_repositories(cursor: str = "", q: str = "", owner: str = "", db: AsyncSession = Depends(get_db)):
+    try:
+        return await github_import_svc.list_repositories(db, cursor=cursor, q=q, owner=owner)
+    except github_import_svc.GitHubError as exc:
+        raise _github_http_error(exc) from None
 
 
 @router.post("/connectors/{kind}/authorize")

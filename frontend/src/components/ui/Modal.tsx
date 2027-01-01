@@ -30,14 +30,39 @@ export function Modal({
   useEffect(() => {
     const dialog = ref.current
     if (!dialog) return
-    if (open && !dialog.open) {
+    if (!open) {
+      if (dialog.open) {
+        try {
+          dialog.close()
+        } catch {
+          dialog.removeAttribute('open')
+        }
+      }
+      return
+    }
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (!dialog.open) {
       try {
         dialog.showModal()
       } catch {
         dialog.setAttribute('open', '')
       }
-    } else if (!open && dialog.open) {
-      dialog.close()
+    }
+    return () => {
+      if (dialog.open) {
+        try {
+          dialog.close()
+        } catch {
+          dialog.removeAttribute('open')
+        }
+      }
+      if (previous && document.contains(previous)) {
+        try {
+          previous.focus({ preventScroll: true })
+        } catch {
+          /* ignore focus restore failures on detached nodes */
+        }
+      }
     }
   }, [open])
 

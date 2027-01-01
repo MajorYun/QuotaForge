@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     extension_public_key: str = ""
     github_client_id: str = ""
     github_client_secret_ref: str = ""
+    # GitHub endpoints stay pinned to the official hosts in production.
+    github_api_base: str = "https://api.github.com"
+    github_oauth_base: str = "https://github.com"
+    github_web_base: str = "https://github.com"
+    github_oauth_scope: str = "read:user"
+    # Test-only: allow loopback HTTP stubs / local file remotes for GitHub flows.
+    github_allow_local_stub: bool = False
 
     max_parallel: int = 2
     require_merge_approval: bool = True

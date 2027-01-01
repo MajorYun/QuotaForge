@@ -1346,6 +1346,7 @@ export interface Connector {
   status: string
   authorized: boolean
   oauth_available?: boolean
+  oauth_scope?: string
   needs_base_url: boolean
   base_url: string
   has_secret: boolean
@@ -1369,6 +1370,71 @@ export interface ConnectorTestResult {
   status: string
   message: string
   checked_at: string | null
+}
+
+export interface GitHubOrganization {
+  login: string
+  id: number | null
+}
+
+export interface GitHubAccount {
+  connected: boolean
+  login: string
+  id: number | null
+  name: string
+  avatarUrl: string
+  scopes: string[]
+  scopeSource: string
+  organizations: GitHubOrganization[]
+  organizationsPartial: boolean
+  organizationsError: { code: string; message: string } | null
+  observedAt: string
+  verification?: { verifiedOn: string; docs: string[]; notes: string }
+  note: string
+}
+
+export interface GitHubRepositoryItem {
+  repositoryId: number
+  fullName: string
+  visibility: string
+  defaultBranch: string
+  canRead: boolean
+  archived: boolean
+  owner: string
+}
+
+export interface GitHubRepositoryError {
+  code: string
+  message: string
+  retryAfter?: number
+}
+
+export interface GitHubRepositoriesResponse {
+  items: GitHubRepositoryItem[]
+  nextCursor: string | null
+  partial: boolean
+  error: GitHubRepositoryError | null
+  observedAt: string
+  query: { q: string; owner: string }
+  searchScope: string
+  note: string
+  verification?: { verifiedOn: string }
+}
+
+export interface GitHubImportResponse {
+  project: Project
+  import: {
+    repositoryId: number
+    fullName: string
+    ref: string
+    requestedRef: string | null
+    headSha: string
+    path: string
+    projectId: number
+    webUrl: string
+    importedAt: string
+  }
+  idempotent: boolean
 }
 
 export interface ExtensionCatalogItem {

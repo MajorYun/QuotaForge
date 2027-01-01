@@ -30,6 +30,7 @@ from ..config import get_settings
 from ..models import ConnectorRecord, SecurityAuditEvent
 from ..secrets_store import SecretStore, SecretStoreError, redact
 from ..utils import iso, utcnow
+from . import github_import
 
 # ---------------------------------------------------------------------------
 # Catalog (real definitions; ``tools`` are declared capabilities, not fake results)
@@ -196,35 +197,36 @@ def github_oauth_start(client_id: str = "", client_secret: str = "") -> dict[str
     _pending_github.clear()
     _pending_github[state] = (time.monotonic() + 600, verifier)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    scope = (get_settings().github_oauth_scope or "read:user").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_:, ]{1,160}", scope):
+        raise HTTPException(500, "GitHub OAuth scope 配置不合法")
     query = urlencode({"client_id": configured_id, "redirect_uri": github_redirect(),
                        "state": state, "code_challenge": challenge, "code_challenge_method": "S256",
-                       "scope": "read:user"})
-    return {"url": "https://github.com/login/oauth/authorize?" + query}
+                       "scope": scope})
+    try:
+        base = github_import.oauth_base()
+    except github_import.GitHubError as exc:
+        raise HTTPException(exc.status, detail=exc.as_dict()) from None
+    return {"url": f"{base}/login/oauth/authorize?" + query, "scope": scope,
+            "redirect_uri": github_redirect(), "expires_in": 600}
 
 
-async def github_oauth_finish(db, state: str, code: str):
+async def github_oauth_finish(db, state: str, code: str, error: str = ""):
     pending = _pending_github.pop(state, None)
-    if not code or not pending or pending[0] <= time.monotonic():
-        raise HTTPException(400, "授权已过期、取消或状态不匹配")
+    if not pending or pending[0] <= time.monotonic():
+        raise HTTPException(400, {"code": "github_oauth_state_invalid", "message": "授权已过期或状态不匹配"})
+    if error or not code:
+        raise HTTPException(400, {"code": "github_oauth_cancelled", "message": "授权已取消或被拒绝"})
     client_id, ref = github_app()
     secret = SecretStore().get_secret(ref)
     if not secret:
-        raise HTTPException(409, "本机 GitHub 应用凭据不可用")
+        raise HTTPException(409, {"code": "github_app_missing", "message": "本机 GitHub 应用凭据不可用"})
     try:
-        async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
-            response = await client.post("https://github.com/login/oauth/access_token",
-                                         headers={"Accept": "application/json"},
-                                         data={"client_id": client_id, "client_secret": secret,
-                                               "code": code, "code_verifier": pending[1],
-                                               "redirect_uri": github_redirect()})
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError):
-        raise HTTPException(502, "GitHub 授权交换失败") from None
-    token = data.get("access_token") if isinstance(data, dict) else None
-    if not token or not isinstance(token, str):
-        raise HTTPException(400, "GitHub 未批准授权")
+        token = await github_import.oauth_exchange(code, pending[1], github_redirect(), client_id, secret)
+    except github_import.GitHubError as exc:
+        raise HTTPException(exc.status, detail=exc.as_dict()) from None
     await authorize(db, "github", token, None)
+    return True
 
 
 def connector_spec(kind: str) -> dict[str, Any]:
@@ -279,6 +281,7 @@ def _view(kind: str, row: ConnectorRecord | None) -> dict[str, Any]:
         "status": status,
         "authorized": bool(row is not None and row.credential_ref),
         "oauth_available": kind == "github" and all(github_app()),
+        "oauth_scope": (get_settings().github_oauth_scope or "read:user") if kind == "github" else "",
         "needs_base_url": bool(spec["needs_base_url"]),
         "base_url": str((row.config or {}).get("base_url", "")) if row is not None else "",
         "has_secret": bool(row is not None and row.credential_ref),
@@ -339,6 +342,8 @@ async def authorize(db: AsyncSession, kind: str, token: str | None, base_url: st
         raise HTTPException(status_code=400, detail=f"请填写 {spec['token_label']}")
     row.status = "authorized"
     row.last_error = ""
+    if kind == "github":
+        github_import.clear_caches()
     _audit(db, kind, "connector.authorize", f"保存 {spec['label']} 授权凭据（值不回显、已脱敏）")
     await db.commit()
     await db.refresh(row)
@@ -348,6 +353,7 @@ async def authorize(db: AsyncSession, kind: str, token: str | None, base_url: st
 async def revoke(db: AsyncSession, kind: str) -> dict[str, Any]:
     if kind == "github":
         _pending_github.clear()
+        github_import.clear_caches()
     spec = connector_spec(kind)
     if spec["auth_mode"] == "local":
         raise HTTPException(status_code=400, detail="本地运行时类连接器无需撤销授权")
@@ -379,8 +385,12 @@ async def _probe(kind: str, row: ConnectorRecord | None) -> tuple[bool, str]:
         if kind == "github":
             if not token:
                 return False, "尚未配置 GitHub Token"
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get("https://api.github.com/user", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+            try:
+                base = github_import.api_base()
+            except github_import.GitHubError as exc:
+                return False, exc.message
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+                r = await client.get(f"{base}/user", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
             if r.status_code == 200:
                 login = r.json().get("login", "")
                 return True, f"GitHub API 认证成功（用户：{login or '未知'}）"
