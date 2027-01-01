@@ -304,6 +304,13 @@ class CodexAdapter(ProviderAdapter):
                 return False
         return False
 
+    @staticmethod
+    def _effective_effort(req: TaskRequest) -> str:
+        if isinstance(req.extra, dict) and "effective_effort" in req.extra:
+            value = req.extra.get("effective_effort")
+            return str(value).strip().lower() if value else ""
+        return str(req.reasoning_level or "").strip().lower()
+
     def start_task(self, request: TaskRequest) -> AsyncIterator[ProviderEvent]:
         return self._run(request, resume=False)
 
@@ -365,7 +372,7 @@ class CodexAdapter(ProviderAdapter):
 
     async def _run_appserver(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
         cwd = req.worktree_path or req.project_path or str(Path.home())
-        timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
+        timeout = float(req.extra.get("timeout_seconds") or self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
         model = req.model_key or str(self.config.get("default_model") or "")
         sandbox = str(self.config.get("sandbox_mode") or "workspace-write")
         roots = req.context.get("_delegated_cli_roots")
@@ -435,9 +442,15 @@ class CodexAdapter(ProviderAdapter):
             }
             if model:
                 turn_params["model"] = model
-            if req.reasoning_level:
-                turn_params["effort"] = req.reasoning_level
+            effective_effort = self._effective_effort(req)
+            if effective_effort:
+                turn_params["effort"] = effective_effort
             started_turn = await stream.request("turn/start", turn_params, timeout=40) or {}
+            yield ProviderEvent("params", message="Codex 推理参数", data={
+                "effort": turn_params.get("effort") or None,
+                "sent": bool(turn_params.get("effort")),
+                "confirmed": None,
+            })
             turn_id = str((started_turn.get("turn") or {}).get("id") or "")
             stream.turn_id = turn_id
             # stream events until turn/completed or timeout
@@ -580,24 +593,35 @@ class CodexAdapter(ProviderAdapter):
             sandbox = "read-only"
         elif sandbox not in ALLOWED_SANDBOX_MODES:
             sandbox = "workspace-write"
-        effort = req.reasoning_level if req.reasoning_level in ALLOWED_REASONING else "medium"
+        effective = self._effective_effort(req)
+        if "effective_effort" in (req.extra or {}):
+            # Unknown/unsupported levels are not sent as a fabricated value.
+            effort_args = ["-c", f"model_reasoning_effort={effective}"] if effective in ALLOWED_REASONING else []
+        else:
+            effort = req.reasoning_level if req.reasoning_level in ALLOWED_REASONING else "medium"
+            effort_args = ["-c", f"model_reasoning_effort={effort}"]
         cwd = req.worktree_path or req.project_path
         prompt = req.full_prompt()
         base = [binary, "exec"]
         if resume and req.session_id:
             base += ["resume", "--json", "--sandbox", sandbox, "-C", cwd, "-m", model,
-                     "-c", f"model_reasoning_effort={effort}", req.session_id, prompt]
+                     *effort_args, req.session_id, prompt]
         else:
             base += ["--json", "--sandbox", sandbox, "-C", cwd, "-m", model,
-                     "-c", f"model_reasoning_effort={effort}", prompt]
+                     *effort_args, prompt]
         return base
 
     async def _run_exec(self, req: TaskRequest, resume: bool) -> AsyncIterator[ProviderEvent]:
         cwd = req.worktree_path or req.project_path or str(Path.home())
         argv = self._build_argv(req, resume)
-        timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
+        timeout = float(req.extra.get("timeout_seconds") or self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
         provisional_sid = req.session_id or f"codex-{req.run_id}"
         yield ProviderEvent("session", message="Codex CLI 会话启动", data={"session_id": provisional_sid})
+        sent_effort = None
+        if "model_reasoning_effort=" in " ".join(argv):
+            sent_effort = self._effective_effort(req) or None
+        yield ProviderEvent("params", message="Codex CLI 推理参数",
+                            data={"effort": sent_effort, "sent": bool(sent_effort), "confirmed": None})
         try:
             proc = await spawn_cli(argv, cwd=cwd, env=self._env())
         except (FileNotFoundError, OSError) as exc:

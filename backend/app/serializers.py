@@ -176,6 +176,7 @@ def task_to_dict(t: Any, role: Any = None, project: Any = None, account: Any = N
         "audit_report": t.audit_report or {},
         "feedback": t.feedback or [],
         "diff_stat": t.diff_stat or {},
+        "execution_plan": t.execution_plan or {},
         "revision": getattr(t, "revision", 1) or 1,
         "approved_at": iso(t.approved_at),
         "merged_at": iso(t.merged_at),

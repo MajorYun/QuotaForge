@@ -104,6 +104,29 @@ async def _outstanding(db: AsyncSession, policy: BudgetPolicy) -> float:
     return float(await db.scalar(stmt) or 0.0)
 
 
+async def applicable_policies(db: AsyncSession, context: dict) -> list[BudgetPolicy]:
+    """Latest policy revision per bucket that applies to the given context."""
+    return _apply_context(await _latest_policies(db), context)
+
+
+async def check_caps(db: AsyncSession, context: dict, *, now: datetime | None = None) -> None:
+    """Fail-closed dispatch preflight: zero cap, frozen bucket or exhausted budget."""
+    now = now or datetime.utcnow()
+    for policy in _apply_context(await _latest_policies(db), context):
+        if policy.frozen:
+            raise BudgetError("budget_frozen", f"预算桶已冻结（{policy.scope}），需人工对账")
+        if policy.cap is None:
+            continue
+        if policy.cap == 0:
+            raise BudgetError("budget_zero_cap", f"预算上限为 0（{policy.scope}），已硬性停止")
+        settled = await _settled(db, policy, now)
+        outstanding = await _outstanding(db, policy)
+        if settled + outstanding >= policy.cap - 1e-9:
+            raise BudgetError(
+                "budget_exceeded",
+                f"预算已用尽：{policy.scope} 已用 {settled:g}，未结 {outstanding:g}，上限 {policy.cap:g}")
+
+
 async def reserve(db: AsyncSession, *, call_id: str, upper_bound: float, unit: str = "credits",
                   currency: str | None = None, context: dict | None = None,
                   now: datetime | None = None, expires_at: datetime | None = None) -> dict:
@@ -119,7 +142,7 @@ async def reserve(db: AsyncSession, *, call_id: str, upper_bound: float, unit: s
             result = {"call_id": call_id, "duplicate": True, "state": existing[0].state, "reservations": [
                 {"policyId": r.policy_id, "scope": r.scope, "amount": r.amount,
                  "consumed": r.consumed, "state": r.state} for r in existing]}
-            await db.rollback()
+            await db.commit()
             return result
         policies = _apply_context(await _latest_policies(db), context)
         # Cross-currency money policies cannot be auto-paid without a reliable rate.
@@ -181,7 +204,7 @@ async def settle(db: AsyncSession, call_id: str, actual: float, *, final: bool =
     rows = list(await db.scalars(select(Reservation).where(
         Reservation.call_id == call_id, Reservation.state.in_(("reserved", "dispatched", "partial", "reconciling")))))
     if not rows:
-        await db.rollback()
+        await db.commit()
         return {"call_id": call_id, "updated": 0, "overage": False}
     overage = False
     for row in rows:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from datetime import datetime
@@ -24,11 +25,15 @@ from ..models import (
     Account,
     Approval,
     Artifact,
+    Evidence,
     ModelRecord,
     Plan,
     Project,
     Provider,
+    Reservation,
     Role,
+    RunSnapshot,
+    SessionBinding,
     Task,
     TaskEvent,
     TaskRun,
@@ -45,6 +50,8 @@ from ..serializers import (
     task_to_dict,
     usage_to_dict,
 )
+from . import budget as budget_service
+from . import context_pack, effort, review, sessions, tools as tools_service, watchdog
 from . import mcp_service, quota_model, quota_service, runtime
 from .usage_calc import aggregate_usage, compute_account_quota
 from .worktree import (
@@ -522,6 +529,268 @@ class Engine:
                 await db.commit()
         return started
 
+    # ------------------------------------------------------------------
+    # P1 harness: classification, execution plan, guard, budget helpers
+    # ------------------------------------------------------------------
+    def _classify_task(self, task: Task, role: Role) -> dict:
+        plan = dict(task.execution_plan or {})
+        task_type = str(plan.get("taskType") or "")
+        risk = str(plan.get("risk") or "")
+        if not task_type:
+            tools = list(role.allowed_tools or [])
+            code_paths = [p for p in [*(task.allowed_paths or []), *(task.deliverables or [])]
+                          if re.search(r"\.(py|ts|tsx|js|jsx|rs|go|java|css|html|json)$", str(p))]
+            text = f"{task.title} {task.description} {task.goal}"
+            governance = re.search(r"(计费|授权|预算|安全|密钥|凭据|更新|扩展|策略|签名|ceo|sign|policy|budget|auth)", text, re.I)
+            if governance or any(str(p).startswith(("backend/app/ceo", "scripts/ceo-sign")) for p in code_paths):
+                task_type, risk = "governance", "high"
+            elif re.search(r"(文案|文档|说明|README|changelog|changelog)", text, re.I) and not code_paths:
+                task_type = "docs_style"
+            elif re.search(r"(分析|调研|评估|方案)", text) and not code_paths:
+                task_type = "analysis"
+            elif code_paths or any(t in tools for t in ("write_files", "run_tests")):
+                task_type, risk = "development", risk or "medium"
+            else:
+                task_type = "writing"
+        return {"task_type": task_type or "writing", "risk": risk or "medium"}
+
+    def _resolved_params(self, task: Task, role: Role, model: ModelRecord, provider: Provider) -> dict:
+        try:
+            platform_timeout = float(provider.config.get("timeout_seconds") or self.settings.provider_timeout_seconds)
+        except (TypeError, ValueError):
+            platform_timeout = float(self.settings.provider_timeout_seconds or 1800)
+        return effort.resolve_params(task, role, model, provider, platform_timeout_seconds=platform_timeout)
+
+    async def _context_pack_for(self, task: Task, role: Role, wt_path: str, base_commit: str) -> dict | None:
+        try:
+            root = Path(wt_path).resolve()
+            if not root.is_dir():
+                return None
+            candidates: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            specs = [*(task.deliverables or []), *(task.allowed_paths or [])]
+            for spec in specs:
+                if len(candidates) >= 20:
+                    break
+                raw = str(spec).strip().replace("\\", "/")
+                if not raw or any(ch in raw for ch in "*?[]"):
+                    continue
+                target = (root / raw).resolve()
+                if not target.is_relative_to(root):
+                    continue
+                if target.is_file():
+                    files = [target]
+                elif target.is_dir():
+                    files = sorted(target.rglob("*"))[:20]
+                else:
+                    continue
+                for path in files:
+                    if len(candidates) >= 20 or not path.is_file() or path.is_symlink():
+                        continue
+                    try:
+                        rel = path.relative_to(root).as_posix()
+                        if rel in seen or path.stat().st_size > 64000:
+                            continue
+                        content = path.read_text("utf8", errors="replace")
+                    except OSError:
+                        continue
+                    seen.add(rel)
+                    candidates.append((rel, content))
+            if not candidates:
+                return None
+            pack = context_pack.build(task=task, role=role, commit=base_commit, files=candidates,
+                                      purpose="execute")
+            return pack if pack.get("snippets") else None
+        except Exception:  # context selection must never break scheduling
+            logger.exception("context pack build failed for task %s", task.id)
+            return None
+
+    def _budget_estimates(self, task: Task, provider: Provider) -> dict[str, float]:
+        plan = dict(task.execution_plan or {})
+        raw = plan.get("callUpperBound")
+        if not isinstance(raw, dict):
+            raw = (provider.config or {}).get("call_upper_bound")
+        estimates: dict[str, float] = {}
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            estimates["credits"] = float(raw)
+        elif isinstance(raw, dict):
+            for unit, value in raw.items():
+                if unit in ("credits", "tokens", "usd") and isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 10_000_000:
+                    estimates[unit] = float(value)
+        return estimates
+
+    async def _reserve_budget(self, db: AsyncSession, task: Task, role: Role, account: Account,
+                              model: ModelRecord, provider: Provider, run: TaskRun, acc: dict) -> tuple[str, str] | None:
+        context = {"task": task.id, "account": account.id, "project": task.project_id,
+                   "role": role.id, "model": model.id, "global": ""}
+        acc["budgetContext"] = context
+        try:
+            await budget_service.check_caps(db, context)
+        except budget_service.BudgetError as exc:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            return exc.code, exc.message
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+        estimates = self._budget_estimates(task, provider)
+        acc["budgetUnits"] = list(estimates)
+        acc["budgetActual"] = {}
+        for unit, upper in estimates.items():
+            call_id = f"run-{run.id}:{unit}"
+            try:
+                await budget_service.reserve(db, call_id=call_id, upper_bound=upper, unit=unit, context=context)
+                await budget_service.mark_dispatched(db, call_id)
+            except budget_service.BudgetError as exc:
+                for done_unit in estimates:
+                    if done_unit == unit:
+                        break
+                    try:
+                        await budget_service.release(db, f"run-{run.id}:{done_unit}", "preempted")
+                    except Exception:
+                        pass
+                return exc.code, exc.message
+        return None
+
+    async def _settle_budget(self, db: AsyncSession, run_id: int, acc: dict, objs: tuple = ()) -> None:
+        try:
+            await db.commit()
+        except Exception:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+        actual = acc.get("budgetActual") or {}
+        for unit in acc.get("budgetUnits") or []:
+            try:
+                result = await budget_service.settle(db, f"run-{run_id}:{unit}", float(actual.get(unit, 0.0)), final=True)
+                if result.get("overage"):
+                    self.bus.publish("usage", {"budget_overage": True, "run_id": run_id, "unit": unit})
+            except Exception:
+                logger.exception("budget settle failed for run %s", run_id)
+        for obj in objs:
+            if obj is None:
+                continue
+            try:
+                await db.refresh(obj)
+            except Exception:
+                logger.debug("refresh after budget settle failed for %r", type(obj).__name__)
+        provider_params = acc.get("provider_params")
+        if provider_params:
+            try:
+                snap = await db.scalar(select(RunSnapshot).where(RunSnapshot.run_id == run_id))
+                if snap is not None:
+                    params = dict(snap.params or {})
+                    effort_view = dict(params.get("effort") or {})
+                    confirmed = provider_params.get("effort") if provider_params.get("confirmed") is not None else None
+                    if confirmed is not None:
+                        effort_view["confirmed"] = confirmed
+                    params["effort"] = effort_view
+                    params["reported"] = provider_params
+                    snap.params = params
+                    await db.commit()
+            except Exception:
+                logger.exception("snapshot params update failed for run %s", run_id)
+
+    def _guard_observe(self, acc: dict, ev: Any, wt_path: str) -> dict | None:
+        guard: watchdog.Watchdog | None = acc.get("guard")
+        if guard is None:
+            return None
+        etype = str(getattr(ev, "type", "") or "")
+        data = dict(getattr(ev, "data", None) or {})
+        if etype in ("thinking", "log", "message", "params", "quota_cost", "usage", "session", "error"):
+            guard.touch_activity(kind="turn" if etype == "thinking" else "heartbeat")
+        if etype == "tool":
+            tool = str(data.get("tool") or "tool")
+            payload = data.get("input", data.get("path", ""))
+            result = data.get("content", data.get("result", ""))
+            args_digest = hashlib.sha256(repr(payload).encode()).hexdigest()[:16]
+            result_digest = hashlib.sha256(repr(result).encode()).hexdigest()[:16]
+            guard.record_tool(tool, args_digest, result_digest)
+            path = data.get("path")
+            if not path and isinstance(data.get("input"), dict):
+                path = data["input"].get("path")
+            if path and tool in ("read_file", "read_files", "Read", "Glob", "Grep", "search", "list_dir"):
+                guard.record_progress("locate", str(path))
+            acc["lastStep"] = {"type": "tool", "tool": tool, "path": path or ""}
+        elif etype == "file_changed":
+            rel = str(data.get("path") or "")
+            if rel:
+                content = None
+                try:
+                    root = Path(wt_path).resolve()
+                    target = (root / rel).resolve()
+                    if target.is_relative_to(root) and target.is_file() and target.stat().st_size <= 1_000_000:
+                        content = target.read_text("utf8", errors="strict")
+                except (OSError, UnicodeDecodeError):
+                    content = None
+                if content is not None and guard.record_artifact(rel, content):
+                    guard.record_progress("patch", rel)
+                    acc["lastStep"] = {"type": "artifact", "path": rel}
+                else:
+                    acc["lastStep"] = {"type": "file_changed_rejected", "path": rel}
+        elif etype == "test_result":
+            if data.get("passed") is True:
+                ident = hashlib.sha256(repr(data.get("commands", data.get("passed"))).encode()).hexdigest()[:16]
+                guard.record_progress("test_pass", ident)
+                acc["lastStep"] = {"type": "test_pass"}
+        elif etype == "result":
+            text = str(data.get("text") or getattr(ev, "message", "") or "")
+            if text.strip():
+                guard.record_progress("report", hashlib.sha256(text.encode("utf8")).hexdigest()[:16])
+                acc["lastStep"] = {"type": "report"}
+        elif etype == "error":
+            code = str(data.get("code") or "")
+            if code in ("stream_disconnected", "connection_error"):
+                guard.on_stream_disconnected()
+            if code == "budget_exceeded":
+                guard.on_budget_blocked()
+        return guard.check()
+
+    async def _guard_stop(self, db: AsyncSession, task: Task, run: TaskRun, acc: dict,
+                          trigger: dict, adapter: Any) -> None:
+        code = str(trigger.get("code") or "NO_PROGRESS")
+        code_lower = {"NO_PROGRESS": "no_progress", "NO_ARTIFACT": "no_artifact", "DEADLINE": "deadline",
+                      "TOOL_LOOP": "tool_loop", "BUDGET_BLOCKED": "budget_blocked"}.get(code, code.lower())
+        pending_rows = list(await db.scalars(select(Reservation).where(
+            Reservation.call_id.like(f"run-{run.id}:%"), Reservation.state.in_(budget_service.ACTIVE_STATES))))
+        pending = [{"callId": r.call_id, "scope": r.scope, "amount": r.amount, "consumed": r.consumed,
+                    "state": r.state} for r in pending_rows]
+        payload = {
+            "trigger": trigger, "lastStep": acc.get("lastStep") or {}, "reportedUsage": dict(run.usage or {}),
+            "pendingReservations": pending, "reason": trigger.get("reason"),
+            "suggestion": trigger.get("suggestion"),
+        }
+        try:
+            session_id = run.session_id or task.session_id
+            if session_id:
+                await adapter.cancel_task(session_id)
+        except Exception:
+            pass
+        run.status = "failed"
+        run.error_code = code_lower
+        run.error = redact(str(trigger.get("message") or code))
+        run.finished_at = utcnow()
+        task.test_report = {**(task.test_report or {}), "guard": payload}
+        await self._emit(db, task, run.id, "guard",
+                         f"执行守卫触发（{code}）：{trigger.get('message')}；"
+                         f"耗时 {trigger.get('elapsedSeconds')}s，最后有效进展 {trigger.get('lastProgressAgoSeconds')}s 前；"
+                         f"建议：{trigger.get('suggestion')}", payload, level="warning")
+        db.add(Evidence(task_id=task.id, run_id=run.id, kind="guard", path="", sha256="", size=0,
+                        command="", exit_code=None,
+                        summary=f"{code}: {trigger.get('reason') or ''}"[:400], source="watchdog",
+                        payload=payload))
+        task.finished_at = utcnow()
+        await self._set_status(db, task, "failed",
+                               f"执行守卫触发（{code}）：{trigger.get('message')}；"
+                               f"最后有效步骤 {acc.get('lastStep') or '无'}；已报量 {dict(run.usage or {})}；"
+                               f"未决预占 {len(pending)} 条；建议：{trigger.get('suggestion')}",
+                               error_code=code_lower)
+        await db.flush()
+
     async def _precheck_fail(self, db: AsyncSession, task: Task, code: str, detail: str) -> None:
         task.finished_at = utcnow()
         await self._set_status(db, task, "failed", detail, error_code=code)
@@ -689,12 +958,24 @@ class Engine:
         data = dict(ev.data or {})
         message = redact(ev.message or "")
         if etype == "session" and data.get("session_id"):
-            run.session_id = str(data["session_id"])
+            new_sid = str(data["session_id"])
+            old_sid = run.session_id
+            if old_sid and old_sid != new_sid:
+                try:
+                    from . import ledger
+                    await ledger.register_session_alias(db, old_sid, new_sid)
+                except Exception:
+                    logger.exception("session alias registration failed for run %s", run.id)
+            run.session_id = new_sid
             if run.phase == "execute":
                 task.session_id = run.session_id
             acc["session_id"] = run.session_id
+        elif etype == "params":
+            acc["provider_params"] = data
         elif etype == "usage":
-            await self._record_usage(db, task, run, data, role, account, model, provider)
+            acc["event_seq"] = int(acc.get("event_seq") or 0) + 1
+            data["_event_seq"] = acc["event_seq"]
+            await self._record_usage(db, task, run, data, role, account, model, provider, acc)
         elif etype == "result":
             text = data.get("text")
             if text:
@@ -714,7 +995,8 @@ class Engine:
         await db.commit()
 
     async def _record_usage(self, db: AsyncSession, task: Task, run: TaskRun, data: dict,
-                            role: Role, account: Account, model: ModelRecord, provider: Provider) -> None:
+                            role: Role, account: Account, model: ModelRecord, provider: Provider,
+                            acc: dict | None = None) -> None:
         try:
             rec = UsageRecord(
                 project_id=task.project_id,
@@ -747,8 +1029,79 @@ class Engine:
         agg["unit"] = rec.unit
         agg["is_estimated"] = bool(agg.get("is_estimated", False) or rec.is_estimated)
         run.usage = agg
+        try:
+            await self._record_ledger(db, task, run, data, role, account, model, provider, data, acc)
+        except Exception:
+            logger.exception("usage ledger append failed for task %s", task.id)
         self.bus.publish("usage", {"record": usage_to_dict(rec), "account_id": account.id,
                                    "project_id": task.project_id})
+
+    async def _record_ledger(self, db: AsyncSession, task: Task, run: TaskRun, data: dict,
+                             role: Role, account: Account, model: ModelRecord, provider: Provider,
+                             _data: dict, acc: dict | None = None) -> None:
+        """Append engine usage events to the append-only ledger (P0-07) and track budget actuals."""
+        from . import ledger
+
+        src = str(data.get("source") or "provider_reported")
+        ledger_source = "provider_reported" if src == "provider_reported" else (
+            "manual" if src == "manual" else "estimated")
+        confidence = "simulated" if src == "simulated" else (
+            "reported" if src == "provider_reported" else "estimated")
+        seq = data.get("_event_seq", 1)
+        key_base = f"run-{run.id}:ev-{seq}"
+        session_ref = str(data.get("session_id") or run.session_id or f"run-{run.id}")
+        common = {
+            "task_id": task.id, "run_id": run.id, "project_id": task.project_id, "role_id": role.id,
+            "provider_id": provider.id, "account_id": account.id, "model_id": model.id,
+            "attempt": run.attempt, "phase": run.phase, "session_ref": session_ref,
+            "call_id": f"run-{run.id}", "source": ledger_source, "confidence": confidence,
+            "observed_at": utcnow(),
+            "price_version": str((provider.config or {}).get("price_version") or "") or None,
+        }
+        actual: dict[str, float] = {"tokens": 0.0, "credits": 0.0, "usd": 0.0}
+        tin = int(data.get("tokens_in") or 0)
+        tout = int(data.get("tokens_out") or 0)
+        for metric, value, suffix in (("input_tokens", tin, "in"), ("output_tokens", tout, "out")):
+            if value <= 0:
+                continue
+            res = await ledger.record_observation(db, {
+                **common, "metric": metric, "unit": "tokens", "basis": "delta",
+                "value": float(value), "event_key": f"{key_base}:{suffix}",
+            })
+            actual["tokens"] += float(res.get("delta") or 0.0)
+        credits = data.get("credits")
+        credits_reported = data.get("credits_reported")
+        if isinstance(credits, (int, float)) and not isinstance(credits, bool):
+            if credits_reported is True or src != "provider_reported" or credits > 0:
+                res = await ledger.record_observation(db, {
+                    **common, "metric": "credits", "unit": "credits", "basis": "delta",
+                    "value": float(credits), "event_key": f"{key_base}:credits",
+                })
+                actual["credits"] += float(res.get("delta") or 0.0)
+        cost = data.get("cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            res = await ledger.record_observation(db, {
+                **common, "metric": "cost_usd", "unit": "usd", "currency": "USD", "basis": "delta",
+                "value": float(cost), "event_key": f"{key_base}:usd",
+            })
+            actual["usd"] += float(res.get("delta") or 0.0)
+        thread_total = data.get("thread_total")
+        if isinstance(thread_total, (int, float)) and not isinstance(thread_total, bool) and thread_total >= 0:
+            await ledger.record_observation(db, {
+                **common, "metric": "tokens", "unit": "tokens", "basis": "thread_total",
+                "value": float(thread_total), "event_key": f"{key_base}:thread",
+            })
+        cache_read = data.get("cache_read_input_tokens")
+        if isinstance(cache_read, (int, float)) and cache_read > 0:
+            await ledger.record_observation(db, {
+                **common, "metric": "cache_read_tokens", "unit": "tokens", "basis": "delta",
+                "value": float(cache_read), "event_key": f"{key_base}:cache_read",
+            })
+        if acc is not None:
+            bucket = acc.setdefault("budgetActual", {})
+            for unit, value in actual.items():
+                if value:
+                    bucket[unit] = float(bucket.get(unit) or 0.0) + value
 
     async def _execute(self, task_id: int) -> None:
         async with self.sf() as db:
@@ -779,6 +1132,12 @@ class Engine:
                 return
             if find_violations(task.deliverables or [], task.allowed_paths or []):
                 await self._precheck_fail(db, task, "permission_denied", "交付物超出任务允许路径")
+                return
+            classification = self._classify_task(task, role)
+            params = self._resolved_params(task, role, model, provider)
+            if params["effort"].get("blocked"):
+                await self._precheck_fail(db, task, "capability_mismatch",
+                                          "模型不支持任务所需的工具调用能力，已阻塞执行，请更换支持工具的模型")
                 return
             base_commit = task.base_commit or project.base_commit
             if not base_commit:
@@ -814,6 +1173,16 @@ class Engine:
             task.resume_requested = False
             if not use_resume:
                 task.session_id = None
+            binding = await sessions.resolve_binding(
+                db, project_id=project.id, task_id=task.id, chain_id=f"task:{task.id}", purpose="execute",
+                role=role, provider_id=provider.id, account_id=account.id, model_key=model.model_key,
+                base_commit=base_commit, candidate_session_id=resume_sid, run_id=None)
+            if use_resume and binding["decision"] == "isolate":
+                use_resume = False
+                resume_sid = None
+                task.session_id = None
+            elif use_resume and binding.get("sessionId"):
+                resume_sid = binding["sessionId"]
 
             run = TaskRun(
                 task_id=task.id, attempt=attempt, phase="execute", status="running",
@@ -840,9 +1209,14 @@ class Engine:
                 "dependency_summary": deps_summary,
                 "attempt": attempt,
                 "audit_round": int((task.audit_report or {}).get("round") or 0),
+                "execution_params": params,
             }
+            pack = await self._context_pack_for(task, role, wt_path, base_commit)
+            if pack:
+                context["context_pack"] = pack
             req = self._request_of(task, project, role, account, model, run.id, "execute", attempt,
                                    wt_path, base_commit, context, resume_sid)
+            effort.apply_to_request(req, params)
             adapter = build_adapter(provider, account)
             if provider.kind == "openai_compatible":
                 # Re-read the current grant before each round and each tool, including after streamed usage.
@@ -868,8 +1242,48 @@ class Engine:
                 async def dot_checkpoint(accepted=None):
                     return await checkpoint(self.sf, req.task_id, req.run_id, accepted)
                 adapter.dot_checkpoint = dot_checkpoint
-            acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None, "session_id": resume_sid}
+            manifest = tools_service.build_manifest(task)
+            snapshot = RunSnapshot(
+                run_id=run.id, task_id=task.id, phase="execute", provider_kind=provider.kind,
+                provider_id=provider.id, account_id=account.id, model_key=model.model_key,
+                role_id=role.id, tier=params["tier"]["tier"], params=params,
+                guard=params["guard"], manifest=manifest, call_id=f"run-{run.id}",
+                session_binding_id=binding.get("bindingId"),
+                plan_digest=hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest(),
+            )
+            db.add(snapshot)
+            if binding.get("bindingId"):
+                brow = await db.get(SessionBinding, binding["bindingId"])
+                if brow is not None:
+                    brow.run_id = run.id
+            await db.commit()
+            guard = watchdog.Watchdog(
+                params["tier"]["tier"], overrides=params["guard"]["limits"],
+                requested_effort=params["effort"].get("requested"),
+                effort_source=str(params["effort"].get("source") or "tier"))
+            guard.sent_params = {"effort": params["effort"].get("sent")}
+            acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None,
+                                   "session_id": resume_sid, "guard": guard, "plan": params,
+                                   "taskType": classification["task_type"], "risk": classification["risk"],
+                                   "budgetActual": {}, "budgetUnits": []}
             error_info: dict | None = None
+            task_id, run_id = task.id, run.id
+            budget_block = await self._reserve_budget(db, task, role, account, model, provider, run, acc)
+            if budget_block is not None:
+                await db.rollback()
+                async with self.sf() as fresh:
+                    fresh_task = await fresh.get(Task, task_id)
+                    fresh_run = await fresh.get(TaskRun, run_id)
+                    if fresh_run is not None:
+                        fresh_run.status = "failed"
+                        fresh_run.error_code = budget_block[0]
+                        fresh_run.error = budget_block[1]
+                        fresh_run.finished_at = utcnow()
+                    if fresh_task is not None:
+                        await self._block(fresh, fresh_task, budget_block[0], budget_block[1],
+                                          status="quota_exceeded")
+                return
+            guard_fired: dict | None = None
             try:
                 stream = None
                 if use_resume:
@@ -883,9 +1297,21 @@ class Engine:
                 if stream is None:
                     stream = (delegation.restricted(self,adapter,req,lease,acc)
                               if lease else adapter.start_task(req))
-                async for ev in stream:
-                    await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
-                if self._should_sync_quota(db, account, provider, acc):
+                try:
+                    async for ev in stream:
+                        await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
+                        trigger = self._guard_observe(acc, ev, wt_path)
+                        if trigger is not None:
+                            guard_fired = trigger
+                            break
+                finally:
+                    aclose = getattr(stream, "aclose", None)
+                    if aclose is not None:
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
+                if guard_fired is None and self._should_sync_quota(db, account, provider, acc):
                     await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)
                     await self._refresh_account(db, account)
             except CapabilityUnavailable:
@@ -896,6 +1322,11 @@ class Engine:
             except Exception as exc:  # noqa: BLE001
                 acc["error"] = {"code": "provider_error", "message": redact(f"执行异常: {exc}"), "retryable": True}
                 await self._emit(db, task, run.id, "error", redact(f"执行异常: {exc}"), {"code": "provider_error"}, level="error")
+            await self._settle_budget(db, run.id, acc, (task, run, role, account, model, provider, project))
+            if guard_fired is not None:
+                await self._guard_stop(db, task, run, acc, guard_fired, adapter)
+                await db.commit()
+                return
             if acc.get("error"):
                 error_info = acc["error"]
 
@@ -936,6 +1367,22 @@ class Engine:
                                  f"检测到越权修改并已回退：{', '.join(violations)}",
                                  {"paths": violations, "allowed_paths": task.allowed_paths}, level="warning")
                 changed = await git_ops.changed_files(wt_path, base_commit)
+
+            manifest = tools_service.build_manifest(task)
+            delivery = await tools_service.verify_delivery(wt_path, base_commit, manifest)
+            if not delivery.get("ok"):
+                detail = "；".join(f"{e['code']} {e['path']}".strip() for e in delivery.get("errors", [])[:4])
+                db.add(Evidence(task_id=task.id, run_id=run.id, kind="manifest", path="", sha256="", size=0,
+                                summary=f"交付清单校验未通过：{detail}"[:400], source="engine",
+                                payload={"errors": delivery.get("errors", []), "counts": delivery.get("counts", {})}))
+                await self._apply_error(db, task, run, {
+                    "code": "delivery_manifest_failed",
+                    "message": f"交付清单校验未通过：{detail}", "retryable": False}, feedback, acc)
+                await db.commit()
+                return
+            db.add(Evidence(task_id=task.id, run_id=run.id, kind="manifest", path="", sha256="", size=0,
+                            summary=f"交付清单通过：{delivery.get('counts')}", source="engine",
+                            payload={"counts": delivery.get("counts", {}), "manifest": manifest}))
 
             if reviewed_head:
                 _, diff, _ = await git_ops.run_git(["diff", "--no-ext-diff", "--no-textconv",
@@ -1026,7 +1473,16 @@ class Engine:
                 "changed": changed if reviewed_head else None,
                 "verification_kind": "python-project" if functional != "not_run" else "diff_check" if reviewed_head else "commands" if cmd_results else "existence",
                 "checked_at": iso(utcnow()),
+                "manifest": {"ok": True, "counts": delivery.get("counts", {})},
             }
+            for row in cmd_results:
+                exit_code = row.get("exit_code") if isinstance(row.get("exit_code"), int) else None
+                db.add(Evidence(
+                    task_id=task.id, run_id=run.id, kind="test", path="", sha256="", size=0,
+                    command=str(row.get("command") or "")[:500], exit_code=exit_code,
+                    summary=str(row.get("output") or "")[:400],
+                    source="engine", payload={"passed": row.get("passed"), "timed_out": row.get("timed_out")},
+                ))
             task.test_report = test_report
             run.tests = test_report
             run.status = "succeeded" if passed else "failed"
@@ -1079,6 +1535,11 @@ class Engine:
         )
         db.add(art)
         await db.flush()
+        db.add(Evidence(
+            task_id=task.id, run_id=run_id, kind="file", path=rel, sha256=digest, size=size,
+            summary=f"交付物 {rel}（v{int(prev or 0) + 1}）", source="engine",
+            payload={"artifactKind": artifact_kind(rel), "version": int(prev or 0) + 1},
+        ))
         self.bus.publish("artifact", {"artifact": artifact_to_dict(art)})
 
     async def _apply_error(self, db: AsyncSession, task: Task, run: TaskRun, error_info: dict,
@@ -1093,6 +1554,12 @@ class Engine:
         project = await db.get(Project, task.project_id)
         account = await db.get(Account, run.account_id) if run.account_id else None
 
+        if code in ("budget_zero_cap", "budget_frozen", "budget_exceeded", "currency_mismatch",
+                    "budget_currency_mismatch", "invalid_reservation", "invalid_actual"):
+            task.error_code = code
+            await self._set_status(db, task, "quota_exceeded", f"硬预算阻止执行（{code}）：{msg}",
+                                   error_code=code)
+            return
         if code == "quota_exceeded":
             task.error_code = "quota_exceeded"
             await self._set_status(db, task, "quota_exceeded", f"额度不足：{msg}；任务已暂停等待恢复，未完成任何提交",
@@ -1210,6 +1677,22 @@ class Engine:
         )
         db.add(run)
         await db.flush()
+        audit_purpose = "security" if security else "review"
+        binding = await sessions.resolve_binding(
+            db, project_id=project.id, task_id=task.id, chain_id=f"task:{task.id}", purpose=audit_purpose,
+            role=reviewer, provider_id=provider.id, account_id=account.id, model_key=model.model_key,
+            base_commit=base_commit, candidate_session_id=None, run_id=run.id)
+        params = self._resolved_params(task, reviewer, model, provider)
+        manifest = tools_service.build_manifest(task)
+        snapshot = RunSnapshot(
+            run_id=run.id, task_id=task.id, phase=audit_purpose, provider_kind=provider.kind,
+            provider_id=provider.id, account_id=account.id, model_key=model.model_key,
+            role_id=reviewer.id, tier=params["tier"]["tier"], params=params,
+            guard=params["guard"], manifest=manifest, call_id=f"run-{run.id}",
+            session_binding_id=binding.get("bindingId"),
+            plan_digest=hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest(),
+        )
+        db.add(snapshot)
         await self._set_status(db, task, "auditing",
                                f"待审计：{reviewer.name} / {model.model_key}（第 {audit_round} 轮）",
                                error_code=None)
@@ -1220,18 +1703,56 @@ class Engine:
             "test_report": compact_test_report(test_report),
             "audit_round": audit_round,
             "feedback": list(task.feedback or []),
+            "execution_params": params,
+            "priorReview": list((task.audit_report or {}).get("issues") or [])[:20],
         }
         req = self._request_of(task, project, reviewer, account, model, run.id, "audit", run.attempt,
                                wt_path, base_commit, context, None)
+        effort.apply_to_request(req, params)
         adapter = build_adapter(provider, account)
-        acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None}
+        guard = watchdog.Watchdog(
+            params["tier"]["tier"], overrides=params["guard"]["limits"],
+            requested_effort=params["effort"].get("requested"),
+            effort_source=str(params["effort"].get("source") or "tier"))
+        guard.sent_params = {"effort": params["effort"].get("sent")}
+        acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None, "session_id": None,
+                               "guard": guard, "plan": params, "budgetActual": {}, "budgetUnits": []}
+        task_id, run_id = task.id, run.id
+        budget_block = await self._reserve_budget(db, task, reviewer, account, model, provider, run, acc)
+        if budget_block is not None:
+            await db.rollback()
+            async with self.sf() as fresh:
+                fresh_task = await fresh.get(Task, task_id)
+                fresh_run = await fresh.get(TaskRun, run_id)
+                if fresh_run is not None:
+                    fresh_run.status = "failed"
+                    fresh_run.error_code = budget_block[0]
+                    fresh_run.error = budget_block[1]
+                    fresh_run.finished_at = utcnow()
+                if fresh_task is not None:
+                    await self._block(fresh, fresh_task, budget_block[0], budget_block[1], status="quota_exceeded")
+            return
+        lease = None
+        guard_fired: dict | None = None
         try:
             from . import delegation
-            lease = await delegation.check(db,self,task,project)
-            stream = delegation.restricted(self,adapter,req,lease,acc) if lease else adapter.start_task(req)
-            async for ev in stream:
-                await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
-            if self._should_sync_quota(db, account, provider, acc):
+            lease = await delegation.check(db, self, task, project)
+            stream = delegation.restricted(self, adapter, req, lease, acc) if lease else adapter.start_task(req)
+            try:
+                async for ev in stream:
+                    await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
+                    trigger = self._guard_observe(acc, ev, wt_path)
+                    if trigger is not None:
+                        guard_fired = trigger
+                        break
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+            if guard_fired is None and self._should_sync_quota(db, account, provider, acc):
                 await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)
                 await self._refresh_account(db, account)
         except CapabilityUnavailable:
@@ -1240,6 +1761,14 @@ class Engine:
             acc["error"] = {"code": exc.code, "message": redact(str(exc)), "retryable": exc.retryable}
         except Exception as exc:  # noqa: BLE001
             acc["error"] = {"code": "provider_error", "message": redact(str(exc)), "retryable": True}
+        await self._settle_budget(db, run.id, acc, (task, run, reviewer, account, model, provider, project, exec_run))
+        if guard_fired is not None:
+            await self._guard_stop(db, task, run, acc, guard_fired, adapter)
+            task.audit_report = {"round": audit_round, "verdict": "unavailable",
+                                 "summary": f"审计执行被守卫中止：{guard_fired.get('message')}",
+                                 "issues": [], "audited_at": iso(utcnow()), "error_code": "guard_triggered"}
+            await db.commit()
+            return
         error_info = acc.get("error")
 
         if error_info:
@@ -1258,12 +1787,14 @@ class Engine:
                 await self._set_status(db, task, "quota_exceeded",
                                        f"审计阶段额度不足：{msg}；等待恢复后继续", error_code="quota_exceeded")
                 self.bus.publish("account_update", {"account_id": account.id})
+                await db.commit()
             elif code == "auth_expired":
                 account.status = "auth_expired"
                 account.status_detail = f"审计调用授权过期：{msg}"
                 await self._set_status(db, task, "blocked",
                                        f"审计阶段授权过期：{msg}", error_code="auth_expired")
                 self.bus.publish("account_update", {"account_id": account.id})
+                await db.commit()
             else:
                 await self._emit(db, task, run.id, "audit_error", f"审计执行失败（{code}）：{msg}",
                                  {"code": code, "audit_round": audit_round}, level="warning")
@@ -1273,8 +1804,95 @@ class Engine:
             return
 
         text = str(acc.get("result_text") or "")
-        verdict = parse_audit_verdict(text, strict=gated)
         run.summary = clip(text, 4000)
+        try:
+            head_sha = await git_ops.rev_parse(wt_path, "HEAD")
+        except git_ops.GitError:
+            head_sha = base_commit
+        parsed, _ = review._parse(text) if text.strip() else (None, "")
+        expected_review_role = review.SECURITY_ROLE if security else review.CODE_ROLE
+        if review.is_new_format(parsed):
+            # Evidence-bound structured review (P1-04): invalid output or missing
+            # fields can never pass; reviewer independence is checked explicitly.
+            lead_reviewer_role_id = None
+            if not security:
+                from ..models import ReviewDecision
+                lead = await db.scalar(
+                    select(ReviewDecision).where(ReviewDecision.task_id == task.id,
+                                                ReviewDecision.reviewer_role == review.SECURITY_ROLE)
+                    .order_by(ReviewDecision.id.desc()).limit(1)
+                )
+                lead_reviewer_role_id = lead.reviewer_role_id if lead is not None else None
+            recorded = await review.record_decision(
+                db, task_id=task.id, run_id=run.id,
+                reviewer_name=reviewer.name, reviewer_role=expected_review_role,
+                reviewer_role_id=reviewer.id, executor_role_id=executor_role.id,
+                base_sha=base_commit, head_sha=head_sha, diff=diff, report=parsed, legacy=False,
+                lead_reviewer_role_id=lead_reviewer_role_id,
+                executor_name=executor_role.name,
+                session_id=run.session_id, executor_session_id=exec_run.session_id,
+            )
+            validation = recorded["validation"]
+            action = review.next_action(validation)
+            decision = str(validation.get("decision") or "invalid")
+            mapped_verdict = {"pass": "pass", "rework": "rework"}.get(action, "blocked")
+            errors = list(validation.get("errors") or [])
+            findings = list(validation.get("findings") or [])
+            summary = "审查通过" if action == "pass" else (
+                f"审查要求返工（{decision}）" if action == "rework" else
+                f"审查报告无效，拒绝通过（{','.join(errors[:4])}）" if action == "invalid" else "审查阻断（blocked）")
+            run.audit = {"verdict": mapped_verdict, "decision": decision, "summary": summary,
+                         "issues": findings, "errors": errors, "review_id": recorded["review"]["id"]}
+            run.status = "succeeded" if action == "pass" else "failed"
+            if action == "invalid":
+                run.error_code = "review_invalid"
+                run.error = "；".join(errors[:6])[:400]
+            elif action == "blocked":
+                run.error_code = "audit_blocked"
+                run.error = summary
+            elif action == "rework":
+                run.error_code = "audit_rework"
+                run.error = summary
+            run.finished_at = utcnow()
+            task.audit_report = {
+                "round": audit_round, "verdict": mapped_verdict, "summary": summary,
+                "issues": findings, "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
+                "model_key": model.model_key, "reviewer_role_id": reviewer.id,
+                "reviewer_name": reviewer.name, "decision": decision,
+                "errors": errors, "review_id": recorded["review"]["id"],
+                "base_sha": base_commit, "head_sha": head_sha,
+                "diff_digest": review.diff_digest(diff),
+            }
+            await self._emit(db, task, run.id, "audit",
+                             f"审查结论（{decision}）：{summary}",
+                             task.audit_report, level="info" if action == "pass" else "warning")
+            if action == "invalid":
+                task.finished_at = utcnow()
+                await self._set_status(db, task, "failed",
+                                       f"审查报告无效（{','.join(errors[:6]) or 'unparsable'}），已拒绝通过",
+                                       error_code="review_invalid")
+                await db.commit()
+                return
+            if security:
+                task.audit_report = dict(task.audit_report, security_pass=(action == "pass"))
+                await db.commit()
+                return
+            if action == "blocked":
+                task.finished_at = utcnow()
+                await self._set_status(db, task, "failed", f"审查阻断：{summary}", error_code="audit_blocked")
+                await db.commit()
+                return
+            if action == "rework":
+                await self._finish_rework(db, task, {"verdict": "rework", "summary": summary, "issues": findings})
+                await db.commit()
+                return
+            await self._set_status(db, task, "awaiting_approval", "审计通过，等待用户验收后合并", error_code=None)
+            await db.commit()
+            if not lease:
+                await self._maybe_auto_merge(db, task)
+            return
+
+        verdict = parse_audit_verdict(text, strict=gated)
         run.status = "succeeded" if verdict is not None else "failed"
         if verdict is None:
             run.error_code = "audit_unparsable"
@@ -1292,10 +1910,19 @@ class Engine:
             return
 
         run.audit = verdict
+        recorded = await review.record_decision(
+            db, task_id=task.id, run_id=run.id,
+            reviewer_name=reviewer.name, reviewer_role=expected_review_role,
+            reviewer_role_id=reviewer.id, executor_role_id=executor_role.id,
+            base_sha=base_commit, head_sha=head_sha, diff=diff, report=verdict, legacy=True,
+            executor_name=executor_role.name,
+            session_id=run.session_id, executor_session_id=exec_run.session_id,
+        )
         task.audit_report = {
             "round": audit_round, "verdict": verdict["verdict"], "summary": verdict["summary"],
             "issues": verdict["issues"], "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
             "model_key": model.model_key, "reviewer_role_id": reviewer.id, "reviewer_name": reviewer.name,
+            "legacy_format": True, "review_id": recorded["review"]["id"],
         }
         await self._emit(db, task, run.id, "audit",
                          f"审计结论：{'通过' if verdict['verdict'] == 'pass' else '需要返工'} — {verdict['summary']}",
@@ -1304,28 +1931,33 @@ class Engine:
         if security:
             # A pass is local to this execution; no completion/merge path here.
             task.audit_report = dict(task.audit_report, security_pass=verdict["verdict"] == "pass")
+            await db.commit()
             return
 
         if verdict["verdict"] == "rework":
-            if task.retry_count < task.max_retries:
-                task.retry_count += 1
-                task.feedback = [*list(task.feedback or []), *audit_feedback_items(verdict)][:12]
-                task.resume_requested = False
-                task.finished_at = None
-                await self._set_status(db, task, "rework",
-                                       f"审计要求返工（第 {task.retry_count}/{task.max_retries} 次重试）：{verdict['summary']}",
-                                       error_code="audit_rework")
-            else:
-                task.finished_at = utcnow()
-                await self._set_status(db, task, "failed",
-                                       f"审计未通过且重试次数已用尽（{task.retry_count}/{task.max_retries}）：{verdict['summary']}",
-                                       error_code="audit_rejected")
+            await self._finish_rework(db, task, verdict)
+            await db.commit()
             return
 
         await self._set_status(db, task, "awaiting_approval", "审计通过，等待用户验收后合并", error_code=None)
         await db.commit()
         if not lease:
             await self._maybe_auto_merge(db, task)
+
+    async def _finish_rework(self, db: AsyncSession, task: Task, verdict: dict) -> None:
+        if task.retry_count < task.max_retries:
+            task.retry_count += 1
+            task.feedback = [*list(task.feedback or []), *audit_feedback_items(verdict)][:12]
+            task.resume_requested = False
+            task.finished_at = None
+            await self._set_status(db, task, "rework",
+                                   f"审计要求返工（第 {task.retry_count}/{task.max_retries} 次重试）：{verdict['summary']}",
+                                   error_code="audit_rework")
+        else:
+            task.finished_at = utcnow()
+            await self._set_status(db, task, "failed",
+                                   f"审计未通过且重试次数已用尽（{task.retry_count}/{task.max_retries}）：{verdict['summary']}",
+                                   error_code="audit_rejected")
 
     async def _maybe_auto_merge(self, db: AsyncSession, task: Task) -> None:
         require = await self._setting(db, "require_merge_approval", self.settings.require_merge_approval)

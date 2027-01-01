@@ -164,6 +164,7 @@ class TaskCreate(BaseModel):
     budget_limit: Optional[float] = None
     max_retries: int = Field(default=1, ge=0, le=5)
     priority: int = 0
+    execution_plan: Optional[dict] = None
 
 
 class TaskUpdate(BaseModel):
@@ -179,6 +180,7 @@ class TaskUpdate(BaseModel):
     budget_limit: Optional[float] = None
     max_retries: Optional[int] = Field(default=None, ge=0, le=5)
     priority: Optional[int] = None
+    execution_plan: Optional[dict] = None
 
 
 class TaskReject(BaseModel):

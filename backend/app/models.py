@@ -202,6 +202,7 @@ class Task(TimestampMixin, Base):
     feedback: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     diff_stat: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    execution_plan: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     merged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -710,3 +711,126 @@ class ControlIntent(Base):
     error_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class RunSnapshot(Base):
+    """Immutable per-run execution snapshot: resolved params, guard limits, call binding."""
+
+    __tablename__ = "run_snapshots"
+    __table_args__ = (UniqueConstraint("run_id", name="uq_run_snapshot_run"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(20), default="execute", nullable=False)
+    provider_kind: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    account_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model_key: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    role_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tier: Mapped[str] = mapped_column(String(4), default="S", nullable=False)
+    params: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    guard: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    call_id: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    session_binding_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    plan_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class SessionBinding(Base):
+    """Isolation key for provider conversations (project/base/permission/model/purpose)."""
+
+    __tablename__ = "session_bindings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    task_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    chain_id: Mapped[str] = mapped_column(String(120), default="", nullable=False, index=True)
+    purpose: Mapped[str] = mapped_column(String(30), default="execute", nullable=False)
+    role_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    permission_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    provider_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    account_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model_key: Mapped[str] = mapped_column(String(160), default="", nullable=False)
+    worktree_base: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    provider_session_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="active", nullable=False, index=True)
+    decision: Mapped[str] = mapped_column(String(24), default="new", nullable=False)
+    reason: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class Evidence(Base):
+    """Auditable evidence row linked to a task/run (files, tests, review, guard)."""
+
+    __tablename__ = "evidence"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    review_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)  # file/test/review/guard/manifest/params
+    path: Mapped[str] = mapped_column(String(400), default="", nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    size: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    command: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source: Mapped[str] = mapped_column(String(30), default="engine", nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class ReviewDecision(Base):
+    """Independent review conclusion bound to base/head/diff digest."""
+
+    __tablename__ = "review_decisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reviewer_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    reviewer_role: Mapped[str] = mapped_column(String(30), nullable=False)  # security_review / code_review
+    reviewer_role_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    executor_role_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    base_sha: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    head_sha: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    diff_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    checks: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    findings: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    decision: Mapped[str] = mapped_column(String(24), nullable=False)  # pass / changes_requested / blocked / invalid
+    report: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    invalid_reason: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    legacy_format: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class SupplyReview(Base):
+    """Review cache row for installing/updating/enabling third-party content."""
+
+    __tablename__ = "supply_reviews"
+    __table_args__ = (UniqueConstraint("item_key", name="uq_supply_review_item"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    source: Mapped[str] = mapped_column(String(400), default="", nullable=False)
+    version: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    commit: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    artifact_digest: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    state: Mapped[str] = mapped_column(String(20), default="discovered", nullable=False, index=True)
+    cache_key: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    policy_version: Mapped[str] = mapped_column(String(30), default="v1", nullable=False)
+    checks: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    findings: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    permissions: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    data_scope: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    approved_by: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_reason: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)

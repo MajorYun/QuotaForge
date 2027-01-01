@@ -73,8 +73,73 @@ def _validate_commands(commands: list[str]) -> list[str]:
     return out
 
 
+def _normalize_execution_plan(raw) -> dict:
+    """Validate explicit per-task execution overrides (tier/effort/timeout/etc.)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="execution_plan 必须是对象")
+    allowed = {"tier", "effort", "timeoutSeconds", "extensionSeconds", "taskType", "risk", "callUpperBound"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"execution_plan 包含未知字段：{', '.join(sorted(unknown))}")
+    out: dict = {}
+    for key, value in raw.items():
+        if value is None:
+            out[key] = None
+    if "tier" in raw and raw["tier"] is not None:
+        tier = str(raw["tier"]).upper()
+        if tier not in ("S", "M", "L"):
+            raise HTTPException(status_code=400, detail="execution_plan.tier 仅支持 S/M/L")
+        out["tier"] = tier
+    if "effort" in raw and raw["effort"] is not None:
+        from ..services.effort import normalize_effort
+
+        effort_value = normalize_effort(raw["effort"])
+        if effort_value is None:
+            raise HTTPException(status_code=400, detail="execution_plan.effort 仅支持 minimal/low/medium/high/xhigh/max")
+        out["effort"] = effort_value
+    for key in ("timeoutSeconds", "extensionSeconds"):
+        if key in raw and raw[key] is not None:
+            value = raw[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not (0 < value <= 3600):
+                raise HTTPException(status_code=400, detail=f"execution_plan.{key} 必须是 1..3600 的整数秒")
+            out[key] = value
+    if "taskType" in raw and raw["taskType"] is not None:
+        task_type = str(raw["taskType"])
+        if task_type not in ("writing", "docs_style", "analysis", "development", "governance"):
+            raise HTTPException(status_code=400, detail="execution_plan.taskType 非法")
+        out["taskType"] = task_type
+    if "risk" in raw and raw["risk"] is not None:
+        risk = str(raw["risk"]).lower()
+        if risk not in ("low", "medium", "high", "critical"):
+            raise HTTPException(status_code=400, detail="execution_plan.risk 非法")
+        out["risk"] = risk
+    if "callUpperBound" in raw and raw["callUpperBound"] is not None:
+        bound = raw["callUpperBound"]
+        if isinstance(bound, bool):
+            raise HTTPException(status_code=400, detail="execution_plan.callUpperBound 非法")
+        if isinstance(bound, (int, float)):
+            if not (0 < bound <= 10_000_000):
+                raise HTTPException(status_code=400, detail="execution_plan.callUpperBound 超出范围")
+            out["callUpperBound"] = {"credits": float(bound)}
+        elif isinstance(bound, dict):
+            clean: dict[str, float] = {}
+            for unit, value in bound.items():
+                if (unit not in ("credits", "tokens", "usd") or isinstance(value, bool)
+                        or not isinstance(value, (int, float)) or not (0 < value <= 10_000_000)):
+                    raise HTTPException(status_code=400, detail="execution_plan.callUpperBound 仅支持 credits/tokens/usd 正数")
+                clean[unit] = float(value)
+            out["callUpperBound"] = clean
+        else:
+            raise HTTPException(status_code=400, detail="execution_plan.callUpperBound 必须是数字或按单位的上限对象")
+    return out
+
+
 def _normalize_task_fields(payload: dict) -> dict:
     fields = dict(payload)
+    if "execution_plan" in fields:
+        fields["execution_plan"] = _normalize_execution_plan(fields["execution_plan"])
     if "allowed_paths" in fields and fields["allowed_paths"] is not None:
         try:
             fields["allowed_paths"] = normalize_allowed(fields["allowed_paths"])
@@ -536,6 +601,7 @@ async def add_plan_task(plan_id: int, payload: TaskCreate, db: AsyncSession = De
         deliverables=fields.get("deliverables") or [], verify_commands=fields.get("verify_commands") or [],
         budget_limit=payload.budget_limit, max_retries=payload.max_retries, status="draft",
         status_detail="等待计划确认", priority=payload.priority, order_index=len(existing),
+        execution_plan={k: v for k, v in (fields.get("execution_plan") or {}).items() if v is not None},
     )
     db.add(task)
     await db.commit()
@@ -582,7 +648,7 @@ async def create_project_task(project_id: int, payload: TaskCreate, db: AsyncSes
         deliverables=fields.get("deliverables") or [], verify_commands=fields.get("verify_commands") or [],
         budget_limit=payload.budget_limit, max_retries=payload.max_retries, status="pending",
         status_detail="手动创建，等待调度", priority=payload.priority, order_index=int(max_order) + 1,
-        base_commit=head,
+        base_commit=head, execution_plan={k: v for k, v in (fields.get("execution_plan") or {}).items() if v is not None},
     )
     db.add(task)
     await db.commit()
@@ -620,6 +686,14 @@ async def update_task(task_id: int, payload: TaskUpdate, db: AsyncSession = Depe
                 "allowed_paths", "deliverables", "verify_commands", "budget_limit", "max_retries", "priority"):
         if key in fields:
             setattr(task, key, fields[key])
+    if "execution_plan" in fields:
+        merged = {**dict(task.execution_plan or {})}
+        for key, value in (fields["execution_plan"] or {}).items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        task.execution_plan = merged
     await db.commit()
     bus.publish("task_update", {"task_id": task.id, "project_id": task.project_id})
     engine.notify()

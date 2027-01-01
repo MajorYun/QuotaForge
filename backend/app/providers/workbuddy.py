@@ -314,6 +314,13 @@ class WorkBuddyAdapter(ProviderAdapter):
     def resume_task(self, request: TaskRequest) -> AsyncIterator[ProviderEvent]:
         return self._run(request, resume=True)
 
+    def _effective_effort(self, req: TaskRequest) -> str:
+        """Resolved effort from the engine wins; otherwise legacy provider/role order."""
+        if isinstance(req.extra, dict) and "effective_effort" in req.extra:
+            value = req.extra.get("effective_effort")
+            return str(value).strip().lower() if value else ""
+        return str(self.config.get("effort") or req.reasoning_level or "").strip().lower()
+
     def _build_argv(self, req: TaskRequest, resume: bool, command: list[str] | None = None) -> list[str]:
         model = req.model_key or str(self.config.get("default_model") or "")
         delegated = req.context.get("_delegated_cli_roots") is not None
@@ -333,7 +340,7 @@ class WorkBuddyAdapter(ProviderAdapter):
         if model:
             argv += ["--model", model]
         # optional reasoning effort (CLI supports minimal/low/medium/high/xhigh/max)
-        effort = str(self.config.get("effort") or req.reasoning_level or "").strip().lower()
+        effort = self._effective_effort(req)
         if effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
             argv += ["--effort", effort]
         argv += ["--permission-mode", perm]
@@ -376,9 +383,14 @@ class WorkBuddyAdapter(ProviderAdapter):
             return
         cwd = req.worktree_path or req.project_path or str(Path.home())
         argv = self._build_argv(req,resume,command)
-        timeout = float(self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
+        timeout = float(req.extra.get("timeout_seconds") or self.config.get("timeout_seconds") or get_settings().provider_timeout_seconds)
         provisional_sid = req.session_id or f"wb-{req.run_id}"
         yield ProviderEvent("session", message="WorkBuddy CLI 会话启动", data={"session_id": provisional_sid})
+        yield ProviderEvent("params", message="WorkBuddy 推理参数",
+                            data={"effort": self._effective_effort(req) or None,
+                                  "sent": bool(self._effective_effort(req)),
+                                  "confirmed": None,
+                                  "argvFlags": [a for a in argv if a == "--effort" or a in ("minimal", "low", "medium", "high", "xhigh", "max")][:2]})
         try:
             env = self._env()
             proc = await spawn_cli(argv,cwd=cwd,env=delegated_env(env,roots) if roots is not None else env)

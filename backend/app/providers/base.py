@@ -135,6 +135,20 @@ class TaskRequest:
         if self.context.get("dependency_summary"):
             lines.append("- 前置任务摘要：")
             lines.append(str(self.context["dependency_summary"]))
+        if self.context.get("context_pack"):
+            from ..services.context_pack import render as render_context_pack
+
+            lines.append("- 相关上下文（按任务检索并裁剪，未附带全库）：")
+            lines.append(render_context_pack(self.context["context_pack"]))
+        params = self.extra.get("execution_params") if isinstance(self.extra, dict) else None
+        if isinstance(params, dict) and params.get("tier"):
+            effort = params.get("effort") or {}
+            sent = effort.get("sent")
+            lines.append(
+                f"- 执行档位：{params.get('tier', {}).get('tier')}；"
+                f"推理强度：{sent if sent else '未发送（模型能力未知）'}（来源 {effort.get('source') or 'unknown'}）；"
+                f"时限：{params.get('timeoutSeconds')}s"
+            )
         if self.context.get("diff"):
             lines.append("- 代码差异（截断）：")
             lines.append(str(self.context["diff"]))
@@ -172,6 +186,14 @@ class ProviderAdapter(ABC):
     @abstractmethod
     async def get_capabilities(self) -> dict[str, str]:
         """Map capability name -> 'available' | 'unavailable'."""
+
+    async def describe_capabilities(self) -> dict[str, Any]:
+        """Declared capability matrix with contract check against live capabilities."""
+        from ..services.capability_matrix import public_matrix
+        from ..utils import iso, utcnow
+
+        live = await self.get_capabilities()
+        return public_matrix(self.kind, live, evidence_at=iso(utcnow()))
 
     async def discover_models(self) -> list[ModelInfo]:
         raise CapabilityUnavailable(Capability.DISCOVER_MODELS.value)

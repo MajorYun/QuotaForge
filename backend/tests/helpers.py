@@ -36,12 +36,12 @@ async def create_team(client, name: str = "测试团队", scenario: str = "norma
     mock, account = await get_mock(client)
     await set_scenario(client, account["id"], scenario, mock["id"])
     provider = (await client.get(f"/api/providers/{mock['id']}")).json()
-    model_id = provider["models"][0]["id"]
     keys = ["architect", "art_director", "developer", "qa", "reviewer", "release_engineer"]
     if with_security:
         keys.append("security_engineer")
-    bindings = [{"template_key": key, "provider_id": mock["id"], "account_id": account["id"],
-                 "model_id": model_id} for key in keys] if not empty_roles else []
+    # Provider/account are explicit; the model is still picked per template by the team API.
+    bindings = [{"template_key": key, "provider_id": mock["id"], "account_id": account["id"]}
+                for key in keys] if not empty_roles else []
     r = await client.post("/api/teams", json={
         "name": name, "description": "自动化测试团队", "bindings": bindings,
         "empty_roles": empty_roles,

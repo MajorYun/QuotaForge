@@ -180,6 +180,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         _CANCEL_EVENTS[sid] = cancel
         try:
             yield ProviderEvent("session", "兼容 API 会话开始", data={"session_id": sid})
+            if cancel.is_set():
+                raise ProviderError("任务已取消", code="cancelled")
+            planned = req.extra.get("effective_effort") if isinstance(req.extra, dict) and "effective_effort" in req.extra else req.reasoning_level
+            sent_effort = planned if planned in ("low", "medium", "high") else None
+            yield ProviderEvent("params", "兼容 API 推理参数", data={"effort": sent_effort, "sent": bool(sent_effort), "confirmed": None})
             async with asyncio.timeout(min(300, float(self.config.get("timeout_seconds") or 90))):
                 async for event in self._turns(req, cancel):
                     yield event
@@ -211,6 +216,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             payload["stream_options"] = {"include_usage": True}
         if self.config.get("thinking") in ("enabled", "disabled"):
             payload["thinking"] = {"type": self.config["thinking"]}
+        effective_effort = req.extra.get("effective_effort") if isinstance(req.extra, dict) and "effective_effort" in req.extra else req.reasoning_level
+        if effective_effort in ("low", "medium", "high"):
+            payload["reasoning_effort"] = effective_effort
         if workspace:
             payload["tools"] = workspace.schemas()
             messages[0]["content"] += (
