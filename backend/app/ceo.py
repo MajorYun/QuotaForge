@@ -22,7 +22,7 @@ from .schemas import RoleUpdate, TaskCreate, TeamCreate
 from .services import ceo_scope
 from .services.bridge_evidence import public_text
 from .services.title_policy import TitleRejected, validate_title
-from .services.delegation import GrantError, Lease, fingerprint, identity, model_pin, read_identity
+from .services.delegation import GrantError, Lease, binding_identity, fingerprint, identity, model_pin, read_identity
 
 ROUTE = "/api/ceo/v2"
 PAIR_DOMAIN = b"QuotaForge.CEO.pair.v2\n"
@@ -46,11 +46,13 @@ async def scope(db, project_id, team_id):
     return project.created_at, team.created_at, project.path
 
 
-async def model_pair(db, aid, mid):
+async def model_pair(db, aid, mid, *, list_only=False):
     account, model = await db.get(Account, aid), await db.get(ModelRecord, mid)
     require(account and model and account.provider_id == model.provider_id)
     provider = await db.get(Provider, account.provider_id)
-    require(provider and provider.enabled and account.status == "active" and model.available)
+    require(provider)
+    if not list_only:
+        require(provider.enabled and account.status == "active" and model.available)
     # Native mock providers are useful for isolated provisioning. All real
     # accounts must pass the same subscription-only identity policy as Dot.
     if provider.kind == "mock" and provider.is_mock and not account.credential_ref:
@@ -58,7 +60,7 @@ async def model_pair(db, aid, mid):
         require(get_settings().allow_mock)
         stamp = (provider.created_at, account.created_at, model.model_key)
     else:
-        stamp = read_identity(provider, account, model)
+        stamp = binding_identity(provider, account, model, permit_unavailable=list_only)
     return (stamp, model_pin(model)), account, model, provider
 
 
@@ -75,11 +77,22 @@ async def business(db, engine, grant, op, args):
         return {"team": created["id"], "bound": False}
     if op == "models":
         models = []
+        valid_pins = 0
         for (aid, mid), expected in grant["pairs"].items():
-            stamp, account, model, provider = await model_pair(db, aid, mid)
-            require(stamp == expected)
-            models.append(dict(account=aid, model=mid, key=tag(model.model_key)))
-        require(not args)
+            try:
+                stamp, account, model, provider = await model_pair(db, aid, mid, list_only=True)
+                require(stamp == expected)
+            except (GrantError, PermissionError):
+                # A stale pin revokes that choice, not access to other pinned models.
+                models.append(dict(account=aid, model=mid, key="", selectable=False,
+                                   execution=False, requiresReauthorization=True))
+                continue
+            valid_pins += 1
+            selectable = bool(provider.enabled and account.status == "active" and model.available)
+            models.append(dict(account=aid, model=mid, key=tag(model.model_key), selectable=selectable,
+                               execution=not account.credential_ref and provider.kind in ("codex", "workbuddy"),
+                               requiresReauthorization=False))
+        require(not args and (valid_pins or not grant["pairs"]))
         return models
     if op in ("bind", "prompt"):
         # A change to an unrelated unavailable model must not block binding a
@@ -97,14 +110,14 @@ async def business(db, engine, grant, op, args):
             require((aid, mid) in grant["pairs"])
             stamp, account, model, provider = await model_pair(db, aid, mid)
             require(stamp == grant["pairs"][aid, mid])
-            if not provider.is_mock:
+            if grant.get("lease") and not provider.is_mock:
                 identity(provider, account, model)
             change = RoleUpdate(provider_id=account.provider_id, account_id=aid, model_id=mid)
         else:
             require(args[2].strip() and (role.account_id, role.model_id) in grant["pairs"])
             stamp, account, model, provider = await model_pair(db, role.account_id, role.model_id)
             require(stamp == grant["pairs"][role.account_id, role.model_id])
-            if not provider.is_mock:
+            if grant.get("lease") and not provider.is_mock:
                 identity(provider, account, model)
             change = RoleUpdate(system_prompt=args[2])
         change.note = "CEO v2 " + grant["client"][:12]

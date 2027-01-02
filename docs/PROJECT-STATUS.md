@@ -1,5 +1,7 @@
 # QuotaForge 项目开发状态盘点
 
+> 2027-01-02 RC.5 **有限技术候选**：以 [独立审计报告](P01-R1-INDEPENDENT-AUDIT.md) 和 [更新说明](UPDATE-NOTES.md) 为当前状态。历史“已实现”描述不包含本次新发现：真实第三方下载与执行链、普通项目完整 CEO 实时控制、付费 API 委派和实际账号效果未通过发布验收；本候选保留受限订阅小任务试用、真实安全门禁和数据管理。
+
 > 2027-01-01 P0/P1 增量（`QF-110-P01-R1`，B1–B8）见候选分支 `candidate/p0-p1-workbuddy-20270101`：授权/团队/用量账本与硬预算/控制意图与看门狗/Harness/GitHub 导入/托盘与更新门禁已实现并离线验证；真实安装、真实 GitHub OAuth、真实模型实验未运行（`not_run`）。详见 `docs/API.md` 增量章节、`docs/SIGNED-UPDATES.md` 与 `docs/P01-R1-DEVELOPMENT-REPORT.md`。
 
 > 2026-12-30 更新见 [Windows 验收记录](WINDOWS-ACCEPTANCE.md)。下文早期里程碑的完成情况以该记录为准。

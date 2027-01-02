@@ -16,9 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import tempfile
 
-import httpx
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import re
@@ -72,7 +70,8 @@ def _entry(source: TrustedSource, installed: dict[str, int]) -> dict[str, Any]:
         "permissions": list(source.permissions or []),
         "signature_state": source.signature_state,
         "installs": installed.get(source.name, 0),
-        "note": "" if allowed else "来源未通过审核（需为已审核 / 内置可信），后端拒绝安装",
+        "note": ("可导入本地文件或登记配置，工件与权限核验完成前不允许执行" if allowed and not get_settings().allow_mock
+                 else "" if allowed else "来源未通过审核（需为已审核 / 内置可信），后端拒绝安装"),
     }
 
 
@@ -88,7 +87,7 @@ async def catalog(db: AsyncSession) -> dict[str, Any]:
         "total": len(items),
         "installable_count": sum(1 for i in items if i["installable"]),
         "supported_kinds": list(INSTALL_KINDS),
-        "note": "目录来自可信来源白名单；仅 reviewed / trusted_builtin 来源可安装。安装前请核对来源、依赖与声明权限。",
+        "note": "仅已审核来源允许导入本地文件或登记配置；来源元数据不等于工件核验。生产环境暂不开放远程拉取或第三方执行。",
     }
 
 
@@ -145,22 +144,10 @@ def verify_archive(data: bytes, checksum: str, signature: str, public_key: str) 
 
 
 async def download_archive(source):
-    url = httpx.URL(source.url)
-    if (url.scheme != "https" or not url.host or url.userinfo or
-            not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", source.checksum, re.I)):
-        raise HTTPException(status_code=400, detail="远程安装需要已审核的 HTTPS ZIP 地址及 SHA-256")
-    data = bytearray()
-    try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                async for chunk in response.aiter_bytes(65536):
-                    data.extend(chunk)
-                    if len(data) > MAX_TOTAL_BYTES:
-                        raise HTTPException(status_code=400, detail="下载超过 5 MB")
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="扩展下载失败，请检查 HTTPS 直链") from None
-    return bytes(data)
+    # Registered source metadata is not a trusted remote-download capability.
+    # Until the reviewed origin, bytes, dependencies, and permissions are bound
+    # to the installer, do not issue a network request.
+    raise HTTPException(status_code=400, detail="远程扩展拉取暂未开放：缺少来源、工件、依赖及权限审核链。可以在本机导入文件进行查看。")
 
 
 async def install(
@@ -246,16 +233,9 @@ async def install(
     if local_dir:
         files = _copy_ext(Path(local_dir), dst)
     else:
-        original = (source.url, source.checksum, source.signature)
-        data = await download_archive(source)
-        await db.refresh(source)
-        _require_installable(source)
-        if original != (source.url, source.checksum, source.signature):
-            raise HTTPException(status_code=409, detail="下载期间来源发生变化，请重新确认")
-        source.signature_state = verify_archive(data, source.checksum, source.signature, get_settings().extension_public_key)
-        with tempfile.TemporaryDirectory() as folder:
-            root = skill_manager._extract_zip_root(data, Path(folder), skill=False)
-            files = _copy_ext(root, dst)
+        # Do not call any downloader, even for a checksum registered by the caller.
+        raise HTTPException(status_code=400, detail="远程扩展拉取暂未开放：缺少来源、工件、依赖及权限审核链。可以在本机导入文件进行查看。")
+
     record = ExtensionInstallRecord(
         name=slug, kind=final_kind, source_id=source.id, source_name=source.name,
         version=source.version or "", status="installed", local_dir=str(dst), files=files,
@@ -275,7 +255,7 @@ def _record_dict(r: ExtensionInstallRecord) -> dict[str, Any]:
         "source_id": r.source_id,
         "source_name": r.source_name,
         "version": r.version,
-        "status": r.status,
+        "status": r.status if get_settings().allow_mock else "quarantined",
         "local_dir": r.local_dir,
         "files": list(r.files or []),
         "installed_at": r.created_at.isoformat() if r.created_at else None,

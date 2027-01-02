@@ -41,15 +41,14 @@ async def set_policy(db: AsyncSession, *, scope: str, scope_id, unit: str, windo
         raise BudgetError("invalid_window", "预算时间窗口无效")
     if scope not in ORDERED_SCOPES:
         raise BudgetError("invalid_scope", "不支持的预算层级")
-    if cost_invalid := (cap is None or not isinstance(cap, (int, float)) or isinstance(cap, bool) or not math.isfinite(cap) or cap < 0):
-        if cost_invalid:
-            raise BudgetError("invalid_cap", "预算上限必须是非负数；null 表示未配置，请删除策略")
+    if cap is not None and (not isinstance(cap, (int, float)) or isinstance(cap, bool) or not math.isfinite(cap) or cap < 0):
+        raise BudgetError("invalid_cap", "预算上限必须是非负数；null 表示显式取消预算")
     latest = await db.scalar(
         select(BudgetPolicy).where(BudgetPolicy.scope == scope, BudgetPolicy.scope_id == str(scope_id or ""),
                                    BudgetPolicy.unit == unit, BudgetPolicy.currency == currency,
                                    BudgetPolicy.window == window).order_by(BudgetPolicy.revision.desc()).limit(1))
     row = BudgetPolicy(scope=scope, scope_id=str(scope_id or ""), unit=unit, currency=currency,
-                       window=window, cap=float(cap), revision=(latest.revision + 1) if latest else 1,
+                       window=window, cap=float(cap) if cap is not None else None, revision=(latest.revision + 1) if latest else 1,
                        frozen=bool(latest and latest.frozen))
     db.add(row)
     await db.flush()

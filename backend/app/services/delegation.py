@@ -73,6 +73,20 @@ def read_identity(p, a, m):
     return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, model_pin(m))
 
 
+def binding_identity(p, a, m, *, permit_unavailable=False):
+    """Pin existing model selection. API keys are management-only; never inspect their value."""
+    if not p or not a or not m or a.provider_id != p.id or m.provider_id != p.id or p.is_mock:
+        raise GrantError("账号、平台或模型不匹配")
+    if not permit_unavailable and (not p.enabled or a.status != "active" or not m.available):
+        raise GrantError("账号或模型不可用")
+    if not a.credential_ref and (p.kind, a.auth_mode) in {("workbuddy", "cli_login"), ("codex", "chatgpt_login")}:
+        return digest(a.id, a.created_at, p.id, p.created_at, p.config, a.auth_mode, model_pin(m))
+    if a.credential_ref and a.auth_mode == "api_key" and p.kind in ("codex", "openai_compatible"):
+        return digest("manage-only-api", a.id, a.created_at, p.id, p.created_at, p.config,
+                      a.auth_mode, a.credential_ref, model_pin(m))
+    raise GrantError("此账号不支持管理模型绑定")
+
+
 def _field_names(fields):
     from .bridge_evidence import public_text
     names = sorted(k for k in fields if re.fullmatch(r"[a-z][a-z0-9_]{0,23}", k) and public_text(k))
@@ -84,11 +98,14 @@ def _field_names(fields):
 def identity(p, a, m):
     stamp = read_identity(p, a, m)
     cfg = p.config or {}
-    allowed = {"timeout_seconds","permission_mode","effort","reasoning_level","sandbox_mode","cli_path"}
+    allowed = {"timeout_seconds","permission_mode","effort","reasoning_level","sandbox_mode","cli_path","default_model"}
     if p.kind == "codex":
         allowed.add("approval_policy")
     if set(cfg) - allowed:
         raise GrantError("平台配置不支持受限执行：" + _field_names(set(cfg)-allowed))
+    if "default_model" in cfg and (not isinstance(cfg["default_model"], str) or
+            (cfg["default_model"] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", cfg["default_model"]))):
+        raise GrantError("默认模型格式不合法")
     if "cli_path" in cfg and cfg["cli_path"] != {"codex":"codex","workbuddy":"codebuddy"}[p.kind]:
         raise GrantError("cli_path 不是内置官方启动器名称；自定义路径仅用于手动任务")
     if p.kind == "codex" and cfg.get("approval_policy","decline") not in ("on-request","decline"):
@@ -118,7 +135,7 @@ class Lease:
             if r.template_key not in self.kinds or r.account_id not in accounts:
                 continue
             p = await db.get(Provider, r.provider_id)
-            if not p or (r.template_key == "developer" and p.kind != "workbuddy"):
+            if not p or (not self.ceo and r.template_key == "developer" and p.kind != "workbuddy"):
                 continue
             a = await db.get(Account, r.account_id)
             m = await db.get(ModelRecord, r.model_id) if r.model_id else None
@@ -129,14 +146,13 @@ class Lease:
             if self.ceo:
                 if (a.id, m.id) not in self.pairs or self.pairs[a.id, m.id] != (stamp, model_pin(m)):
                     raise GrantError("执行角色没有匹配的授权账号和模型")
-                if r.template_key == "security_engineer" and (p.kind != "workbuddy" or "deepseek" not in m.model_key.lower()):
-                    raise GrantError("安全工程师需要 WorkBuddy 的 DeepSeek 模型")
+                # Either approved subscription CLI is permitted for a distinct review role.
             self.roles[r.id] = (role_stamp(r), stamp)
         for tid in teams:
             for k in self.kinds:
                 ids = list(await db.scalars(select(Role.id).where(Role.team_id == tid, Role.template_key == k)))
                 if len(ids) != 1 or ids[0] not in self.roles:
-                    raise GrantError(f"{k} 需要唯一角色和已勾选的账号，开发须绑定 WorkBuddy")
+                    raise GrantError(f"{k} 需要唯一角色、已授权且可用的订阅账号与模型；未准备好时可先使用管理模式")
 
     async def verify(self, db, task, project, engine):
         require(self.valid() and project.status == "active" and project.team_id == task.team_id)

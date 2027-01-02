@@ -257,12 +257,12 @@ async def test_connector_scope_and_revoke(client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_remote_zip(client, monkeypatch):
+async def test_remote_zip_is_blocked_before_download(client, monkeypatch):
     from app.services import extension_catalog
     data = _zip_bytes({"plugin.txt": "sample"})
 
     async def download(source):
-        return data
+        pytest.fail("unverified remote download must not be invoked")
 
     monkeypatch.setattr(extension_catalog, "download_archive", download)
     source = (await client.post("/api/security/sources", json={
@@ -273,8 +273,8 @@ async def test_remote_zip(client, monkeypatch):
     endpoint = "/api/extensions/install"
     assert (await client.post(endpoint, json={"source": source["name"], "name": ".."})).status_code == 400
     installed = await client.post(endpoint, json={"source": source["name"]})
-    assert installed.status_code == 201, installed.text
-    assert installed.json()["record"]["files"][0]["path"] == "plugin.txt"
+    assert installed.status_code == 400 and "工件" in installed.text
+    assert not (await client.get("/api/extensions/installed")).json()["installed"]
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import get_settings
 from ..models import MCPServer, TrustedSource
 from ..services import capability as cap
 from ..services import connectors as connector_svc
@@ -105,19 +106,19 @@ def _with_source(server: dict[str, Any], sources: dict[int, TrustedSource]) -> d
 async def extensions_summary(db: AsyncSession = Depends(get_db)):
     """Honest capability summary: what the backend actually provides today."""
     rows = await mcp_service.list_servers(db)
-    connected = sum(1 for r in rows if r.status == "connected" and r.enabled)
+    connected = sum(1 for r in rows if mcp_service.is_usable(r))
     return {
         "mcp": {
-            "state": "available",
+            "state": "available" if get_settings().allow_mock else "待工件与权限核验",
             "supported_transports": [mcp_service.TRANSPORT_STDIO],
             "server_count": len(rows),
             "connected_count": connected,
-            "note": "支持 stdio 传输的 MCP 服务器注册、真实握手检查与角色绑定注入（Codex 官方配置）；HTTP/SSE 传输暂不支持。",
+            "note": "可注册并保存 stdio 配置。生产环境第三方 MCP 启动和模型绑定待实际工件与权限核验；内置连接器不受影响。",
         },
         "skills": {
             "state": "available",
             "read_only": False,
-            "note": "内置技能只读（SKILL.md 原文/附件可读）；托管技能支持安装、导入、导出、更新、回滚、卸载、写入 SKILL.md 与启用范围（GET/PUT /api/skills/...）。",
+            "note": "可查看本地技能和托管导入、更新与回滚；生产环境 Git 拉取和自动向模型注入未经核验的技能暂不开放。配置范围不会绕过核验。",
             "capabilities": cap.SKILLS_CAPABILITIES,
         },
         "connectors": connector_svc.connectors_state(),

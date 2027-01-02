@@ -56,6 +56,11 @@ def configure(conn, role, run_id, configs):
         cfg.update(command=sys.executable, args=prefix + args, cwd=str(Path(__file__).resolve().parents[2]),
                    env={"QF_DATA_DIR": str(settings.data_dir.resolve()), "QF_SECRET_BACKEND": settings.secret_backend,
                         "PYTHONUTF8": "1"})
+        # Test-only fixture selection must survive the bridge's deliberately
+        # stripped environment. artifact_ready still verifies the exact in-tree
+        # fixture before every launch; production never sets this flag.
+        if settings.allow_mock and not cfg["name"].startswith("qf_connectors_"):
+            cfg["env"]["QF_ALLOW_MOCK"] = "1"
 
     configs[:] = [cfg for cfg in configs if cfg["filtered_tools"]]
 

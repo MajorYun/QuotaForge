@@ -1,0 +1,21 @@
+import { test, expect } from '@playwright/test'
+
+test('拥有者通过真实设置页保存与取消预算，不发出模型请求', async ({ page, request }) => {
+  await page.goto('/settings')
+  await page.getByRole('button', { name: /调度与审批/ }).click()
+  await expect(page.getByRole('heading', { name: '预算与待结算用量' })).toBeVisible()
+  await expect(page.getByText('未配置预算策略。')).toBeVisible()
+  const panel=page.locator('section', {has: page.getByRole('heading',{name:'预算与待结算用量'})})
+  const cap=panel.getByRole('spinbutton',{name:'预算上限'})
+  await cap.fill('15')
+  page.once('dialog',dialog=>dialog.accept())
+  await panel.getByRole('button',{name:'保存预算',exact:true}).click()
+  await expect(panel.getByText('预算已保存',{exact:true})).toBeVisible()
+  const data=await (await request.get('http://127.0.0.1:8876/api/budgets')).json()
+  expect(data.externalHardCap).toBe(false)
+  expect(data.policies).toEqual(expect.arrayContaining([expect.objectContaining({scope:'global',unit:'credits',cap:15})]))
+  await cap.clear()
+  page.once('dialog',dialog=>dialog.accept())
+  await panel.getByRole('button',{name:'保存预算',exact:true}).click()
+  await expect.poll(async()=>{const body=await (await request.get('http://127.0.0.1:8876/api/budgets')).json();return body.policies.find((p:any)=>p.scope==='global'&&p.unit==='credits')?.cap}).toBeNull()
+})

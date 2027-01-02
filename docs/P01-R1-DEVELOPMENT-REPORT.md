@@ -177,3 +177,9 @@
 ## 12. 独立发布审计
 
 已对 4442fc0 进行独立审计，发现并修复预算缺口、静默流看门狗、旧模拟执行、上下文越界、签名停止操作与审查/供应链伪通过问题。详见 [独立发布审计](P01-R1-INDEPENDENT-AUDIT.md)。原 §3 单元测试通过记录不能视为全部 P0/P1 已实际接通；真实发布门槛以独立审计中的待完成事项为准。此提交仅候选整改，保持 RC.4 版本，不发 Release。
+
+## 13. RC.5 有限技术候选（2027-01-02，独立审计后的第二批）
+
+更新验收已实际通过：`4442fc0` 的常规 CI [53254643224](https://github.com/MajorYun/QuotaForge/actions/runs/53254643224) 与 Windows 签名更新 [53254643109](https://github.com/MajorYun/QuotaForge/actions/runs/53254643109) 均成功；首批独立审计 `d3ee6e1` 的 [CI 53257984666](https://github.com/MajorYun/QuotaForge/actions/runs/53257984666) 与 [签名更新 53257984667](https://github.com/MajorYun/QuotaForge/actions/runs/53257984667) 亦全部通过。第二批补充签名模型池、预算配置/对账、保护变更双审、真实第三方执行入口安全隔离及候选明确范围，版本统一 1.1.0-rc.5。后端 318 passed / 1 skipped、前端 73 单测和构建、真实 API/WS smoke 成功；本地浏览器受环境限制，新增真实 UI E2E 待精确候选 GitHub CI。
+
+**本版只放行有条件的受限技术试用，不是完整 P0/P1，也未正式发布。** 实际工作范围及不支持项见 [RC.5 独立审计](P01-R1-INDEPENDENT-AUDIT.md) 和 [更新说明](UPDATE-NOTES.md)。真实用户账号与费用、完整自研工作流仍未验收。不得根据旧报告推断额度节省或称未经核验的第三方下载/执行可用。无实际付费调用、无主分支合并、无签名密钥读取、无发布标签。

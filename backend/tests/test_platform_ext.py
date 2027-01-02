@@ -180,8 +180,11 @@ async def test_skill_import_zip_slip_and_git_install(client, tmp_path):
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
     url = "file:///" + repo.as_posix().lstrip("/")
     r = await client.post("/api/skills/install", json={"url": url, "key": "git-skill"})
-    assert r.status_code == 201, r.text
-    assert r.json()["source"] == "git"
+    assert r.status_code == 403 and "工件" in r.text
+    # Local folder import remains an actual management capability.
+    local = await client.post("/api/skills/install", json={"source_dir":str(repo),"key":"git-skill"})
+    assert local.status_code == 201, local.text
+    assert local.json()["source"] == "local_dir"
     # bad url scheme rejected
     bad = await client.post("/api/skills/install", json={"url": "ftp://example.com/x"})
     assert bad.status_code == 400

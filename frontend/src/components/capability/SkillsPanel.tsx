@@ -32,6 +32,7 @@ import type { Skill, SkillVersion } from '../../lib/types'
 
 const SKILL_STATUS: Record<string, { label: string; tone: 'success' | 'info' | 'neutral' }> = {
   installed: { label: '已登记（本地）', tone: 'success' },
+  quarantined: { label: '本地已导入 · 待核验', tone: 'neutral' },
   external: { label: '平台运行时提供', tone: 'info' },
 }
 
@@ -89,7 +90,7 @@ export function SkillsPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const [rollbackTarget, setRollbackTarget] = useState<SkillVersion | null>(null)
   const [uninstallOpen, setUninstallOpen] = useState(false)
   const [installOpen, setInstallOpen] = useState(false)
-  const [installMode, setInstallMode] = useState<InstallMode>('git')
+  const [installMode, setInstallMode] = useState<InstallMode>('dir')
   const [installForm, setInstallForm] = useState({ url: '', ref: '', source_dir: '', key: '', name: '' })
   const [installError, setInstallError] = useState('')
   const importInputRef = useRef<HTMLInputElement | null>(null)
@@ -200,7 +201,7 @@ export function SkillsPanel({ embedded = false }: { embedded?: boolean } = {}) {
       setInstallForm({ url: '', ref: '', source_dir: '', key: '', name: '' })
       setCategory('all')
       setQuery('')
-      toast('success', '技能已安装为托管技能', `${created.name} · v${created.version}`)
+      toast('success', created.status === 'quarantined' ? '技能已导入，暂不注入模型' : '技能已安装为托管技能', `${created.name} · v${created.version}`)
       await invalidateSkill(created.key)
       setSelectedKey(created.key)
     },
@@ -770,7 +771,7 @@ export function SkillsPanel({ embedded = false }: { embedded?: boolean } = {}) {
         open={installOpen}
         onClose={() => setInstallOpen(false)}
         title="安装托管技能"
-        description="从 Git 仓库（git clone --depth 1）或本机目录安装，复制到数据目录的托管技能区并记录版本 v1；需包含 SKILL.md。"
+        description="导入本机目录（需包含 SKILL.md）到托管区，可查看和编辑。Git 远程拉取和未经工件核验的真实模型注入暂不开放。"
         className="max-w-[560px]"
         footer={
           <>
@@ -794,7 +795,7 @@ export function SkillsPanel({ embedded = false }: { embedded?: boolean } = {}) {
               安装来源
             </label>
             <select id="skill-install-mode" className="select mt-1" value={installMode} onChange={(e) => setInstallMode(e.target.value as InstallMode)}>
-              <option value="git">Git 仓库地址</option>
+              <option value="git" disabled>Git 仓库地址（待工件核验）</option>
               <option value="dir">本机技能目录</option>
             </select>
           </div>

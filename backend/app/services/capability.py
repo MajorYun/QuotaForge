@@ -164,13 +164,13 @@ SKILLS_CAPABILITIES: dict[str, dict[str, Any]] = {
     "read_file": {"state": "available", "note": "读取技能目录内 SKILL.md 原文与附件（只读，限允许根目录内）。"},
     "attachments": {"state": "available", "note": "列出技能目录内的附件与脚本清单（只读，不含文件内容）。"},
     "edit_skill_md": {"state": "available", "note": "写入托管技能目录内的文本文件（含 SKILL.md），带 sha256 冲突检测与版本快照；仓库/用户目录技能保持只读。"},
-    "install": {"state": "available", "note": "从本机目录或 Git 仓库安装为托管技能（需包含 SKILL.md）。"},
+    "install": {"state": "available", "note": "从本机目录导入托管技能（需包含 SKILL.md）；Git 拉取待工件核验。"},
     "import": {"state": "available", "note": "上传 zip 压缩包导入为托管技能（拒绝越界路径）。"},
     "export": {"state": "available", "note": "把技能目录与元数据打包为 zip 导出。"},
     "update": {"state": "available", "note": "用新的 zip 包或本机目录更新托管技能，旧版本保留快照。"},
     "rollback": {"state": "available", "note": "回滚到历史版本快照。"},
     "uninstall": {"state": "available", "note": "卸载托管技能并解除专家启用绑定。"},
-    "enable_scope": {"state": "available", "note": "按专家（角色 allowed_tools 的 skill:<key>）与项目范围配置启用范围。"},
+    "enable_scope": {"state": "available", "note": "保存专家与项目范围；未经工件审核的技能不会自动交给真实模型。"},
 }
 
 # Local skill directories are probed on every request: a skill is only reported
@@ -268,10 +268,11 @@ def skill_view(entry: dict[str, Any]) -> dict[str, Any]:
     if entry.get("key") in LOCAL_SKILL_DIRS:
         skill_dir = resolve_skill_dir(entry["key"])
         if skill_dir is not None:
-            out["status"] = "installed"
-            out["enabled"] = True
+            from ..config import get_settings
+            out["status"] = "installed" if get_settings().allow_mock else "quarantined"
+            out["enabled"] = bool(get_settings().allow_mock)
             out["source_ref"] = _display_path(skill_dir / "SKILL.md")
-            out["note"] = "本机检测到真实 SKILL.md；由本地技能目录提供，未经第三方安装与审核流程。"
+            out["note"] = "本机检测到真实 SKILL.md；可查看。未经工件、来源及权限核验的技能暂不注入真实模型。"
         else:
             out["status"] = "external"
             out["enabled"] = False

@@ -1,4 +1,5 @@
 import { Updates } from '../components/Updates'
+import { BudgetPanel } from '../components/BudgetPanel'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
@@ -424,6 +425,7 @@ export function SettingsPage() {
                     {updateSettings.isPending ? <InlineLoading label="保存中" /> : (<><Save size={13} />保存调度设置</>)}
                   </button>
                 </div>
+                <BudgetPanel />
               </div>
             )}
 

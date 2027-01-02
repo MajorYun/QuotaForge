@@ -5,7 +5,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..command_guard import parse_command
-from ..models import Role, SkillRecord, SkillScope
+from ..config import get_settings
+from ..models import Provider, Role, SkillRecord, SkillScope
 from . import capability, mcp_service, policy
 from .worktree import normalize_allowed, path_allowed
 
@@ -57,6 +58,12 @@ def task_denial(role, task) -> str:
 def skill_context(conn, role, project_id):
     result = {}
     with Session(bind=conn) as db:
+        # Imported prompts may themselves contain malicious instructions. Preserve
+        # local editing/inspection, but do not inject any unverified pack into a
+        # real provider. The isolated mock provider is used for scope regression.
+        provider = db.get(Provider, role.provider_id) if role.provider_id else None
+        if not (get_settings().allow_mock and provider and provider.is_mock and provider.kind == "mock"):
+            return result
         for ref in dict.fromkeys(role.allowed_tools or []):
             if not ref.startswith("skill:"):
                 continue

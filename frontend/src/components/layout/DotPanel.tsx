@@ -1,6 +1,7 @@
 import { useState, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
+import { togglePoolGroup, canTogglePoolGroup } from '../../lib/ceoModelPool'
 import { isDesktopSession } from '../../lib/desktopSession'
 
 type State = { scheduled:boolean; start:string; end:string; execute:boolean; tasks:number; requests:number; active: boolean; projects: number[]; accounts: number[]; seconds: number; mode: string }
@@ -93,8 +94,8 @@ type Profile = 'read'|'manage'|'execute'
 const labels = {read:'只读查看',manage:'团队管理与规划',execute:'管理与执行开发'}
 const descriptions = {
   read:'查看任务、进度、脱敏结果和所选账号用量，不修改内容或运行模型。',
-  manage:'管理空闲团队、角色和提示词，创建和改派草稿，不运行模型。',
-  execute:'管理团队、角色和提示词，编排并运行获准的开发任务。每项最多三次模型调用，可能消耗订阅额度或积分。不能合并、发布或调用付费 API。',
+  manage:'管理空闲团队、角色和提示词，创建和改派草稿，可选已有 API 模型，仅绑定不付费执行。',
+  execute:'有限技术试用：一次授权后可下发小型隔离任务、停止运行、在空闲时调整模型和提示词。需要开发、安全工程师、代码审查三种独立角色，每项最多三次官方订阅调用。暂不支持付费 API 执行、持续插话/恢复、任意工程指令、自动合并或发布。',
 }
 const plans = ['draft','card','adjust','reassign','pause','stop','repair']
 const management = ['bind','prompt','team_create']
@@ -131,17 +132,23 @@ function CeoPanel() {
   const choices=projects.data?.projects.filter(p=>p.team_id&&p.status==='active')??[]
   const project=choices.find(p=>String(p.id)===projectId)??(choices.length===1?choices[0]:undefined)
   const shown=choices.find(p=>p.id===g?.project)
-  const models=(accounts.data?.accounts??[]).filter(a=>!a.is_mock&&a.status==='active'&&!a.has_credential&&
-    ((a.provider_kind==='codex'&&a.auth_mode==='chatgpt_login')||(a.provider_kind==='workbuddy'&&a.auth_mode==='cli_login')))
-    .flatMap(a=>(providers.data?.providers.find(p=>p.id===a.provider_id&&p.enabled)?.models??[])
-      .filter(m=>m.available).map(m=>({key:a.id+':'+m.id,label:a.label+' · '+m.display_name})))
+  const groups=(accounts.data?.accounts??[]).filter(a=>!a.is_mock&&a.status==='active'&&(
+      (!a.has_credential&&((a.provider_kind==='codex'&&a.auth_mode==='chatgpt_login')||(a.provider_kind==='workbuddy'&&a.auth_mode==='cli_login')))
+      || (profile!=='execute'&&a.has_credential&&a.auth_mode==='api_key'&&['codex','openai_compatible'].includes(a.provider_kind||''))
+    )).map(a=>({id:a.id,label:a.label+(a.has_credential?'（付费 API，仅管理）':'（官方订阅）'),
+      models:(providers.data?.providers.find(p=>p.id===a.provider_id&&p.enabled)?.models??[])
+        .filter(m=>m.available).map(m=>({key:a.id+':'+m.id,label:a.label+' · '+m.display_name,name:m.display_name}))}))
+    .filter(g=>g.models.length)
+  const models=groups.flatMap(g=>g.models)
+  const selectedNow=selected.filter(k=>models.some(m=>m.key===k))
+
   function clearError(){setError('');setEligibility(undefined)}
   function scope(){
     const execute=profile==='execute'
     return {project:project?.id,team:project?.team_id,minutes,persistent:minutes===0||persist,
       ops:['tasks','status','roles','models','usage','events','evidence','schedule',...(profile!=='read'?[...plans,...management]:[]),...(execute?['execute']:[])],
       edits:execute?edits.split(/\r?\n/).map(s=>s.trim()).filter(Boolean):[],profiles:execute&&test?['python-project']:[],
-      pairs:selected.map(v=>v.split(':').map(Number)),...(execute?{taskLimit:limit,requestLimit:limit*3}:{})}
+      pairs:selectedNow.map(v=>v.split(':').map(Number)),...(execute?{taskLimit:limit,requestLimit:limit*3}:{})}
   }
   async function preflight(){const fields=scope();setEligibility(await ceo<Eligibility>('preflight',fields));return fields}
   async function issue(){
@@ -164,7 +171,7 @@ function CeoPanel() {
         setError('请粘贴客户端返回的完整配对证明');return
       }
       const fields=await preflight()
-      const names=models.filter(m=>selected.includes(m.key)).map(m=>m.label)
+      const names=models.filter(m=>selectedNow.includes(m.key)).map(m=>m.label)
       if(!window.confirm(['仅在与可信签名端显示的指纹一致时确认。',answer.fingerprint,'项目：'+project?.name,
         '团队：'+(project?.team_name||'已绑定团队'),'权限：'+labels[profile],descriptions[profile],
         '期限：'+(minutes?minutes+' 分钟':'持续至撤销'),'重启后保留：'+(fields.persistent?'是':'否'),
@@ -194,10 +201,16 @@ function CeoPanel() {
         <label className="block">授权时长<select className="btn ml-2" value={minutes} onChange={e=>{setMinutes(Number(e.target.value));clearError()}}>
           {[0,15,60,1440,10080,43200].map((n,i)=><option value={n} key={n}>{['持续至撤销','15 分钟','1 小时','1 天','1 周','30 天'][i]}</option>)}</select></label>
         {minutes===0?<p>重启后仍保留授权，可随时撤销。</p>:<label className="block"><input type="checkbox" checked={persist} onChange={e=>{setPersist(e.target.checked);clearError()}}/>跨重启保留授权</label>}
-        <details open={profile!=='read'||undefined}><summary>账号与模型（已选 {selected.length}）</summary><div className="max-h-32 overflow-auto">
-          {models.map(m=><label className="block" key={m.key}><input type="checkbox" checked={selected.includes(m.key)} disabled={selected.length>=24&&!selected.includes(m.key)} onChange={e=>{setSelected(e.target.checked?[...selected,m.key]:selected.filter(k=>k!==m.key));clearError()}}/> {m.label}</label>)}
-          {!models.length&&<p>尚无可选官方登录账号。</p>}</div></details>
-        {profile==='execute'&&<details><summary>执行限制（默认仅新增文件）</summary>
+        <details open={profile!=='read'||undefined}><summary>账号与模型（已选 {selectedNow.length}/24）</summary>
+          <p className="my-1 text-text-muted">按账号一键选择当前可用模型。新发现模型不自动授权，付费 API 只允许管理模式绑定。</p>
+          <div className="max-h-48 overflow-auto space-y-2">
+          {groups.map(group=>{const keys=group.models.map(m=>m.key);const all=keys.every(k=>selectedNow.includes(k));return <div key={group.id} className="rounded border border-border p-2">
+            <button type="button" className="btn w-full text-left whitespace-normal" disabled={!canTogglePoolGroup(selectedNow,keys)} onClick={()=>{setSelected(togglePoolGroup(selectedNow,keys));clearError()}}>{all?'取消':'选择'} {group.label} 全部 {keys.length} 个模型</button>
+            {group.models.map(m=><label className="block break-all" key={m.key}><input type="checkbox" aria-label={m.label} checked={selectedNow.includes(m.key)} disabled={selectedNow.length>=24&&!selectedNow.includes(m.key)} onChange={e=>{setSelected(e.target.checked?[...selectedNow,m.key]:selectedNow.filter(k=>k!==m.key));clearError()}}/> {m.name}</label>)}
+          </div>})}
+          {!models.length&&<p>尚无可选账号。请先登录、配置模型并检查连接。</p>}</div></details>
+        {profile==='execute'&&<details open><summary>有限试用范围（默认只新增白名单文本文件）</summary>
+          <p className="text-text-muted">每项最多 8 个文件；已有文件需要提前批准并锁定基线，单文件最多 32 KiB。仅支持受限文本变更及指定测试脚本；审计通过后仍需你验收合并。</p>
           <label className="block">允许修改的已有文件（最多 8 个，每行一条路径）<textarea value={edits} className="input w-full" onChange={e=>{setEdits(e.target.value);clearError()}}/></label>
           <label className="block"><input type="checkbox" checked={test} onChange={e=>{setTest(e.target.checked);clearError()}}/>运行已审查并提交的 tests/qf_verify.py（以本机用户权限运行）</label>
           <label>任务上限（含返工）<input type="number" min="1" max="6" value={limit} onChange={e=>{setLimit(Number(e.target.value));clearError()}}/></label></details>}

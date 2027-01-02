@@ -1596,3 +1596,11 @@ export interface DebugCommandResult {
   exit_code: number | null
   prompt: string
 }
+
+export type BudgetUnit = 'tokens' | 'credits' | 'usd'
+export interface BudgetOverview {
+  policies: { id: number; scope: string; scopeId: string; unit: BudgetUnit; currency: string | null; window: string; cap: number | null; revision: number; frozen: boolean }[]
+  pending: { callId: string; unit: BudgetUnit; state: string; reserved: number; reported: number; scopes: string[] }[]
+  bounds: Record<string, Partial<Record<BudgetUnit, number>>>
+  externalHardCap: false
+}

@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from ..config import get_settings
 from ..models import MCPServer, McpVersion, Role, SecurityAuditEvent, TrustedSource
 from ..secrets_store import SecretStore, SecretStoreError, redact, register_secret_value
 from ..utils import iso, new_id, utcnow
@@ -85,10 +86,33 @@ async def get_server(db: AsyncSession, server_id: int) -> MCPServer | None:
     return await db.get(MCPServer, server_id)
 
 
+def artifact_ready(row: MCPServer) -> bool:
+    """No production third-party launch until actual artifact trust is supported.
+
+    The only exception is the in-tree, standard-library protocol fixture in the
+    isolated mock suite. An arbitrary command is never authorized by mock mode.
+    Built-in connectors use a separate, reviewed tool bridge, not this launcher.
+    """
+    if not get_settings().allow_mock:
+        return False
+    command = list(row.command or [])
+    if len(command) < 2:
+        return False
+    try:
+        fixture = Path(__file__).resolve().parents[2] / "tests" / "fake_mcp_server.py"
+        return (fixture.is_file() and not fixture.is_symlink()
+                and Path(command[1]).resolve() == fixture.resolve()
+                and (command[0] in ("python", "python3") or Path(command[0]).resolve() == Path(sys.executable).resolve())
+                and set(((row.config or {}).get("env") or {})) <= {"FAKE_TOKEN", "FAKE_EXTRA", "MODE"})
+    except (ValueError, OSError):
+        return False
+
+
 def public_server(row: MCPServer) -> dict[str, Any]:
     """Serialize a server without ever revealing secrets or secret references."""
     cfg = dict(row.config or {})
     env_keys = list(cfg.get("env") or {})
+    blocked = row.enabled and not artifact_ready(row) and not get_settings().allow_mock
     return {
         "id": row.id,
         "name": row.name,
@@ -101,11 +125,11 @@ def public_server(row: MCPServer) -> dict[str, Any]:
         "env_keys": sorted(env_keys),
         "has_env": bool(env_keys),
         "enabled": bool(row.enabled),
-        "status": row.status,
-        "status_detail": redact(row.status_detail or ""),
+        "status": "unsupported" if blocked else row.status,
+        "status_detail": "第三方执行待工件及权限核验，已阻止启动" if blocked else redact(row.status_detail or ""),
         "protocol_version": row.protocol_version or "",
         "server_info": dict(row.server_info or {}),
-        "tools": list(row.tools or []),
+        "tools": [] if blocked else list(row.tools or []),
         "allowed_tools": list(row.allowed_tools or []),
         "source_id": row.source_id,
         "last_checked_at": iso(row.last_checked_at),
@@ -146,7 +170,7 @@ def sanitize_tool_list(raw: Any) -> list[dict[str, Any]]:
 
 def is_usable(row: MCPServer) -> bool:
     """A server only counts as usable after a successful real check (no optimistic state)."""
-    return bool(row.enabled and row.status == "connected")
+    return bool(row.enabled and row.status == "connected" and artifact_ready(row))
 
 
 # ---------------------------------------------------------------------------
@@ -637,6 +661,8 @@ async def run_check(db: AsyncSession, row: MCPServer) -> tuple[str, dict[str, An
     launcher = _resolve_launcher(row)
     if launcher is None:
         return "error", {"error": f"找不到可执行文件：{command[0]}", "detail": "command_not_found"}
+    if not artifact_ready(row):
+        raise McpError("第三方 MCP 工件、来源及权限尚未核验，暂不允许实际启动。可保留配置，内置连接器不受影响。", "artifact_review_required", 403)
     argv, env = _prepare_launch(command, list(row.args or []), row.cwd, (row.config or {}).get("env") or {}, launcher)
     session = StdioSession(argv, env=env, cwd=row.cwd or str(Path.home()), timeout=60)
     try:

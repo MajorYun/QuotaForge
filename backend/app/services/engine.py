@@ -594,6 +594,62 @@ class Engine:
                 task_type = "writing"
         return {"task_type": task_type or "writing", "risk": risk or "medium"}
 
+    def _strict_risk(self, task: Task, changed=()) -> bool:
+        plan = dict(task.execution_plan or {})
+        if plan.get("risk") in ("high", "critical") or plan.get("taskType") == "governance":
+            return True
+        protected = (".github/", "backend/app/ceo", "backend/app/desktop_session",
+                     "backend/app/secrets_store", "backend/app/config.py", "backend/app/providers/",
+                     "backend/app/services/delegation", "backend/app/services/security",
+                     "backend/app/services/budget", "backend/app/services/update_gate",
+                     "backend/app/services/supply_chain", "backend/app/services/skill_manager",
+                     "backend/app/services/mcp_service", "backend/app/services/tool_bridge",
+                     "backend/app/services/runtime", "backend/app/api/security", "backend/app/api/budgets",
+                     "backend/app/api/lifecycle", "frontend/src-tauri/", "scripts/ceo-sign",
+                     "scripts/windows-update-e2e", "scripts/build-sidecar")
+        def normalized(raw):
+            name = str(raw).strip().replace("\\", "/").lower()
+            return name[2:] if name.startswith("./") else name
+        for raw in changed:
+            if any(normalized(raw).startswith(path) for path in protected):
+                return True
+        for raw in [*(task.allowed_paths or []), *(task.deliverables or [])]:
+            name = normalized(raw)
+            literal = re.split(r"[*?\[]", name, maxsplit=1)[0].rstrip("/")
+            if literal not in ("", ".") and any(literal.startswith(path) or path.startswith(literal + "/")
+                                                 or path.startswith(literal + ".") for path in protected):
+                return True
+        return False
+
+    async def _dual_required(self, db, task, role, lease=None):
+        if (lease is not None and lease.ceo) or self._strict_risk(task):
+            return True
+        if not task.team_id:
+            return False
+        classification = self._classify_task(task, role)
+        if not review.dual_review_required(classification["task_type"], classification["risk"]):
+            return False
+        # Ordinary teams need not have every role. If a security reviewer was
+        # configured, actually call that reviewer for development/high risk.
+        return bool(await db.scalar(select(Role.id).where(
+            Role.team_id == task.team_id, Role.template_key == "security_engineer",
+            Role.account_id.is_not(None), Role.model_id.is_not(None), Role.provider_id.is_not(None)).limit(1)))
+
+    async def _reviewers_ready(self, db, task, executor):
+        roles = list(await db.scalars(select(Role).where(Role.team_id==task.team_id,
+            Role.template_key.in_(("security_engineer","reviewer")))))
+        if len(roles) != 2 or {r.template_key for r in roles} != {"security_engineer","reviewer"}:
+            return False
+        for reviewer in roles:
+            a=await db.get(Account,reviewer.account_id) if reviewer.account_id else None
+            m=await db.get(ModelRecord,reviewer.model_id) if reviewer.model_id else None
+            p=await db.get(Provider,reviewer.provider_id) if reviewer.provider_id else None
+            if (reviewer.id==executor.id or not a or not m or not p or not m.available or not p.enabled
+                    or a.status not in ("active","unknown") or a.provider_id!=p.id or m.provider_id!=p.id
+                    or ((p.kind=="mock" or p.is_mock) and not self.settings.allow_mock)):
+                return False
+        return True
+
     def _resolved_params(self, task: Task, role: Role, model: ModelRecord, provider: Provider) -> dict:
         try:
             platform_timeout = float(provider.config.get("timeout_seconds") or self.settings.provider_timeout_seconds)
@@ -676,6 +732,13 @@ class Engine:
                    "role": role.id, "model": model.id, "global": ""}
         acc["budgetContext"] = context
         estimates = self._budget_estimates(task, provider)
+        configured = await self._setting(db, "budget_call_bounds_v1", {})
+        raw = configured.get(str(provider.id), {}) if isinstance(configured, dict) else {}
+        # A task-specific estimate can be more conservative, never reduce the owner-set reserve.
+        for k,v in raw.items():
+            if (k in ("tokens","credits","usd") and isinstance(v,(int,float)) and not isinstance(v,bool)
+                    and math.isfinite(v) and 0 < v <= 10_000_000):
+                estimates[k] = max(estimates.get(k, 0), float(v))
         acc["budgetActual"] = {}
         acc["budgetUnits"] = []
         acc["budgetBounds"] = estimates
@@ -1194,6 +1257,11 @@ class Engine:
                 await self._precheck_fail(db, task, "permission_denied", "交付物超出任务允许路径")
                 return
             classification = self._classify_task(task, role)
+            dual_required = await self._dual_required(db, task, role, lease)
+            if dual_required and not await self._reviewers_ready(db, task, role):
+                await self._precheck_fail(db, task, "security_review_required",
+                    "高风险任务需要已配置且可用的独立安全预审与代码审查角色；普通任务可使用按需团队")
+                return
             params = self._resolved_params(task, role, model, provider)
             if params["effort"].get("blocked"):
                 await self._precheck_fail(db, task, "capability_mismatch",
@@ -1422,6 +1490,14 @@ class Engine:
                                  {"paths": violations, "allowed_paths": task.allowed_paths}, level="warning")
                 changed = await git_ops.changed_files(wt_path, base_commit)
 
+            # A broad/wildcard task scope cannot conceal protected actual changes.
+            if not dual_required and self._strict_risk(task, changed):
+                dual_required = True
+                if not await self._reviewers_ready(db, task, role):
+                    await self._apply_error(db, task, run, {"code":"security_review_required",
+                        "message":"实际变更涉及受保护路径，缺少独立安全和代码审查角色，已停止交付", "retryable":False}, feedback, acc)
+                    await db.commit()
+                    return
             manifest = tools_service.build_manifest(task)
             delivery = await tools_service.verify_delivery(wt_path, base_commit, manifest)
             if not delivery.get("ok"):
@@ -1558,21 +1634,35 @@ class Engine:
                     await self._record_artifact(db, task, run.id, rel, full, wt_path)
             await db.commit()
 
-            if lease and lease.ceo:
-                if not lease.valid() or not diff or len(diff) > 14000:
+            if dual_required:
+                # Pin the complete reviewed change, not the truncated UI summary.
+                dual_head = await git_ops.rev_parse(wt_path, "HEAD")
+                _, full_diff, _ = await git_ops.run_git(["diff", "--no-ext-diff", "--no-textconv",
+                    "--no-color", base_commit, dual_head, "--"], cwd=wt_path)
+                if (lease and not lease.valid()) or not full_diff or len(full_diff) > 14000 or "Binary files " in full_diff:
                     await self._set_status(db, task, "failed", "授权失效或变更无法完整预审，请拆分任务",
                                            error_code="security_review_required")
                     await db.commit()
                     return
+                test_report = {**test_report, "dual_review_head": dual_head, "dual_review_required": True}
+                task.test_report = test_report
+                diff = full_diff
                 await self._audit_phase(db, task, project, role, wt_path, base_commit, diff, test_report, run,
-                                        security=True)
+                                        security=True, required=True)
                 await db.commit()
-                if task.status != "auditing" or not lease.valid() or not (task.audit_report or {}).get("security_pass"):
-                    await self._set_status(db, task, "failed", "安全预审未通过或授权失效，已停止后续审计",
+                if (task.status != "auditing" or (lease and not lease.valid())
+                        or not (task.audit_report or {}).get("security_pass")
+                        or await git_ops.rev_parse(wt_path,"HEAD") != dual_head):
+                    await self._set_status(db, task, "failed", "安全预审未通过、变更发生或授权失效，已停止后续审计",
                                            error_code="security_review_failed")
                     await db.commit()
                     return
-            await self._audit_phase(db, task, project, role, wt_path, base_commit, diff, test_report, run)
+            elif review.dual_review_required(classification["task_type"],classification["risk"]):
+                test_report = {**test_report, "dual_review_required": False,
+                               "dual_review_status": "security_unconfigured_manual_only"}
+                task.test_report = test_report
+            await self._audit_phase(db, task, project, role, wt_path, base_commit, diff, test_report, run,
+                                    required=dual_required)
             await db.commit()
 
     async def _record_artifact(self, db: AsyncSession, task: Task, run_id: int | None, rel: str,
@@ -1678,9 +1768,9 @@ class Engine:
     # audit phase
     # ------------------------------------------------------------------
     async def _audit_phase(self, db: AsyncSession, task: Task, project: Project, executor_role: Role,
-                           wt_path: str, base_commit: str, diff: str, test_report: dict, exec_run: TaskRun, *, security: bool = False) -> None:
+                           wt_path: str, base_commit: str, diff: str, test_report: dict, exec_run: TaskRun, *, security: bool = False, required: bool = False) -> None:
         plan = await db.get(Plan, task.plan_id) if task.plan_id else None
-        gated = plan and plan.planner == "ceo-v2" and (plan.raw or {}).get("delegated_dot")
+        gated = required or (plan and plan.planner == "ceo-v2" and (plan.raw or {}).get("delegated_dot"))
         reviewer = None
         if task.team_id:
             reviewer = await db.scalar(
@@ -2026,7 +2116,8 @@ class Engine:
 
     async def _maybe_auto_merge(self, db: AsyncSession, task: Task) -> None:
         require = await self._setting(db, "require_merge_approval", self.settings.require_merge_approval)
-        if require:
+        if require or (task.test_report or {}).get("dual_review_required") or (
+                (task.test_report or {}).get("dual_review_status") == "security_unconfigured_manual_only"):
             return
         try:
             await self.merge_task(task.id, actor="auto", note="设置已关闭人工审批，自动合并")
@@ -2414,18 +2505,24 @@ class Engine:
                     raise EngineError("执行角色已失去权限，请重新检查任务", "permission_denied", 409)
                 head = await git_ops.rev_parse(project.path, task.branch)
                 plan = await db.get(Plan, task.plan_id) if task.plan_id else None
-                if plan and plan.planner == "ceo-v2" and plan.raw.get("delegated_dot"):
+                is_ceo = bool(plan and plan.planner == "ceo-v2" and plan.raw.get("delegated_dot"))
+                test_report = task.test_report or {}
+                if actor == "auto" and test_report.get("dual_review_status") == "security_unconfigured_manual_only":
+                    raise EngineError("未配置独立安全审查，必须由用户检查后合并", "permission_denied", 403)
+                _, files, _ = await git_ops.run_git(
+                    ["diff", "--name-only", "--no-renames", "-z", task.base_commit, head], cwd=project.path)
+                changed = [p for p in files.split("\0") if p]
+                if is_ceo or test_report.get("dual_review_required") or self._strict_risk(task, changed):
                     runs = list(await db.scalars(select(TaskRun).where(TaskRun.task_id == task.id)
                                                  .order_by(TaskRun.id.desc()).limit(3)))
                     if (actor == "auto" or await git_ops.rev_parse(project.path, project.base_branch) != task.base_commit
-                            or head != (task.test_report or {}).get("reviewed_head")
+                            or head != (test_report.get("reviewed_head") if is_ceo else test_report.get("dual_review_head"))
                             or [r.phase for r in runs] != ["audit", "security", "execute"]
+                            or len({r.role_id for r in runs}) != 3
                             or any(r.status != "succeeded" for r in runs)
                             or any((r.audit or {}).get("verdict") != "pass" for r in runs[:2])):
                         raise EngineError("需对当前提交完成安全预审、独立审计和人工批准", "permission_denied", 403)
-                _, files, _ = await git_ops.run_git(
-                    ["diff", "--name-only", "--no-renames", "-z", task.base_commit, head], cwd=project.path)
-                if find_violations([p for p in files.split("\0") if p], task.allowed_paths):
+                if find_violations(changed, task.allowed_paths):
                     raise EngineError("分支包含工作范围外的修改", "scope_violation", 409)
                 sha = await git_ops.merge_branch(project.path, project.base_branch, head, message)
             except git_ops.DirtyWorktreeError as exc:

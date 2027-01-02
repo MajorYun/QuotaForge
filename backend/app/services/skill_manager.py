@@ -13,13 +13,11 @@ important changes append a redacted security audit event.
 """
 from __future__ import annotations
 
-import asyncio
 import difflib
 import hashlib
 import json
 import re
 import shutil
-import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -273,9 +271,9 @@ def _record_dict(rec: SkillRecord) -> dict[str, Any]:
         "dependencies": list(rec.dependencies or []),
         "permissions": list(rec.permissions or []),
         "platforms": list(rec.platforms or ["windows", "macos", "linux"]),
-        "status": "installed",
-        "enabled": True,
-        "note": rec.note or "由 QuotaForge 托管安装（本机目录 / zip 导入 / Git 克隆），未经过第三方安全审核。",
+        "status": "installed" if get_settings().allow_mock else "quarantined",
+        "enabled": bool(get_settings().allow_mock),
+        "note": (rec.note or "托管技能文件可查看与编辑") + ("" if get_settings().allow_mock else "；工件与权限待核验，暂不注入真实模型。"),
         "managed": True,
         "writable": True,
         "current_version": rec.version,
@@ -372,27 +370,13 @@ async def install_from_zip(db: AsyncSession, data: bytes, **kwargs: Any) -> dict
 
 
 async def install_from_git(db: AsyncSession, url: str, ref: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    # A git clone may invoke credential helpers, filters, or fetch arbitrary hosts.
+    # Metadata review alone never authorizes that operation. Local owner-selected
+    # directory/zip imports remain available for inspection, not execution.
     url = (url or "").strip()
     if not re.match(r"^(https?://|ssh://|git@|file://)", url):
         raise HTTPException(status_code=400, detail="仅支持 http(s)://、ssh://、git@ 或 file:// 形式的 Git 地址")
-    tmp_root = (get_settings().data_dir / "tmp").resolve()
-    tmp = tmp_root / f"skill-git-{new_id()}"
-    try:
-        args = ["git", "clone", "--depth", "1"]
-        if ref:
-            args += ["--branch", ref]
-        args += [url, str(tmp)]
-        proc = await asyncio.to_thread(subprocess.run, args, capture_output=True, text=True, timeout=120)
-        if proc.returncode != 0:
-            msg = (proc.stderr or proc.stdout or "git clone 失败").strip().splitlines()[-1][:300]
-            raise HTTPException(status_code=400, detail=f"无法克隆技能仓库：{msg}")
-        kwargs.setdefault("source", "git")
-        kwargs.setdefault("source_ref", f"{url}{' @ ' + ref if ref else ''}")
-        return await install_from_dir(db, tmp, **kwargs)
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=400, detail="克隆技能仓库超时") from None
-    finally:
-        _clean_dir(tmp)
+    raise HTTPException(status_code=403, detail="Git 技能拉取暂未开放：需实现来源、工件与权限核验。可手动导入本机目录或 ZIP 进行查看和编辑，但暂不自动交给模型执行。")
 
 
 def export_zip(db_key: str) -> tuple[bytes, str]:

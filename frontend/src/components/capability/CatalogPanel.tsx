@@ -76,7 +76,7 @@ export function CatalogPanel() {
     onSuccess: (res) => {
       setInstallTarget(null)
       setFormError('')
-      toast('success', '已从可信来源安装', `${res.record.name} · ${res.kind}`)
+      toast('success', res.record.status === 'quarantined' ? '已登记，等待工件与权限核验' : '已从来源导入', `${res.record.name} · ${res.kind}`)
       invalidate()
     },
     onError: (err) => setFormError(errorMessage(err)),
@@ -197,6 +197,7 @@ export function CatalogPanel() {
               <li key={rec.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                 <span className="mono min-w-0 flex-1 truncate text-[12px] text-text">{rec.name}</span>
                 <span className="badge">{rec.kind}</span>
+                {rec.status === 'quarantined' && <span className="badge badge-warn">待核验 · 未启用</span>}
                 <span className="min-w-0 truncate text-[11px] text-text-faint" title={rec.source_name}>
                   {rec.source_name}
                 </span>
@@ -215,7 +216,7 @@ export function CatalogPanel() {
         open={!!installTarget}
         onClose={() => setInstallTarget(null)}
         title={installTarget ? `从目录安装 · ${installTarget.name}` : '安装扩展'}
-        description="后端会再次校验来源审核状态（仅 reviewed / trusted_builtin 允许安装），并记录安装文件清单；不会执行扩展代码。"
+        description="已审核来源可导入本地文件或登记配置。当前生产第三方工件与权限核验链未完成，登记不等于可执行。"
         className="max-w-[560px]"
         footer={
           <>

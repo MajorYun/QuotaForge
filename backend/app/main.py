@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.datastructures import Headers
 
-from .api import capability, devtools_ext, extensions, git_ext, harness, lifecycle, model_pool, projects, providers, quota, security, tasks, teams, terminal, usage, ws
+from .api import budgets, capability, devtools_ext, extensions, git_ext, harness, lifecycle, model_pool, projects, providers, quota, security, tasks, teams, terminal, usage, ws
 from .config import get_settings
 from .db import SessionLocal, dispose_engine
 from .events import bus
@@ -118,6 +118,7 @@ def create_app() -> FastAPI:
 
     app.include_router(providers.router)
     app.include_router(model_pool.router)
+    app.include_router(budgets.router)
     app.include_router(teams.router)
     app.include_router(projects.router)
     app.include_router(tasks.router)

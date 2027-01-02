@@ -1,5 +1,7 @@
 import type {
   Account,
+  BudgetOverview,
+  BudgetUnit,
   AccountUsageResponse,
   Artifact,
   CommandRunResult,
@@ -239,6 +241,14 @@ export const api = {
 
   // ---- providers / models / accounts ----
   providerKinds: () => request<{ kinds: ProviderKindSpec[] }>('GET', '/api/providers/kinds'),
+  budgets: () => request<BudgetOverview>('GET', '/api/budgets'),
+  setBudgetPolicy: (payload: {scope:string;scopeId:number|null;unit:BudgetUnit;window:string;cap:number|null;confirmed:boolean}) =>
+    request('PUT','/api/budgets/policies',payload),
+  setBudgetBounds: (payload: {providerId:number;bounds:Partial<Record<BudgetUnit,number>>;confirmed:boolean}) =>
+    request('PUT','/api/budgets/bounds',payload),
+  reconcileBudget: (payload:{callId:string;actual:number;evidence:string;confirmed:boolean}) =>
+    request('POST','/api/budgets/reconcile',payload),
+
   providers: () => request<{ providers: Provider[] }>('GET', '/api/providers'),
   createProvider: (payload: Record<string, unknown>) => request<Provider>('POST', '/api/providers', payload),
   updateProvider: (id: number, payload: Record<string, unknown>) => request<Provider>('PATCH', `/api/providers/${id}`, payload),
