@@ -401,6 +401,7 @@ class WorkBuddyAdapter(ProviderAdapter):
         session_id = provisional_sid
         last_text = ""
         result_text = ""
+        result_seen = False
         usage_seen = False
         error_seen = False
         stderr_tail: list[str] = []
@@ -457,8 +458,13 @@ class WorkBuddyAdapter(ProviderAdapter):
                         for block in content:
                             btype = block.get("type")
                             if btype == "text" and block.get("text"):
-                                last_text = str(block["text"])
-                                yield ProviderEvent("message", last_text[:4000], data={"text": last_text})
+                                text = str(block["text"])
+                                if roots is None:
+                                    last_text = text
+                                # A delegated progress message is informational only;
+                                # do not store an unbounded second copy of its payload.
+                                visible = text if roots is None else text[:4000]
+                                yield ProviderEvent("message", text[:4000], data={"text": visible})
                             elif btype == "thinking":
                                 yield ProviderEvent("thinking", str(block.get("thinking") or "")[:1000])
                             elif btype == "tool_use":
@@ -479,7 +485,12 @@ class WorkBuddyAdapter(ProviderAdapter):
                                 )
                     elif etype == "result":
                         subtype = evt.get("subtype")
-                        result_text = str(evt.get("result") or last_text or "")
+                        result_seen = True
+                        # Only the official terminal result field is an artifact.
+                        # Delegated tasks must not silently promote assistant dialogue,
+                        # tool controls, or thinking into final content.
+                        final_value = evt.get("result")
+                        result_text = (final_value if isinstance(final_value, str) else "") if roots is not None else str(final_value or last_text or "")
                         parsed = parse_result_event(evt)
                         result_usage = parsed
                         if parsed.get("session_id"):
@@ -531,6 +542,10 @@ class WorkBuddyAdapter(ProviderAdapter):
                                 data={"code": code, "retryable": code in ("rate_limited", "provider_error", "timeout"),
                                       "auth_required": code == "auth_expired"},
                             )
+                        elif roots is not None and not result_text.strip():
+                            error_seen = True
+                            yield ProviderEvent("error", "WorkBuddy 最终事件未提供独立文本交付",
+                                                data={"code": "delivery_final_missing", "retryable": False})
                         else:
                             yield ProviderEvent("result", result_text[:500] or "WorkBuddy 执行结束",
                                                 data={"text": result_text, "session_id": session_id,
@@ -559,7 +574,10 @@ class WorkBuddyAdapter(ProviderAdapter):
             unregister_process(provisional_sid, proc)
             unregister_process(session_id, proc)
 
-        if not error_seen and not result_text:
+        if roots is not None and not error_seen and not result_seen:
+            yield ProviderEvent("error", "WorkBuddy 未返回最终交付事件",
+                                data={"code": "delivery_final_missing", "retryable": False})
+        elif roots is None and not error_seen and not result_text:
             if not usage_seen:
                 yield ProviderEvent("log", "WorkBuddy 未返回用量信息")
             yield ProviderEvent("result", (last_text or "WorkBuddy 执行结束")[:500],

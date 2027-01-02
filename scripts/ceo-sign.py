@@ -35,7 +35,7 @@ def identity(path, create):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['init','proof','sign'])
+    parser.add_argument('action', choices=['init','proof','sign','pair-request','pair-status','routine'])
     parser.add_argument('path', type=Path)
     args = parser.parse_args()
     key = identity(args.path, args.action == 'init')
@@ -43,7 +43,10 @@ def main():
     result = dict(public=public.hex(), fingerprint=hashlib.sha256(public).hexdigest())
     if args.action == 'init':
         return result
-    d = json.loads(sys.stdin.buffer.read(16385))
+    raw = sys.stdin.buffer.read(32769)
+    if len(raw) > 32768:
+        raise ValueError
+    d = json.loads(raw)
     if not re.fullmatch(r'127\.0\.0\.1:[1-9][0-9]{0,4}', d['target']):
         raise ValueError
     if args.action == 'proof':
@@ -51,13 +54,34 @@ def main():
             raise ValueError
         payload = b'QuotaForge.CEO.pair.v2\n' + (d['target']+'\n'+d['challenge']).encode()
         return dict(result, proof=key.sign(payload).hex())
-    if set(d) != {'target','grant','project','team','op','args'}:
-        raise ValueError
+    if args.action in ("pair-request", "pair-status"):
+        if set(d) != {"target"}:
+            raise ValueError
+        d.update(public=public.hex(), action="request" if args.action == "pair-request" else "status")
+        route = "pair-v3"
+        domain = b"QuotaForge.CEO.v3\nPOST\n/api/ceo/v3/pair\n"
+        limit = 32768
+    elif args.action == "routine":
+        if set(d) != {"target","grant","op","args"} or type(d["args"]) is not dict:
+            raise ValueError
+        route = "routine-v3"
+        domain = b"QuotaForge.CEO.v3\nPOST\n/api/ceo/v3\n"
+        limit = 32768
+    else:
+        if set(d) != {'target','grant','project','team','op','args'}:
+            raise ValueError
+        route = None
+        domain = b'QuotaForge.CEO.v2\nPOST\n/api/ceo/v2\n'
+        limit = 8192
     d.update(nonce=secrets.token_hex(16), time=int(time.time()))
     body = json.dumps(d, ensure_ascii=False, separators=(',',':'), sort_keys=True, allow_nan=False).encode()
-    if len(body) > 8192:
+    if len(body) > limit:
         raise ValueError
-    return dict(body=body.hex(), signature=key.sign(b'QuotaForge.CEO.v2\nPOST\n/api/ceo/v2\n'+body).hex())
+    response = dict(body=body.hex(), signature=key.sign(domain+body).hex())
+    if route:
+        response["route"] = route
+    return response
+
 
 
 if __name__ == '__main__':

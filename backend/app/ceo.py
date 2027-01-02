@@ -408,6 +408,14 @@ def install(app, port, log, vault):
         return dict(active=True, target=target, persistent=active["spec"]["persistent"], pairs=active["spec"]["pairs"],
                     **{k: active[k] for k in ("id", "client", "project", "team", "end", "ops")})
 
+    def disable_legacy():
+        nonlocal loaded
+        invalidate()
+        loaded = True
+        store.clear()
+
+    app.state.ceo_disable_legacy = disable_legacy
+
     @app.post("/api/desktop/ceo", include_in_schema=False)
     async def owner(request: Request):
         nonlocal challenge, loaded
@@ -435,6 +443,8 @@ def install(app, port, log, vault):
                     return {"ready":True,"models":compatibility}
                 if action!="pair" or not challenge or challenge[1]<=time.monotonic():
                     raise GrantError("配对码已过期或已用完，请生成新的配对码")
+                if getattr(app.state, "ceo_routine_blocks_legacy", lambda: False)():
+                    raise GrantError("新版授权仍有效，请先在新版授权中撤销")
                 public,fingerprint,proof = data.pop("public",""),data.pop("fingerprint",""),data.pop("proof","")
                 prepared = await prepare(data)
                 issued,challenge = challenge,None
@@ -447,6 +457,8 @@ def install(app, port, log, vault):
                     Ed25519PublicKey.from_public_bytes(raw).verify(bytes.fromhex(proof),PAIR_DOMAIN+(target+"\n"+issued[0]).encode())
                 except Exception:
                     raise GrantError("客户端证明不匹配；请核对指纹后重新生成配对码") from None
+                if getattr(app.state, "ceo_routine_blocks_legacy", lambda: False)():
+                    raise GrantError("新版授权已经生效，请先撤销新版授权")
                 invalidate()
                 if store.path.exists():
                     store.clear()

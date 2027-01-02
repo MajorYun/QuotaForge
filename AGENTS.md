@@ -210,3 +210,6 @@ Delegated execution changes require test_delegation.py alongside runtime and des
 Windows 签名更新候选的部署和验收见 [SIGNED-UPDATES](docs/SIGNED-UPDATES.md)。
 
 CEO v2 的授权、撤销、双审和配对测试见 [CEO-V2](docs/CEO-V2.md) 与 backend/tests/test_ceo_v2.py。仅用临时密钥、隔离 Git 和模拟提供方。
+
+
+CEO v3 的日常授权、签名转发及真实业务范围见 [CEO-V3](docs/CEO-V3.md)。修改授权/受限交付须同步 API 契约，运行 test_ceo_routine.py、test_ceo_routine_ops.py、test_ceo_routine_execution.py、test_ceo_transport.py、test_delegation.py、test_ceo_v2.py、test_runtime.py 与相关前端测试。不得使用真实用户配置、密钥或实际订阅额度进行默认测试。

@@ -1,8 +1,9 @@
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
 import { togglePoolGroup, canTogglePoolGroup } from '../../lib/ceoModelPool'
 import { isDesktopSession } from '../../lib/desktopSession'
+import { CeoRoutinePanel, useRoutineStatus } from './CeoRoutinePanel'
 
 type State = { scheduled:boolean; start:string; end:string; execute:boolean; tasks:number; requests:number; active: boolean; projects: number[]; accounts: number[]; seconds: number; mode: string }
 async function manage(action: string, data = {}): Promise<State> {
@@ -16,6 +17,15 @@ async function manage(action: string, data = {}): Promise<State> {
 export function DotPanel() {
   const dialog = useRef<HTMLDialogElement>(null)
   const [opened, setOpened] = useState(false)
+  const [legacy, setLegacy] = useState(false)
+  const routine = useRoutineStatus()
+  const seenPending = useRef<string>()
+  useEffect(()=>{
+    const pending = routine.data?.pending
+    if (routine.isError || !pending || pending.expires*1000<=Date.now() || seenPending.current===pending.id) return
+    seenPending.current = pending.id
+    if(dialog.current && !dialog.current.open){setOpened(true);dialog.current.showModal()}
+  },[routine.data?.pending,routine.isError])
   const [selected, setSelected] = useState<number[]>([])
   const [accounts, setAccounts] = useState<number[]>([])
   const [mode, setMode] = useState('read')
@@ -48,12 +58,14 @@ export function DotPanel() {
     } catch (e) { setError(String(e)) } finally { setBusy(false) }
   }
   return <>
-    <button className="btn" onClick={()=>{setOpened(true);dialog.current?.showModal();void state.refetch()}}>
-      奶龙授权
+    <button className="btn" onClick={()=>{setOpened(true);dialog.current?.showModal();void state.refetch();void routine.refetch()}}>
+      奶龙授权{!routine.isError && routine.data?.pending && <span className="ml-1 rounded bg-accent-soft px-1.5 py-0.5 text-xs font-semibold text-accent">待确认</span>}
     </button>
-    <dialog style={{maxHeight:'85dvh',maxWidth:'94vw',overflowY:'auto',overflowWrap:'anywhere'}} ref={dialog} onClose={()=>setOpened(false)} className="m-auto w-[460px] max-h-[80vh] overflow-auto rounded-xl border border-border bg-bg p-6 text-sm text-text shadow-xl backdrop:bg-black/40">
+    <dialog style={{maxHeight:'85dvh',maxWidth:'94vw',overflowY:'auto',overflowWrap:'anywhere'}} ref={dialog} onClose={()=>{setOpened(false);setLegacy(false)}} className="m-auto w-[560px] max-h-[80vh] overflow-auto rounded-xl border border-border bg-bg p-6 text-sm text-text shadow-xl backdrop:bg-black/40">
       <h2 className="text-base font-semibold">奶龙授权</h2>
-      {opened && <CeoPanel/>}
+      {opened && <CeoRoutinePanel status={routine}/>}
+      <details className="mt-4" open={legacy} onToggle={event=>setLegacy(event.currentTarget.open)}><summary>高级：旧版单项目授权（v2，独立功能）</summary>
+      {opened && legacy && <CeoPanel/>}</details>
       <details className="mt-4"><summary>旧版 Dot 本机授权（独立功能）</summary>
       <p className="my-3 text-text-muted">仅授权可信本机用户。默认不允许执行。重启失效。撤销后，已提交的任务和指令保留。</p>
       {state.isError ? <p role="alert">无法获取授权状态，请重启桌面端。</p> : active ?

@@ -36,7 +36,7 @@ class SessionGuard:
         else:
             public = (scope["method"] in ("GET","HEAD") and
                       (path == "/api/health" or not path.startswith(("/api", "/docs", "/openapi", "/redoc"))))
-            signed = path in ("/api/dot", "/api/ceo/v2") and scope["method"] == "POST"
+            signed = path in ("/api/dot", "/api/ceo/v2", "/api/ceo/v3/pair", "/api/ceo/v3") and scope["method"] == "POST"
             auth = headers.get("x-qf-desktop", "").encode("latin1")
             if not local or not (public or signed or hmac.compare_digest(auth, self.token.encode())):
                 return await JSONResponse({"detail":"Desktop session required"}, status_code=403)(scope,receive,send)

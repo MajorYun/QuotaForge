@@ -292,7 +292,7 @@ async def test_revoke_in_flight_rolls_back(client, project_tmp, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("critical,edit", [(True, None), (False, None), (False, "pass"), (False, "fail")])
+@pytest.mark.parametrize("critical,edit", [(True, None), (False, None), (False, "pass"), (False, "fail"), (False, "invalid_delivery")])
 async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical, edit):
     calls = []
 
@@ -305,7 +305,8 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
                 if edit:
                     assert "ORIGINAL" in req.description
                     text = json.dumps({"backend/src/a.py": "a = 1" if edit == "pass" else "a = 9",
-                                       "frontend/src/b.ts": "export const b = 2"})
+                                       "frontend/src/b.ts": ("<｜DSML｜invoke>" if edit == "invalid_delivery"
+                                                             else "export const b = 2")})
             else:
                 issues = [{"severity": "critical", "file": "src/a.py", "message": "缺少边界检查",
                            "advice": "增加范围校验"}] if critical else []
@@ -376,6 +377,18 @@ async def test_two_file_security_gate(client, project_tmp, monkeypatch, critical
 
         result = await wait_until(done, timeout=15, desc="security review")
         evidence = await call("evidence", t)
+        if edit == "invalid_delivery":
+            assert result["status"] == "failed" and calls == ["developer"], result
+            async with SessionLocal() as db:
+                row = await db.get(Task, t)
+                assert row.error_code == "delivery_protocol_markup" and row.retry_count == 0
+                wt = Path(row.worktree_path)
+            assert (wt/"backend/src/a.py").read_text() == "a = 0 # ORIGINAL"
+            assert (wt/"frontend/src/b.ts").read_text() == "export const b = 0"
+            assert (root/"backend/src/a.py").read_text() == "a = 0 # ORIGINAL"
+            assert (await client.post(f"/api/tasks/{t}/approve")).status_code == 409
+            await owner("revoke")
+            return
         if edit:
             assert "ORIGINAL" in (root/"backend/src/a.py").read_text()
             assert evidence["verification"]["functional_tests"] == ("passed" if edit == "pass" else "failed"), evidence

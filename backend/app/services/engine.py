@@ -87,7 +87,18 @@ def parse_audit_verdict(text: str | None, *, strict=False) -> dict | None:
     import json
 
     try:
-        data = json.loads(text[start:end+1])
+        if strict:
+            # Released/auto-reviewed tasks need a single genuine final
+            # object; never fish a verdict out of reasoning or tool markup.
+            from .delivery_protocol import no_protocol, unique_object
+            from ..providers.base import ProviderError
+            try:
+                no_protocol(text)
+                data = json.loads(text, object_pairs_hook=unique_object)
+            except ProviderError:
+                return None
+        else:
+            data = json.loads(text[start:end+1])
     except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
@@ -98,7 +109,7 @@ def parse_audit_verdict(text: str | None, *, strict=False) -> dict | None:
     issues: list[dict] = []
     if not isinstance(data.get("issues", []), list):
         return None
-    if strict and ("issues" not in data or not isinstance(data.get("summary"), str)
+    if strict and (set(data) != {"verdict","summary","issues"} or not isinstance(data.get("summary"), str)
                    or any(not isinstance(i, dict) or i.get("severity") not in ("critical","major","minor")
                           for i in data["issues"])):
         return None
@@ -143,6 +154,7 @@ class Engine:
         self.bus = bus
         self._active: dict[int, asyncio.Task] = {}
         self._control: dict[int, str] = {}
+        self.ceo_routine_leases: dict = {}
         self._loop_task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -1774,7 +1786,7 @@ class Engine:
     async def _audit_phase(self, db: AsyncSession, task: Task, project: Project, executor_role: Role,
                            wt_path: str, base_commit: str, diff: str, test_report: dict, exec_run: TaskRun, *, security: bool = False, required: bool = False) -> None:
         plan = await db.get(Plan, task.plan_id) if task.plan_id else None
-        gated = required or (plan and plan.planner == "ceo-v2" and (plan.raw or {}).get("delegated_dot"))
+        gated = required or (plan and plan.planner in ("ceo-v2", "ceo-v3") and (plan.raw or {}).get("delegated_dot"))
         reviewer = None
         if task.team_id:
             reviewer = await db.scalar(
@@ -2509,7 +2521,7 @@ class Engine:
                     raise EngineError("执行角色已失去权限，请重新检查任务", "permission_denied", 409)
                 head = await git_ops.rev_parse(project.path, task.branch)
                 plan = await db.get(Plan, task.plan_id) if task.plan_id else None
-                is_ceo = bool(plan and plan.planner == "ceo-v2" and plan.raw.get("delegated_dot"))
+                is_ceo = bool(plan and plan.planner in ("ceo-v2", "ceo-v3") and plan.raw.get("delegated_dot"))
                 test_report = task.test_report or {}
                 if actor == "auto" and test_report.get("dual_review_status") == "security_unconfigured_manual_only":
                     raise EngineError("未配置独立安全审查，必须由用户检查后合并", "permission_denied", 403)

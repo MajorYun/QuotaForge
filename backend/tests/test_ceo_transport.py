@@ -136,7 +136,84 @@ async def test_input_and_runner_integrity(tmp_path):
     sample.write_text("secret = 'example'")
     with pytest.raises(PermissionError):
         ceo_scope.inspect(tmp_path, "tests/a.py", True)
+    sample.write_text("ＴＯＫＥＮ＝example",encoding="utf8")
+    with pytest.raises(PermissionError):
+        ceo_scope.inspect(tmp_path, "tests/a.py", True)
     if os.name == "posix":
         (tmp_path / "backend").symlink_to(tmp_path / "tests", target_is_directory=True)
         with pytest.raises(PermissionError):
             ceo_scope.inspect(tmp_path, "backend/new.py", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="cloud signer requires POSIX private storage")
+async def test_v3_device_signed_loopback_relay(client, project_tmp, tmp_path):
+    """The actual signer and packaged entrypoint relay, not a mocked HTTP client."""
+    team=await create_team(client,"v3-relay")
+    project=await create_project(client,project_tmp,"v3-relay",team["id"])
+    pins={}
+    vault=SimpleNamespace(get_password=lambda s,k:pins.get((s,k)),
+                          set_password=lambda s,k,v:pins.update({(s,k):v}))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0))
+        port=probe.getsockname()[1]
+    target=f"127.0.0.1:{port}"
+    folder=tmp_path/"routine-signer"
+    folder.mkdir(mode=0o700)
+    key=folder/"ceo"
+
+    async def cli(op,data=None,deny=False):
+        args=[str(ROOT/"frontend/desktop/backend_entry.py"),"--ceo-forward"] if op=="relay" else [
+            "-I",str(ROOT/"scripts/ceo-sign.py"),op,str(key)]
+        proc=await asyncio.create_subprocess_exec(sys.executable,*args,stdin=-1,stdout=-1,stderr=-1,cwd=tmp_path,
+            env={"PATH":os.environ["PATH"],"QF_PORT":str(port),"PYTHONPATH":str(ROOT/"backend")})
+        out,err=await asyncio.wait_for(proc.communicate(json.dumps(data).encode()),15)
+        assert (proc.returncode!=0)==deny,(op,err)
+        return json.loads(out) if out else None
+
+    @asynccontextmanager
+    async def desktop():
+        app=create_app()
+        app.state.engine=client.app_engine
+        token=secrets.token_hex(32)
+        protect(app,token,port,vault)
+        server=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=port,lifespan="off",
+            access_log=False,proxy_headers=False,log_config=None))
+        running=asyncio.create_task(server.serve())
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    await asyncio.sleep(.02)
+            async with httpx.AsyncClient(base_url="http://"+target,trust_env=False) as h:
+                async def owner(action,**kwargs):
+                    r=await h.post("/api/desktop/ceo-v3",headers={"x-qf-desktop":token},json=dict(action=action,**kwargs))
+                    assert r.status_code==200,r.text
+                    return r.json()
+                yield owner
+        finally:
+            server.should_exit=True
+            await running
+
+    identity=await cli("init")
+    async with desktop() as owner:
+        signed=await cli("pair-request",{"target":target})
+        request=await cli("relay",signed)
+        assert request["fingerprint"]==identity["fingerprint"] and request["grant"] is None
+        assert (await cli("relay",signed,deny=True))["code"]=="pair_denied"
+        status=await owner("status")
+        p=status["pending"]
+        grant=await owner("allow",pending=p["id"],fingerprint=p["fingerprint"],preview=p["preview"],
+                          projects=[project["id"]],accounts=[],tests=[],minutes=0,taskLimit=2)
+        gid=grant["grant"]["id"]
+        query=dict(target=target,grant=gid,op="project.list",args={})
+        signed=await cli("routine",query)
+        assert (await cli("relay",signed))[0]["id"]==project["id"]
+        assert (await cli("relay",signed,deny=True))["code"]=="operation_denied"
+        # Relay cannot proxy another endpoint even with a valid envelope.
+        assert await cli("relay",dict(signed,route="/api/accounts"),deny=True) is None
+    async with desktop() as owner:
+        assert (await cli("relay",await cli("pair-status",{"target":target})))["grant"]["id"]==gid
+        assert (await cli("relay",signed,deny=True))["code"]=="operation_denied"
+        assert await cli("relay",await cli("routine",query))
+        await owner("forget")
+        assert (await cli("relay",await cli("routine",query),deny=True))["code"]=="operation_denied"

@@ -502,3 +502,8 @@ npm run desktop:build      # 等价于 npx tauri build
 - **设置 → 关于**：桌面端新增「关闭窗口行为」（退出 / 最小化到托盘，`close_behavior`）；`Updates` 面板显示版本、通道（`stable/preview`，localStorage `qf.updateChannel` 兼容旧 `qf.preview`）、来源 `MajorYun/QuotaForge`、可用版本/变更、缓存是否过期、错误码与 `retryAt`、304 复用徽标；仅能力允许时可确认更新。
 - **Tauri 壳**（`src-tauri/src/lib.rs`，未在本机编译，见下）：单实例互斥（`Local\QuotaForge.Desktop.SingleInstance.V1`，二次启动激活已有窗口）；托盘 `main-tray`（恢复/查看任务/显式退出，tooltip 含状态与活动任务数）；`CloseRequested` 仅在 `close_behavior=tray` 且托盘可用且非 `draining/exited` 时隐藏；托盘创建失败不隐藏窗口；每 2 秒轮询 `/api/lifecycle/state` 同步状态，`phase=exited` 才 `app.exit(0)`；退出/更新互斥由后端 `reserve_update` 保证。
 - **验证**：`frontend/src/components/Updates.test.tsx` 4 项通过；TypeScript 编译通过；Vitest 全部通过；Playwright 6 spec / 13 条 E2E 全部通过。`cargo test --locked --offline` 因本机无 `cargo` 记 `not_run`；Windows 真机安装、托盘、DPIU 与签名更新验收为后续实测项（见 `docs/SIGNED-UPDATES.md`）。
+
+
+## 奶龙日常授权 v3（开发候选）
+
+顶部「奶龙授权」可显示待确认申请；首次设备核对完整签名指纹，已经信任的设备只需一次确认当前项目根和账号组。项目内的普通新增/已有文件及组内可用模型由奶龙按任务选择，不要求主人逐个勾选文件或模型。范围变化不会自动扩大旧申请；授权额度包含任务次数及可选结束时间，固定项目测试默认关闭。撤销日常授权与取消设备信任分别操作，旧版入口折叠，状态错误不得降级为不受限权限。完整约束见 [CEO-V3](CEO-V3.md)。

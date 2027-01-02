@@ -4,6 +4,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import unicodedata
 
 from ..command_guard import run_verify_command
 from ..providers.workspace_tools import safe_path
@@ -44,8 +45,11 @@ def inspect(root, rel, exists):
     text = raw.decode("utf8")
     require(len(raw) <= 32768 and "\0" not in text)
     if rel != TEST:
-        require(redact(text) == text and not re.search(
-            r"(?i)BEGIN .*PRIVATE KEY|(?:secret|token|password|api[_-]?key|authorization)\s*['\"]?\s*[:=]\s*['\"]?\S+", text))
+        normalized = unicodedata.normalize("NFKC",text)
+        for value in (text, normalized):
+            require(redact(value) == value and not re.search(
+                r"(?i)BEGIN .*PRIVATE KEY|(?:secret|token|password|api[_-]?key|authorization)\s*['\"]?\s*[:=]\s*['\"]?\S+",
+                value))
     return hashlib.sha256(raw).hexdigest(), text
 
 

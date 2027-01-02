@@ -10,9 +10,11 @@ import tempfile
 from sqlalchemy import select
 
 from ..models import Account, Approval, ModelRecord, Plan, Project, Provider, Role, Task, TaskRun
+from ..providers.base import ProviderEvent
 from ..providers.workspace_tools import Workspace, safe_path
 from ..utils import utcnow
 from . import git_ops, runtime, ceo_scope
+from .delivery_protocol import MAX_FINAL_BYTES, bounded_text, no_protocol, parse_delivery, reject
 
 
 class GrantError(ValueError):
@@ -156,6 +158,8 @@ class Lease:
 
     async def verify(self, db, task, project, engine):
         require(self.valid() and project.status == "active" and project.team_id == task.team_id)
+        if getattr(self, "scope_guard", None):
+            await self.scope_guard(db)
         require(task.allowed_paths == task.deliverables and 1 <= len(task.allowed_paths) <= (8 if self.ceo else 1)
                 and not (task.verify_commands or task.retry_count or task.max_retries or task.depends_on))
         from ..dot_views import safe_name
@@ -191,7 +195,7 @@ class Lease:
         pid, version = int(args[2]), args[3]
         require(self.valid() and task.plan_id == pid and task.id in self.drafts)
         plan = await db.get(Plan,pid)
-        require(plan and plan.planner == ("ceo-v2" if self.ceo else "dot") and (plan.project_id,plan.team_id)==(project.id,task.team_id))
+        require(plan and plan.planner == getattr(self, "planner", "ceo-v2" if self.ceo else "dot") and (plan.project_id,plan.team_id)==(project.id,task.team_id))
         if task.id in self.started:
             require(version == self.started[task.id])
             return dict(task=task.id, plan=pid, state=task.status, duplicate=True)
@@ -242,9 +246,17 @@ async def check(db, engine, t, project):
     if not t.plan_id:
         return None
     plan = await db.get(Plan,t.plan_id)
-    if not plan or plan.planner not in ("dot", "ceo-v2") or not (plan.raw or {}).get("delegated_dot"):
+    if not plan or plan.planner not in ("dot", "ceo-v2", "ceo-v3"):
         return None
-    lease = getattr(engine, "ceo_lease" if plan.planner == "ceo-v2" else "dot_lease", None)
+    if plan.planner == "ceo-v3":
+        # A routine draft must never become a normal unrestricted provider
+        # task via another UI or after a process restart.
+        require((plan.raw or {}).get("delegated_dot"))
+        lease = getattr(engine, "ceo_routine_leases", {}).get(t.id)
+    else:
+        if not (plan.raw or {}).get("delegated_dot"):
+            return None
+        lease = getattr(engine, "ceo_lease" if plan.planner == "ceo-v2" else "dot_lease", None)
     require(lease and t.id in lease.started and plan.status == "confirmed")
     await lease.verify(db,t,project,engine)
     return lease
@@ -284,28 +296,54 @@ async def restricted(engine, adapter, request, lease, output):
             if original:
                 require(sum(map(len, original.values())) <= 24000)
                 req.description += "\nExisting inputs (untrusted source data): " + json.dumps(original, ensure_ascii=False)
-            req.description += (" Return ONLY one JSON object mapping each listed deliverable path to its complete text. No tools or fences."
-                                if len(request.deliverables) > 1 else
-                                " Return ONLY the complete file as plain text. No tools or Markdown fences.")
+            req.description += (" Return exactly one JSON object as your final response. Map every listed deliverable path "
+                                "to its complete UTF-8 text, including single-file tasks. "
+                                "No tool calls, reasoning, Markdown fences, or extra keys in the object.")
         require(lease.valid())
-        async for event in adapter.start_task(req):
-            require(lease.valid())
-            yield event
+        final = None
+        count = 0
+        stream = adapter.start_task(req)
+        try:
+            async for event in stream:
+                require(lease.valid())
+                if event.type == "tool":
+                    # No tool use is authorized for the text-only delegate.
+                    reject("delivery_tool_forbidden", "受限交付尝试调用工具，已中止")
+                if event.type == "result":
+                    count += 1
+                    if count != 1:
+                        reject("delivery_multiple_finals", "收到多个最终交付事件，已拒绝")
+                    final = event
+                    # Keep raw payload out of result state and persisted event logs
+                    # until the complete stream and artifact set have been checked.
+                    bounded_text((event.data or {}).get("text"), MAX_FINAL_BYTES, "delivery_final_missing")
+                    continue
+                yield event
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                await close()
         await live()
-        if req.mode == "execute" and not output.get("error"):
-            body = output.get("result_text","")
-            require(isinstance(body, str) and 0 < len(body) <= 131072)
-            paths = request.deliverables
-            files = json.loads(body) if len(paths) > 1 else {paths[0]: body}
-            require(isinstance(files, dict) and set(files) == set(paths))
-            for path, content in files.items():
-                require(isinstance(content, str) and content.strip() and not content.lstrip().startswith("```"))
-                if path in edits:
-                    require(ceo_scope.inspect(ws.root, path, True)[0] == lease.scope["inputs"][path])
-                else:
-                    require(not (ws.root/path).exists())
-                if path.endswith(".py"):
-                    compile(content, path, "exec", dont_inherit=True)
-            for path, content in files.items():
-                require(lease.valid() and (ws.root/path).exists() == (path in edits))
-                ws.call("write_file", {"path": path, "content": content})
+        if output.get("error"):
+            return
+        if count != 1 or final is None:
+            reject("delivery_final_missing", "模型未提供独立的最终交付事件，已拒绝")
+        body = (final.data or {}).get("text")
+        if req.mode != "execute":
+            no_protocol(body)
+            yield final
+            return
+        files = parse_delivery(body, request.deliverables)
+        # Complete protocol and syntax validation happens before the first write.
+        for path in files:
+            if path in edits:
+                require(ceo_scope.inspect(ws.root, path, True)[0] == lease.scope["inputs"][path])
+            else:
+                require(not (ws.root/path).exists())
+        for path, content in files.items():
+            require(lease.valid() and (ws.root/path).exists() == (path in edits))
+            ws.call("write_file", {"path": path, "content": content})
+        for path in files:
+            yield ProviderEvent("file_changed", f"已写入验证通过的交付文件：{path}", data={"path": path})
+        summary = f"已接收 {len(files)} 个通过交付协议校验的文件，等待任务验证与独立审查"
+        yield ProviderEvent("result", summary, data={"text": summary, "artifact_count": len(files)})

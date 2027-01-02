@@ -11,9 +11,10 @@ SERVICE = "QuotaForge.CEO.v2"
 
 
 class Store:
-    def __init__(self, vault, target):
+    def __init__(self, vault, target, *, filename="ceo-v2.json", service=SERVICE):
         self.vault = vault
-        self.path = Path(get_settings().data_dir) / "ceo-v2.json"
+        self.path = Path(get_settings().data_dir) / filename
+        self.service = service
         self.slot = hashlib.sha256((str(self.path.absolute()) + target).encode()).hexdigest()
 
     def load(self):
@@ -22,7 +23,7 @@ class Store:
         if self.path.is_symlink() or self.path.stat().st_size > 524288:
             raise PermissionError
         raw = self.path.read_bytes()
-        if self.vault.get_password(SERVICE, self.slot) != hashlib.sha256(raw).hexdigest():
+        if self.vault.get_password(self.service, self.slot) != hashlib.sha256(raw).hexdigest():
             raise PermissionError
         return json.loads(raw)
 
@@ -32,7 +33,7 @@ class Store:
         try:
             self.path.unlink(missing_ok=True)
         finally:
-            self.vault.set_password(SERVICE, self.slot, "revoked")
+            self.vault.set_password(self.service, self.slot, "revoked")
 
     def save(self, state):
         raw = json.dumps(state, separators=(",", ":"), sort_keys=True).encode()
@@ -43,6 +44,6 @@ class Store:
             f.flush()
             os.fsync(f.fileno())
         os.replace(f.name, self.path)
-        self.vault.set_password(SERVICE, self.slot, hashlib.sha256(raw).hexdigest())
+        self.vault.set_password(self.service, self.slot, hashlib.sha256(raw).hexdigest())
         if self.load() != state:
             raise PermissionError

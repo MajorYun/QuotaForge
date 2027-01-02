@@ -180,8 +180,10 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
             vault.delete_password(SERVICE, str(port))
 
     if desktop:
-        from . import ceo
+        app.state.ceo_disable_legacy_dot = clear
+        from . import ceo, ceo_routine
         ceo.install(app, port, log, vault)
+        ceo_routine.install(app, port, log, vault)
 
         @app.post("/api/desktop/dot", include_in_schema=False)
         async def manage(request: Request):
@@ -196,6 +198,8 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
             try:
                 action = data["action"]
                 if action == "enable":
+                    if getattr(app.state,"ceo_routine_blocks_legacy",lambda:False)():
+                        raise GrantError("新版日常授权仍有效；请先撤销新版授权")
                     if deadline > time.monotonic():
                         return JSONResponse({"error":"already active"}, status_code=409)
                     pairs = {int(p): int(t) for p,t in data["bindings"]}
@@ -215,6 +219,8 @@ def install(app, grants, write, ttl, key, vault, port, accounts=None, shares=(),
                         candidate = Lease(data,lambda: lease is candidate and current())
                         async with SessionLocal() as db:
                             await candidate.bind(db, list(pairs.values()), allowed)
+                    if getattr(app.state,"ceo_routine_blocks_legacy",lambda:False)():
+                        raise GrantError("新版日常授权已生效；旧版未开启")
                     clear()
                     key = secrets.token_hex(32)
                     vault.set_password(SERVICE, str(port), key)

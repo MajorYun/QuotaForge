@@ -37,17 +37,38 @@ class Vault:
 
 
 @pytest.mark.asyncio
-async def test_delegated(client, project_tmp, monkeypatch):
+@pytest.mark.parametrize("scenario", ["valid", "markup", "escaped_markup", "syntax", "duplicate",
+                                      "wrong_path", "two_finals", "no_final", "tool", "plain"])
+async def test_delegated(client, project_tmp, monkeypatch, scenario):
     calls=[]
     class Stub:
         async def start_task(self,req):
             assert not req.role_allowed_tools and not req.session_id
             calls.append(req.mode)
-            yield ProviderEvent("result",data={"text":"x = 7\n" if req.mode=="execute" else '{"passed":true,"summary":"ok","issues":[]}'})
+            if req.mode != "execute":
+                yield ProviderEvent("result", data={"text": '{"passed":true,"summary":"ok","issues":[]}'})
+                return
+            valid = json.dumps({"src/hello.py": "x = 7\n"})
+            yield ProviderEvent("message", "untrusted assistant text", data={"text": valid})
+            if scenario == "no_final":
+                return
+            if scenario == "tool":
+                yield ProviderEvent("tool", "unauthorized tool invocation", data={"tool": "Write"})
+            bodies = {
+                "valid": valid, "markup": 'x=7\n<｜DSML｜invoke name="Write">',
+                "escaped_markup": json.dumps({"src/hello.py": "# <｜DSML｜invoke>\nx=7"}),
+                "syntax": json.dumps({"src/hello.py": "x = @"}),
+                "duplicate": '{"src/hello.py":"x=1", "src/hello.py":"x=7"}',
+                "wrong_path": json.dumps({"src/other.py": "x=7"}),
+                "two_finals": valid, "tool": valid, "plain": "x=7",
+            }
+            yield ProviderEvent("result", data={"text": bodies[scenario]})
+            if scenario == "two_finals":
+                yield ProviderEvent("result", data={"text": valid})
     monkeypatch.setattr(engine,"build_adapter",lambda *a:Stub())
     monkeypatch.setattr(client.app_engine,"_should_sync_quota",lambda *a:False)
     team=await create_team(client,"stub")
-    p=await create_project(client,project_tmp,"synthetic",team["id"])
+    p=await create_project(client,project_tmp,"synthetic-" + scenario,team["id"])
     pid=p["id"]
     async with SessionLocal() as db:
         prov=Provider(kind="workbuddy",name="stub-only",display_name="Stub")
@@ -107,8 +128,22 @@ async def test_delegated(client, project_tmp, monkeypatch):
                 row=await db.get(Task,t)
                 if row.status not in ("pending","running","auditing"):
                     break
-        assert row.status=="awaiting_approval",(row.status,row.status_detail,calls)
         from pathlib import Path
+        if scenario != "valid":
+            codes = {
+                "markup": "delivery_protocol_markup", "escaped_markup": "delivery_protocol_markup",
+                "syntax": "delivery_syntax", "duplicate": "delivery_duplicate_path",
+                "wrong_path": "delivery_path_mismatch", "two_finals": "delivery_multiple_finals",
+                "no_final": "delivery_final_missing", "tool": "delivery_tool_forbidden",
+                "plain": "delivery_invalid_json",
+            }
+            assert row.status == "failed" and row.error_code == codes[scenario], (row.status, row.status_detail, calls)
+            assert not (Path(row.worktree_path)/"src/hello.py").exists()
+            assert not (Path(p["path"])/"src/hello.py").exists()
+            assert row.retry_count == 0 and calls == ["execute"]
+            await owner("revoke")
+            return
+        assert row.status=="awaiting_approval",(row.status,row.status_detail,calls)
         assert (Path(row.worktree_path)/"src/hello.py").read_text().strip()=="x = 7"
         assert not (Path(p["path"])/"src/hello.py").exists()
         assert len(calls)==2
@@ -123,3 +158,67 @@ async def test_delegated(client, project_tmp, monkeypatch):
         key=vault.key
         await rpc("execute",*args,code=403)
         await owner("revoke")
+
+def test_delivery_parser_preserves_exact_multiple_files():
+    from app.services.delivery_protocol import parse_delivery, DeliveryRejected
+
+    files = {"src/a.py": "a = '中文'\n", "src/b.py": "b = 2\n"}
+    assert parse_delivery(json.dumps(files, ensure_ascii=False), list(files)) == files
+    invalid_cases = [
+        ({"src/a.py": files["src/a.py"], "src/b.py": "b = @"}, "delivery_syntax"),
+        ({"src/a.py": files["src/a.py"], "src/b.py": "# <｜DSML｜invoke>\nb=2"}, "delivery_protocol_markup"),
+        ({"src/a.py": files["src/a.py"], "src/b.py": "界" * 15000}, "delivery_size"),
+        ({"src/a.py": files["src/a.py"], "src/b.py": "\0"}, "delivery_protocol_markup"),
+        ({"src/a.py": files["src/a.py"], "src/b.py": 7}, "delivery_invalid_content"),
+        ({"src/a.py": files["src/a.py"], "src/b.py": "\ud800"}, "delivery_encoding"),
+    ]
+    for invalid, code in invalid_cases:
+        with pytest.raises(DeliveryRejected) as exc:
+            parse_delivery(json.dumps(invalid), list(files))
+        assert exc.value.code == code and not exc.value.retryable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_result", [None, {}, "", "valid"])
+async def test_workbuddy_stream_separates_final_from_assistant(monkeypatch, tmp_path, terminal_result):
+    from types import SimpleNamespace
+    from app.providers import workbuddy
+    from app.providers.base import TaskRequest
+    import sys
+
+    adapter = workbuddy.WorkBuddyAdapter(SimpleNamespace(config={}))
+    monkeypatch.setattr(workbuddy, "delegated_binary", lambda *a, **kw: sys.executable)
+    monkeypatch.setattr(adapter, "_command", lambda *a: [sys.executable])
+
+    class FakeProc:
+        returncode = 0
+    proc = FakeProc()
+
+    async def spawn(*args, **kwargs):
+        return proc
+
+    answer = json.dumps({"src/hello.py": "x=7"})
+    async def stream(*args):
+        yield "stdout", json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "not an artifact"},
+            {"type": "text", "text": answer},
+        ]}})
+        if terminal_result is not None:
+            yield "stdout", json.dumps({"type": "result", "subtype": "success",
+                                       "result": answer if terminal_result == "valid" else terminal_result,
+                                       "usage": {"input_tokens": 10, "output_tokens": 5}})
+
+    monkeypatch.setattr(workbuddy, "spawn_cli", spawn)
+    monkeypatch.setattr(workbuddy, "stream_cli_lines", stream)
+    req = TaskRequest(1, 2, 3, mode="execute", worktree_path=str(tmp_path),
+                      context={"_delegated_cli_roots": [str(tmp_path)]})
+    events = [event async for event in adapter.start_task(req)]
+    assert any(e.type == "thinking" for e in events)
+    assert any(e.type == "message" for e in events)
+    finals = [e for e in events if e.type == "result"]
+    errors = [e for e in events if e.type == "error"]
+    if terminal_result == "valid":
+        assert len(finals) == 1 and finals[0].data["text"] == answer and not errors
+    else:
+        assert not finals and len(errors) == 1 and errors[0].data["code"] == "delivery_final_missing"
+        assert errors[0].data["retryable"] is False

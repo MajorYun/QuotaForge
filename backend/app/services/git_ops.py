@@ -37,6 +37,9 @@ async def run_git(args: list[str], cwd: str, check: bool = True, timeout: float 
     try:
         proc = await asyncio.create_subprocess_exec(
             "git",
+            # Project metadata is user-trusted, but QF itself never executes
+            # implicit local hooks or filesystem-monitor commands.
+            "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
             *args,
             cwd=cwd,
             stdout=asyncio.subprocess.PIPE,
@@ -197,14 +200,14 @@ async def untracked_files(cwd: str) -> list[str]:
 
 
 async def diff_text(cwd: str, base_commit: str, limit: int = 60000) -> str:
-    code, out, _ = await run_git(["diff", "--no-color", base_commit], cwd=cwd, check=False)
+    code, out, _ = await run_git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", base_commit], cwd=cwd, check=False)
     if code != 0:
         return ""
     return clip(out, limit)
 
 
 async def diff_stat(cwd: str, base_commit: str) -> dict:
-    code, out, _ = await run_git(["diff", "--numstat", base_commit], cwd=cwd, check=False)
+    code, out, _ = await run_git(["diff", "--no-ext-diff", "--no-textconv", "--numstat", base_commit], cwd=cwd, check=False)
     files = 0
     insertions = 0
     deletions = 0
@@ -218,7 +221,7 @@ async def diff_stat(cwd: str, base_commit: str) -> dict:
                 insertions += int(parts[0])
             if parts[1].isdigit():
                 deletions += int(parts[1])
-    code2, shortstat, _ = await run_git(["diff", "--shortstat", base_commit], cwd=cwd, check=False)
+    code2, shortstat, _ = await run_git(["diff", "--no-ext-diff", "--no-textconv", "--shortstat", base_commit], cwd=cwd, check=False)
     return {"files": files, "insertions": insertions, "deletions": deletions,
             "summary": shortstat.strip() if code2 == 0 else ""}
 

@@ -1,6 +1,6 @@
 [package]
 name = "quotaforge-desktop"
-version = "1.1.0-rc.5"
+version = "1.1.0-rc.6"
 description = "QuotaForge local-first AI team orchestration desktop shell"
 authors = ["QuotaForge"]
 edition = "2021"
