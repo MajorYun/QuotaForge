@@ -28,6 +28,64 @@ def proposal(team, slug="init-fixture", **kw):
             "directory":slug,"team":team,"name":"候选测试项目",**kw}
 
 
+def test_workspace_root_canonical_identity(monkeypatch):
+    # On Windows Actions the configured TEMP uses an actual DOS 8.3 path.
+    # The normalized long-name spelling must produce the exact same pin.
+    settings=get_settings()
+    raw=settings.workspace_dir
+    canonical=raw.resolve(strict=True)
+    actual,pin=init.root_identity()
+    assert actual==canonical
+    monkeypatch.setattr(settings,"workspace_dir",canonical)
+    assert init.root_identity()==(canonical,pin)
+
+
+def test_workspace_root_denies_traversal_and_reparse(tmp_path,monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    root=tmp_path.resolve(strict=True)/"workspace"
+    root.mkdir()
+    monkeypatch.setattr(get_settings(),"workspace_dir",root)
+    _,pin=init.root_identity()
+    monkeypatch.setattr(get_settings(),"workspace_dir",root/".."/root.name)
+    with pytest.raises(GrantError):
+        init.root_identity()
+    monkeypatch.setattr(get_settings(),"workspace_dir",root)
+    original_lstat=type(root).lstat
+
+    def reparse(self,*args,**kwargs):
+        info=original_lstat(self,*args,**kwargs)
+        if self==root:
+            return SimpleNamespace(st_mode=info.st_mode,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    # A directory reparse point that resolves back to the same location
+    # must still be blocked before any canonical-path comparison.
+    with monkeypatch.context() as patch:
+        patch.setattr(type(root),"lstat",reparse)
+        with pytest.raises(GrantError,match="重解析点"):
+            init.root_identity()
+    assert init.root_identity()==(root,pin)
+    root.rename(root.with_name("old-workspace"))
+    root.mkdir()
+    assert init.root_identity()[1]!=pin
+
+
+def test_workspace_root_rejects_actual_symlink(tmp_path,monkeypatch):
+    root=tmp_path.resolve(strict=True)/"workspace"
+    root.mkdir()
+    alias=root.with_name("alias")
+    try:
+        alias.symlink_to(root,target_is_directory=True)
+    except OSError:
+        pytest.skip("test filesystem does not permit symlink creation")
+    monkeypatch.setattr(get_settings(),"workspace_dir",alias)
+    with pytest.raises(GrantError,match="重解析点"):
+        init.root_identity()
+
+
 @pytest.mark.asyncio
 async def test_init_real_git_fixture(client,tmp_path,monkeypatch):
     t=await create_team(client,"init-team",empty_roles=True)

@@ -101,7 +101,19 @@ async def test_checkout_and_test_must_remain_authorized(tmp_path, tamper):
         await git_ops.run_git(["config", "--local", "core.autocrlf", "false"], cwd=str(root))
     elif tamper == "metadata":
         git = wt/".git"
-        git.write_text("gitdir: " + str(root/".git"/"unapproved-metadata") + "\n", encoding="utf8")
+        # Git for Windows hides the gitdir pointer; CREATE_ALWAYS on a
+        # hidden file fails before any security checks. Replace the actual
+        # pointer with a forged one, then restore the original fixture file.
+        saved = wt/".git-original-fixture"
+        git.rename(saved)
+        try:
+            git.write_text("gitdir: " + str(root/".git"/"unapproved-metadata") + "\n", encoding="utf8")
+            with pytest.raises((PermissionError, OSError)):
+                await ceo_scope.checkout_input(wt, root, REL, scope, snapshot=digest)
+        finally:
+            git.unlink(missing_ok=True)
+            saved.rename(git)
+        return
     else:
         (root/ceo_scope.TEST).write_bytes(TEST_LF.replace(b"\n", b"\r\n"))
         with pytest.raises(PermissionError):

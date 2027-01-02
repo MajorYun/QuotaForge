@@ -44,14 +44,33 @@ def require(ok, message="项目初始化授权无效"):
         raise GrantError(message)
 
 
+def _workspace_directories(path):
+    # Inspect each lexical component before resolving aliases. On Windows
+    # lstat, unlike a followed stat, also detects directory reparse points.
+    for item in [*reversed(path.parents), path]:
+        info = item.lstat()
+        require(stat.S_ISDIR(info.st_mode) and
+                not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                "工作区不得经过符号链接、联接点或其他重解析点")
+        safe_path(item)
+
+
 def root_identity():
     settings = get_settings()
     raw = settings.workspace_dir.absolute()
-    root = raw.resolve(strict=True)
-    require(root == raw and root.is_dir() and root != Path(root.anchor),
+    require(".." not in raw.parts and
+            (os.name != "nt" or re.fullmatch(r"[A-Za-z]:", raw.drive)),
             "工作区根目录已变动或不是受支持的本地目录")
-    for item in [*reversed(root.parents), root]:
-        safe_path(item)
+    _workspace_directories(raw)
+    root = raw.resolve(strict=True)
+    # Windows TEMP can be a legitimate DOS 8.3 path such as RUNNER~1.
+    # Only accept a different spelling on Windows if both directory chains
+    # are safe and the filesystem confirms the same actual directory.
+    require(root.is_dir() and root != Path(root.anchor) and
+            (root == raw or (os.name == "nt" and raw.samefile(root))) and
+            (os.name != "nt" or re.fullmatch(r"[A-Za-z]:", root.drive)),
+            "工作区根目录已变动或不是受支持的本地目录")
+    _workspace_directories(root)
     data = settings.data_dir.resolve()
     require(root != data and data not in root.parents and root not in data.parents,
             "工作区不能包含程序数据目录")

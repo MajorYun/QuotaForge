@@ -125,11 +125,19 @@ async def test_audit_recovery(client,project_tmp,monkeypatch,failure):
             assert not g["_post_commit"] and g["remaining"]==1
             assert calls==["developer","security_engineer","reviewer"]
             return
-        (wt/"src/new.py").write_text("b = 9\n")
+        # Restore exactly the delivered bytes, not text-mode output
+        # (which translates LF to CRLF on Windows and rightly changes the pin).
+        delivered = wt/"src/new.py"
+        original_bytes = delivered.read_bytes()
+        tampered = original_bytes.replace(b"3", b"9")
+        assert tampered != original_bytes
+        delivered.write_bytes(tampered)
         with pytest.raises(Exception):
             await business(db,e,g,"task.reaudit",{"task":tid,"prior":prior,"head":head})
         assert not g["_post_commit"]
-        (wt/"src/new.py").write_text("b = 3\n")
+        delivered.write_bytes(original_bytes)
+        assert delivered.read_bytes()==original_bytes
+        assert not await git_ops.is_dirty(str(wt))
         latest=await db.get(TaskRun,prior)
         reviewer=await db.get(Role,latest.role_id)
         old_prompt=reviewer.system_prompt

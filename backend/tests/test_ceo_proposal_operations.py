@@ -53,7 +53,8 @@ async def test_signed_one_shot_initialization(client,tmp_path,monkeypatch,revoki
     async with SessionLocal() as db:
         await connector(db)
     slug="signed-init-"+str(revoking).lower()
-    target=get_settings().workspace_dir/slug
+    # Owner views and DB store the checked canonical path, even with DOS 8.3 TEMP.
+    target=get_settings().workspace_dir.resolve(strict=True)/slug
     key,vault=Ed25519PrivateKey.generate(),fixture_vault()
     spec=make_proposal([],[],taskLimit=0,operations=["project.initialize","project.list","project.get"],
                        initializations=[proposal(team["id"],slug=slug)])
