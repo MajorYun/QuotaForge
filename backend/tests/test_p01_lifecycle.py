@@ -665,3 +665,31 @@ async def test_update_backup_refuses_when_busy_and_invalid_state(client, monkeyp
     bad_verify = await client.post("/api/updates/verify-install", json={
         "channel": "stable", "offer": {"version": "1.2.0"}, "confirmationId": "x"})
     assert bad_verify.status_code == 200 and bad_verify.json()["allowed"] is False
+
+
+@pytest.mark.asyncio
+async def test_release_manifest_redirects_are_bounded_and_pinned(client):
+    stable = update_gate.STABLE_MANIFEST_URL
+    tag = update_gate.DOWNLOAD_PREFIX + "v1.2.0/latest.json"
+    cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/123/example"
+    routes = {
+        stable: httpx.Response(302, headers={"location": tag}),
+        tag: httpx.Response(302, headers={"location": cdn}),
+        cdn: (200, _manifest()),
+    }
+    async with SessionLocal() as db:
+        async def run(routes):
+            transport, calls = _transport(routes)
+            result = await update_gate.check_update(
+                db, channel="stable", current_version="1.1.0", settings=get_settings(),
+                transport=transport, dry_state=True)
+            return result, [str(c.url) for c in calls]
+
+        ok, calls = await run(routes)
+        assert ok["state"] == "available" and calls == [stable, tag, cdn]
+        for destination in ("https://example.invalid/latest.json", "http://127.0.0.1/latest.json",
+                            tag.replace("/MajorYun/", "/other/"), cdn.replace("https:", "http:")):
+            denied, calls = await run({stable: httpx.Response(302, headers={"location": destination})})
+            assert denied["error"]["code"] == "manifest_untrusted" and calls == [stable]
+        denied, calls = await run({**routes, cdn: httpx.Response(302, headers={"location": cdn})})
+        assert denied["error"]["code"] == "manifest_untrusted" and calls == [stable, tag, cdn]

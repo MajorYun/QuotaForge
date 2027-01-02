@@ -164,3 +164,12 @@
 最终离线回归全部通过：后端 298 项（295 passed / 3 skipped）、真实 uvicorn+WS 冒烟 PASS、前端构建与 71 项 Vitest 通过、Playwright 13 条真实浏览器 E2E 全绿；迁移单头 `5e8c68bc826b`，旧库升级/降级/备份恢复演练通过。**未运行且不得称为已完成**的项目：Rust/Tauri 编译与单测（本机无 cargo）、Windows 真机安装与签名更新、真实 GitHub OAuth 联调、真实模型效果实验，以及独立第三方安全审查。
 
 本轮零真实付费调用、零用户数据/密钥上传。按第二轮明确授权，将仅推送该候选分支到 `MajorYun/QuotaForge`（不合并 main、不强推、不创建 Release、不发布安装包），供后续在具备 Rust 工具链与授权 Windows 实例的环境完成真机验收后再决定是否合并。
+
+
+## 11. 候选分支后续修复与验收（增量记录）
+
+- `70712e9` 修正取消/暂停与运行槽位竞争并增加确定性回归；`0b900b6`、`1b1520e` 修正 Tauri API 适配及互斥锁 guard 生命周期。
+- `1b1520e` 的[常规 CI](https://github.com/MajorYun/QuotaForge/actions/runs/53168905459)四项通过（含 Windows 桌面编译打包）；同一提交的[签名更新 E2E](https://github.com/MajorYun/QuotaForge/actions/runs/53168905352)失败于旧复选框定位。因此两项验收分别记录。
+- 本轮修正：向内置后端传递桌面壳实际的安装状态与构建公钥；仅接受固定仓库清单及 GitHub 资产 CDN 的有限跳转；让一次性旧安装包的后端与原生更新器使用同一个回环测试源；测试按更新通道、明确安装确认及团队逐角色绑定执行。真实签名、篡改拒绝、任务运行时拒装、覆盖安装、重启及数据库验证均保留。
+- 本提交的 GitHub Actions 结果以候选分支该 SHA 的 **CI** 与 **Windows signed update E2E** 为准；在两项全部完成前，不据此宣布更新已验收。本次不合并或发布。
+- 2027-01-02 独立 Linux 云主机检出 `1b1520e`、应用此补丁后，生命周期/更新定向回归 15/15 通过，后端全量回归 302 passed / 1 skipped（退出 0），真实服务与 WebSocket 端到端冒烟 PASS。Python 源码语法检查及 git diff --check 通过。此前两项受运行环境 SOCKS 代理变量干扰的测试，在仅回环环境重跑成功；未改断言。未在本次 Linux 环境执行 Windows/NSIS 安装或 Rust 构建。

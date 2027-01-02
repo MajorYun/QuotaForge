@@ -62,7 +62,7 @@ manifest = json.loads((target.parent / "latest.json").read_text("utf8"))
 assert manifest["version"] == version
 preview = "-" in version
 release_index = [{"tag_name": f"v{version}", "draft": False, "prerelease": preview,
-                  "assets": [{"name": "latest.json"}]}]
+                  "assets": [{"name": "latest.json"}, {"name": target.name}]}]
 asset = manifest["platforms"]["windows-x86_64"]
 remote = "https://github.com/MajorYun/QuotaForge/releases"
 asset["url"] = asset["url"].replace(remote, origin)
@@ -71,6 +71,10 @@ payload = target.read_bytes()
 replace(rust / "src/updates.rs", remote, origin)
 replace(rust / "src/updates.rs", "https://api.github.com/repos/MajorYun/QuotaForge/releases",
         origin + "/api/releases")
+# The sidecar now validates the same offer before invoking the native updater.
+# Rebase only the disposable OLD binary, not the signed target or its trust policy.
+gate = Path("backend/app/services/update_gate.py")
+replace(gate, "https://github.com/{REPO}/releases", origin)
 for file in (config, rust / "Cargo.toml", rust / "Cargo.lock", Path("backend/app/config.py")):
     replace(file, version, old)
 cfg = json.loads(config.read_text("utf8"))
@@ -84,6 +88,8 @@ cfg["app"]["windows"][0]["additionalBrowserArgs"] = (
 config.write_text(json.dumps(cfg), encoding="utf8")
 installer = build(old)
 os.environ.update(QF_DATA_DIR=str(root), QF_WORKSPACE_DIR=str(tmp / "work"),
+                  QF_ALLOW_MOCK="1", QF_LIVE_TOOLS="0",
+                  QF_GITHUB_ALLOW_LOCAL_STUB="1", QF_GITHUB_API_BASE=origin,
                   WEBVIEW2_USER_DATA_FOLDER=str(tmp / "webview"),
                   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--disable-gpu")
 subprocess.run([str(installer), "/S", f"/D={path}"], check=True, timeout=150)
@@ -95,7 +101,7 @@ class Feed(BaseHTTPRequestHandler):
     downloads = 0
 
     def do_GET(self):
-        if self.path == "/api/releases":
+        if urlsplit(self.path).path in ("/api/releases", "/repos/MajorYun/QuotaForge/releases"):
             data = json.dumps(release_index).encode()
         elif self.path in ("/latest/download/latest.json", f"/download/v{version}/latest.json"):
             data = json.dumps(manifest).encode()
@@ -185,26 +191,39 @@ def exercise(page):
     page.on("dialog", lambda d: d.accept() if d.type == "confirm" else d.dismiss())
 
     panel = page.locator("section").filter(has=page.get_by_role("heading", name="更新", exact=True))
-    channel = panel.get_by_label("包含预发布版本")
+    channel = panel.get_by_role("combobox", name="更新通道")
     check = panel.get_by_role("button", name="检查更新", exact=True)
-    channel.uncheck()
+    button = panel.get_by_role("button", name="确认并安装 v" + version, exact=True)
+
+    def check_offer():
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/updates/check"
+                                  and r.request.method == "POST") as event:
+            check.click()
+        response = event.value
+        assert response.ok, f"check returned HTTP {response.status}"
+        return response.json()
+
+    channel.select_option("stable")
     if preview:
         # A release candidate must NOT be offered on the stable channel,
         # even when the stable endpoint serves the very same signed manifest.
-        check.click()
-        panel.get_by_text("已是最新版本", exact=True).wait_for()
-        assert Feed.downloads == 0
-        channel.check()
+        refused = check_offer()
+        assert refused["state"] == "error" and refused["error"]["code"] == "manifest_untrusted"
+        panel.get_by_role("alert").filter(has_text="正式通道清单指向预发布版本").wait_for()
+        assert button.count() == 0 and Feed.downloads == 0
+        channel.select_option("preview")
 
     def install():
-        assert channel.is_checked() == preview
-        check.click()
+        assert channel.input_value() == ("preview" if preview else "stable")
+        offered = check_offer()
+        assert offered["state"] == "available" and offered["offer"]["version"] == version
+        assert offered["install"]["installAllowed"], offered["install"]["reason"]
         panel.get_by_text("Local update fixture", exact=True).wait_for()
-        panel.get_by_text("下载并安装 v" + version, exact=True).click()
+        button.click()
 
     install()
-    page.wait_for_function("""() => [...document.querySelectorAll('[role=status]')]
-        .some(e => /signature|verification|invalid encoding/i.test(e.textContent))""")
+    panel.get_by_role("alert").filter(has_text=re.compile(
+        r"signature|verification|invalid encoding", re.I)).wait_for()
     assert Feed.downloads == 1 and healthy(old)
     Feed.corrupt = False
 
@@ -219,7 +238,11 @@ def exercise(page):
     mock = next(p for p in api("providers")["providers"] if p["kind"] == "mock" and p["is_mock"])
     account = next(a for a in api("accounts")["accounts"] if a["provider_id"] == mock["id"])
     api(f"providers/{mock['id']}", {"config": {"step_delay": 3}}, "PATCH")
-    team = api("teams", {"name": "Fixture", "account_id": account["id"]})
+    role_keys = ["architect", "art_director", "developer", "qa", "reviewer", "release_engineer"]
+    bindings = [{"template_key": role, "provider_id": mock["id"], "account_id": account["id"]}
+                for role in role_keys]
+    team = api("teams", {"name": "Fixture", "bindings": bindings})
+    assert len(team["roles"]) == len(role_keys) and all(r["bound"] for r in team["roles"])
     project = api("projects", {"name": "fixture", "source": "new",
                                "path": str(tmp / "work/fixture"), "team_id": team["id"]})
     route = f"projects/{project['id']}"
@@ -231,7 +254,7 @@ def exercise(page):
 
     wait(lambda: "running" in states())
     install()
-    page.get_by_text("仍有任务运行", exact=False).first.wait_for()
+    panel.get_by_role("alert").filter(has_text="仍有任务运行").wait_for()
     assert Feed.downloads == 2 and healthy(old)
     wait(lambda: set(states()) == {"awaiting_approval"}, 360)
     with sqlite3.connect(db) as conn:

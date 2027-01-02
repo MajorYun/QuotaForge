@@ -415,6 +415,27 @@ def _make_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=False, trust_env=False)
 
 
+async def _get_manifest(client: httpx.AsyncClient, source: str, headers: dict) -> httpx.Response:
+    """GitHub redirects release assets. Follow only its canonical manifest and asset CDN."""
+    url = httpx.URL(source)
+    for hop in range(3):
+        response = await client.get(url, headers=headers, follow_redirects=False)
+        if response.status_code not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("location", "")
+        target = url.join(location)
+        tagged = re.fullmatch(rf"/{re.escape(REPO)}/releases/download/v([^/]+)/latest\.json", target.path)
+        same_manifest = (str(url) == STABLE_MANIFEST_URL and target.host == "github.com"
+                         and tagged and SAFE_VERSION_RE.fullmatch(tagged[1]) and not target.query)
+        asset_cdn = (url.host == "github.com" and target.host == "release-assets.githubusercontent.com"
+                     and target.path.startswith("/github-production-release-asset/"))
+        if (not location or hop == 2 or target.scheme != "https" or target.port not in (None, 443)
+                or target.userinfo or target.fragment or not (same_manifest or asset_cdn)):
+            raise UpdateGateError(502, "manifest_untrusted", "更新清单重定向超出受信来源，已拒绝")
+        url = target
+    raise AssertionError("unreachable")
+
+
 def offer_digest(offer: dict) -> str:
     keys = ("version", "sha256", "url", "signature", "channel", "arch", "repository")
     raw = json.dumps({k: offer.get(k, "") for k in keys}, sort_keys=True, separators=(",", ":"))
@@ -575,7 +596,9 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
         if use_etag and cached and cached.get("manifestUrl") == url and cached.get("etag"):
             hdrs["If-None-Match"] = str(cached["etag"])
         try:
-            resp = await client.get(url, headers=hdrs)
+            resp = await _get_manifest(client, url, hdrs)
+        except UpdateGateError as exc:
+            return None, {"code": exc.code, "message": exc.message}, False
         except Exception as exc:  # noqa: BLE001
             return None, classify_exception(exc), False
         if resp.status_code == 304:

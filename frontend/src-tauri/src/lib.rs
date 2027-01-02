@@ -323,7 +323,10 @@ fn start_sidecar_backend(app: &tauri::AppHandle, state: &BackendState) -> Result
         .map_err(|e| format!("无法定位内置后端：{e}"))?
         .args(["--desktop"])
         .env("QF_HOST", BACKEND_HOST)
-        .env("QF_PORT", BACKEND_PORT.to_string());
+        .env("QF_PORT", BACKEND_PORT.to_string())
+        // The packaged shell is authoritative; do not rely on the user's environment.
+        .env("QF_UPDATE_INSTALLED", if updates::update_channel() { "1" } else { "0" })
+        .env("QF_UPDATER_PUBLIC_KEY", option_env!("QF_UPDATER_PUBLIC_KEY").unwrap_or(""));
     if let Some(dist) = frontend_dist_dir(app) {
         sidecar = sidecar.env("QF_FRONTEND_DIST", &dist);
         log_line(app, &format!("using frontend dist {}", dist.display()));
