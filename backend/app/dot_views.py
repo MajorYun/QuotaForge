@@ -10,6 +10,7 @@ from .models import (Account, Approval, Artifact, ModelRecord, Provider, QuotaBl
 from .secrets_store import redact
 from .utils import iso
 from .services.bridge_evidence import audit_details, tool_metadata
+from .services.audit_diagnostics import public_error
 from .services.worktree import path_allowed
 
 
@@ -131,7 +132,10 @@ async def task_view(db, task, project, op, args, accounts, shares, *, details=Fa
                     commands=len(tests.get("commands") or []), verdict=tag(audit.get("verdict")),
                     issues=len(audit.get("issues") or []), **(audit_details(task) if details else {}),
                     approvals=[dict(action=tag(a.action), at=iso(a.created_at)) for a in approvals],
-                    runs=[dict(id=r.id, phase=tag(r.phase), status=tag(r.status)) for r in runs],
+                    runs=[dict(id=r.id, phase=tag(r.phase), status=tag(r.status),
+                               **({"errorCode": public_error(r.error_code)["code"],
+                                   "errorMessage": public_error(r.error_code)["message"]}
+                                  if details and r.phase in ("audit","security") and r.error_code else {})) for r in runs],
                     artifacts=[dict(id=a.id, path=a.path, size=a.size, version=a.version)
                                for a in artifacts if safe_name(a.path) and path_allowed(a.path, task.allowed_paths or [])])
     path = args[2]

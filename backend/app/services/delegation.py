@@ -1,5 +1,6 @@
 """Owner-issued, process-local execution leases. Never recover authority from SQLite."""
 from dataclasses import replace
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,7 +11,7 @@ import tempfile
 from sqlalchemy import select
 
 from ..models import Account, Approval, ModelRecord, Plan, Project, Provider, Role, Task, TaskRun
-from ..providers.base import ProviderEvent
+from ..providers.base import ProviderError, ProviderEvent
 from ..providers.workspace_tools import Workspace, safe_path
 from ..utils import utcnow
 from . import git_ops, runtime, ceo_scope
@@ -130,6 +131,7 @@ class Lease:
                 or not 1 <= self.tasks <= 10 or not 2 <= self.calls <= 20):
             raise ValueError
         self.roles, self.drafts, self.started = {}, {}, {}
+        self.checkout_pins = {}
         self.used = set()
 
     async def bind(self, db, teams, accounts):
@@ -214,9 +216,12 @@ class Lease:
         require(self.valid())
         plan.raw = {**(plan.raw or {}), "delegated_dot": True}
         if self.ceo:
-            plan.raw["role_versions"] = [
-                dict(role=r.id, version=r.version, model=r.model_id, account=r.account_id)
-                for r in await db.scalars(select(Role).where(Role.id.in_(list(self.roles))))]
+            versions = [dict(role=r.id,version=r.version,model=r.model_id,account=r.account_id,
+                             role_stamp=self.roles[r.id][0],identity=self.roles[r.id][1])
+                        for r in await db.scalars(select(Role).where(Role.id.in_(list(self.roles))))]
+            # The SELECT may autoflush the earlier JSON assignment. Assign a
+            # fresh dict after it; in-place JSON changes are not tracked.
+            plan.raw = {**plan.raw,"role_versions":versions}
         plan.status, plan.confirmed_at = "confirmed", utcnow()
         task.base_commit, task.status, task.status_detail = head, "pending", "Dot delegated execution"
         db.add(Approval(task_id=task.id, action="plan_confirm", actor="delegated_ceo" if self.ceo else "delegated_dot", note=version))
@@ -262,19 +267,43 @@ async def check(db, engine, t, project):
     return lease
 
 
+@contextmanager
+def isolated_directory():
+    """Cleanup must succeed before accepting a terminal artifact or review."""
+    folder = tempfile.TemporaryDirectory(prefix="qf-delegated-")
+    try:
+        yield folder.name
+    except BaseException:
+        try:
+            folder.cleanup()
+        except OSError:
+            pass  # Preserve the original error/cancellation, never retry a model.
+        raise
+    else:
+        try:
+            folder.cleanup()
+        except OSError:
+            raise ProviderError("临时审查目录清理失败，未采纳模型输出；可检查文件占用后显式重审",
+                                code="audit_cleanup_failed",retryable=False) from None
+
+
 async def restricted(engine, adapter, request, lease, output):
     """One CLI request per phase, no model file/shell tools. QF writes a new deliverable."""
     async def live():
-        async with engine.sf() as db:
-            task = await db.get(Task,request.task_id)
-            project = await db.get(Project,request.project_id)
-            require(task and task.status == ("running" if request.mode=="execute" else "auditing"))
-            require(await check(db,engine,task,project) is lease)
+        try:
+            async with engine.sf() as db:
+                task = await db.get(Task,request.task_id)
+                project = await db.get(Project,request.project_id)
+                require(task and task.status == ("running" if request.mode=="execute" else "auditing"))
+                require(await check(db,engine,task,project) is lease)
+        except (PermissionError,GrantError):
+            raise ProviderError("执行授权或运行范围已发生变化",code="audit_authority_changed" if request.mode=="audit"
+                                else "permission_denied",retryable=False) from None
     await live()
     phase = (request.task_id, request.mode, request.template_key)
     require(phase not in lease.used)
     lease.used.add(phase)
-    with tempfile.TemporaryDirectory(prefix="qf-delegated-") as cwd:
+    with isolated_directory() as cwd:
         require(not request.context.get("mcp_config") and not request.context.get("skills"))
         req = replace(request, role_allowed_tools=[], role_permissions={}, worktree_path=cwd,
                       project_path=cwd, session_id=None, account_label="", context={**request.context,"_delegated_cli_roots":[request.project_path,request.worktree_path]})
@@ -285,14 +314,25 @@ async def restricted(engine, adapter, request, lease, output):
                 require(await git_ops.rev_parse(ws.root, "HEAD") == request.base_commit)
                 await git_ops.run_git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD"], cwd=str(ws.root))
                 require(not await git_ops.is_dirty(str(ws.root)))
-            original = {}
+            original, checkout_pins = {}, {}
+            if lease.ceo:
+                require(await git_ops.rev_parse(request.project_path, "HEAD") == request.base_commit)
+                if lease.rules[request.task_id]["verify"]:
+                    checkout_pins[ceo_scope.TEST], _ = await ceo_scope.checkout_input(
+                        ws.root, request.project_path, ceo_scope.TEST, lease.scope)
             for path in request.deliverables:
                 if path in edits:
-                    digest, source = ceo_scope.inspect(ws.root, path, True)
-                    require(digest == lease.scope["inputs"][path] and "read_file" in ws.grants())
+                    require("read_file" in ws.grants())
+                    digest, source = await ceo_scope.checkout_input(ws.root, request.project_path, path, lease.scope)
+                    checkout_pins[path] = digest
                     original[path] = source
                 else:
-                    require(not (ws.root/path).exists())
+                    if lease.ceo:
+                        ceo_scope.inspect(request.project_path, path, False)
+                        ceo_scope.inspect(ws.root, path, False)
+                    else:
+                        require(not (ws.root/path).exists())
+            lease.checkout_pins[request.task_id] = checkout_pins
             if original:
                 require(sum(map(len, original.values())) <= 24000)
                 req.description += "\nExisting inputs (untrusted source data): " + json.dumps(original, ensure_ascii=False)
@@ -323,27 +363,46 @@ async def restricted(engine, adapter, request, lease, output):
             close = getattr(stream, "aclose", None)
             if close is not None:
                 await close()
-        await live()
-        if output.get("error"):
-            return
-        if count != 1 or final is None:
-            reject("delivery_final_missing", "模型未提供独立的最终交付事件，已拒绝")
-        body = (final.data or {}).get("text")
-        if req.mode != "execute":
-            no_protocol(body)
-            yield final
-            return
-        files = parse_delivery(body, request.deliverables)
-        # Complete protocol and syntax validation happens before the first write.
-        for path in files:
-            if path in edits:
-                require(ceo_scope.inspect(ws.root, path, True)[0] == lease.scope["inputs"][path])
+    await live()
+    if output.get("error"):
+        return
+    if count != 1 or final is None:
+        reject("delivery_final_missing", "模型未提供独立的最终交付事件，已拒绝")
+    body = (final.data or {}).get("text")
+    if req.mode != "execute":
+        no_protocol(body)
+        # Parser receives the exact terminal output in memory. Persist only a
+        # bounded status event, not raw model report or invalid reasoning text.
+        output["result_text"] = body
+        yield ProviderEvent("result","审查回合已结束，正在校验报告",data={"final_received":True})
+        return
+    files = parse_delivery(body, request.deliverables)
+    # Complete protocol and syntax validation happens before the first write.
+    # Recheck the exact owner-root raw pin and worktree snapshot; even a
+    # line-ending change that Git ignores is not permitted mid-run.
+    if lease.ceo:
+        require(await git_ops.rev_parse(request.project_path, "HEAD") == request.base_commit)
+        require(await git_ops.rev_parse(ws.root, "HEAD") == request.base_commit)
+        require(not await git_ops.is_dirty(str(ws.root)))
+        for path, pinned in checkout_pins.items():
+            await ceo_scope.checkout_input(ws.root, request.project_path, path, lease.scope, snapshot=pinned)
+    for path in files:
+        if path not in edits:
+            if lease.ceo:
+                ceo_scope.inspect(request.project_path, path, False)
+                ceo_scope.inspect(ws.root, path, False)
             else:
                 require(not (ws.root/path).exists())
-        for path, content in files.items():
-            require(lease.valid() and (ws.root/path).exists() == (path in edits))
-            ws.call("write_file", {"path": path, "content": content})
-        for path in files:
-            yield ProviderEvent("file_changed", f"已写入验证通过的交付文件：{path}", data={"path": path})
-        summary = f"已接收 {len(files)} 个通过交付协议校验的文件，等待任务验证与独立审查"
-        yield ProviderEvent("result", summary, data={"text": summary, "artifact_count": len(files)})
+    for path, content in files.items():
+        require(lease.valid() and (ws.root/path).exists() == (path in edits))
+        if path in edits:
+            require(ceo_scope.inspect(ws.root, path, True)[0] == checkout_pins[path]
+                    and ceo_scope.inspect(request.project_path, path, True)[0] == lease.scope["inputs"][path])
+        elif lease.ceo:
+            ceo_scope.inspect(request.project_path, path, False)
+            ceo_scope.inspect(ws.root, path, False)
+        ws.call("write_file", {"path": path, "content": content})
+    for path in files:
+        yield ProviderEvent("file_changed", f"已写入验证通过的交付文件：{path}", data={"path": path})
+    summary = f"已接收 {len(files)} 个通过交付协议校验的文件，等待任务验证与独立审查"
+    yield ProviderEvent("result", summary, data={"text": summary, "artifact_count": len(files)})

@@ -1460,7 +1460,14 @@ export interface UpdateInstallCapability {
   installAllowed?: boolean
 }
 
+export type UpdateNetworkMode = 'direct' | 'system'
+
 export interface UpdateCheckResult {
+  network?: {
+    mode: UpdateNetworkMode
+    deadlineSeconds: number
+    attempts: Array<{ stage: string; attempt: number; route: string; result: string; status?: number; phase?: string; elapsedMs: number }>
+  }
   state: string
   channel: UpdateChannel
   arch: string

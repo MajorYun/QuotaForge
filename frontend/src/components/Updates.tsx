@@ -3,10 +3,23 @@ import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { isDesktop } from '../lib/desktop'
 import { api, errorMessage } from '../lib/api'
-import type { UpdateChannel, UpdateCheckResult, UpdateStatus } from '../lib/types'
+import type { UpdateChannel, UpdateCheckResult, UpdateNetworkMode, UpdateStatus } from '../lib/types'
 
 const preference = 'qf.autoUpdateCheck'
 const channelKey = 'qf.updateChannel'
+const networkKey = 'qf.updateNetwork'
+
+function storedNetwork(): UpdateNetworkMode {
+  return localStorage.getItem(networkKey) === 'system' ? 'system' : 'direct'
+}
+
+function networkPayload(mode: UpdateNetworkMode) {
+  return mode === 'system' ? { networkMode: mode } : {}
+}
+
+const NETWORK_STAGES: Record<string, string> = { release_list: '发布列表', manifest: '签名清单', manifest_cdn: '官方资产 CDN' }
+const NETWORK_ROUTES: Record<string, string> = { direct: '直连', proxy: '已配置代理', unresolved: '代理解析' }
+const NETWORK_RESULTS: Record<string, string> = { response: '已响应', http: 'HTTP 异常', timeout: '超时', network_error: '连接失败', dns_error: 'DNS 失败', tls_error: 'TLS 校验失败', proxy_error: '代理连接失败', proxy_config_invalid: '代理配置无效', manifest_untrusted: '重定向或清单来源拒绝', signature_invalid: '签名格式拒绝', signature_mismatch: '签名文件名拒绝' }
 
 function storedChannel(): UpdateChannel {
   const raw = localStorage.getItem(channelKey)
@@ -38,7 +51,7 @@ export function checkOnStartup() {
     .then(async (enabled) => {
       if (!enabled) return
       const channel = storedChannel()
-      const result = await api.checkUpdates({ channel })
+      const result = await api.checkUpdates({ channel, ...networkPayload(storedNetwork()) })
       if (result.state === 'available' && result.offer) {
         window.alert('QuotaForge ' + result.offer.version + ' · 请在设置中查看更新。')
       }
@@ -52,6 +65,7 @@ export function Updates({ version }: { version: string }) {
   const [enabled, setEnabled] = useState(false)
   const [automatic, setAutomatic] = useState(() => localStorage.getItem(preference) === 'yes')
   const [channel, setChannel] = useState<UpdateChannel>(() => storedChannel())
+  const [network, setNetwork] = useState<UpdateNetworkMode>(() => storedNetwork())
   const [status, setStatus] = useState<UpdateStatus | null>(null)
   const [result, setResult] = useState<UpdateCheckResult | null>(null)
   const [busy, setBusy] = useState(false)
@@ -82,12 +96,21 @@ export function Updates({ version }: { version: string }) {
     setErrorText('')
   }
 
+  function chooseNetwork(next: UpdateNetworkMode) {
+    if (busy) return
+    setNetwork(next)
+    localStorage.setItem(networkKey, next)
+    setResult(null)
+    setMessage('')
+    setErrorText('')
+  }
+
   async function check() {
     setBusy(true)
     setErrorText('')
-    setMessage('正在检查更新…')
+    setMessage('正在检查更新（最多 36 秒，含有限重试）…')
     try {
-      const next = await api.checkUpdates({ channel })
+      const next = await api.checkUpdates({ channel, ...networkPayload(network) })
       setResult(next)
       if (next.state === 'available' && next.offer) {
         setMessage(`发现新版本 v${next.offer.version}`)
@@ -172,6 +195,15 @@ export function Updates({ version }: { version: string }) {
               </label>
               <span className="badge bg-bg-elev2 text-text-muted">来源：MajorYun/QuotaForge</span>
             </div>
+            <label className="flex flex-wrap items-center gap-1.5">
+              检查网络方式
+              <select className="select w-auto py-1 text-[11.5px]" aria-label="检查网络方式"
+                value={network} disabled={busy} onChange={(e) => chooseNetwork(e.target.value as UpdateNetworkMode)}>
+                <option value="direct">直接连接（不使用代理）</option>
+                <option value="system">系统/HTTPS_PROXY 已配置代理</option>
+              </select>
+            </label>
+            <p className="text-[11px]">仅影响在线检查；未配置代理或命中系统绕过规则时系统方式使用直连。下载安装由桌面签名更新器重新验证，网络方式可能不同。</p>
             <label className="block">
               <input
                 type="checkbox"
@@ -206,6 +238,21 @@ export function Updates({ version }: { version: string }) {
                 <div className="text-[11px] text-text-faint">
                   清单地址：<span className="mono break-all">{result.source.manifestUrl}</span>
                 </div>
+                {result.network && (
+                  <details open={Boolean(result.error)}>
+                    <summary className="cursor-pointer text-text">网络诊断（{result.network.mode === 'system' ? '系统代理方式' : '直接连接'}）</summary>
+                    <ul className="mt-1 space-y-0.5" aria-label="网络请求尝试">
+                      {result.network.attempts.map((attempt, index) => (
+                        <li key={index}>
+                          {NETWORK_STAGES[attempt.stage] || '请求'} · 第 {attempt.attempt} 次 · {NETWORK_ROUTES[attempt.route] || '未知方式'} ·
+                          {' '}{NETWORK_RESULTS[attempt.result] || '其他结果'}{attempt.status ? ` HTTP ${attempt.status}` : ''}
+                          {attempt.phase ? ` [${attempt.phase}]` : ''} · {attempt.elapsedMs} ms
+                        </li>
+                      ))}
+                    </ul>
+                    <p>请求限时 {result.network.deadlineSeconds} 秒；不记录代理地址、凭据或 CDN 查询参数。</p>
+                  </details>
+                )}
                 {result.error && (
                   <p role="alert" className="text-danger">
                     {result.error.message}

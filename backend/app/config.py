@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="QF_", env_file=".env", extra="ignore")
 
     app_name: str = "QuotaForge"
-    version: str = "1.1.0-rc.6"
+    version: str = "1.1.0-rc.7"
     host: str = "127.0.0.1"
     port: int = 8765
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".quotaforge")

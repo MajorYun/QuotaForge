@@ -693,3 +693,208 @@ async def test_release_manifest_redirects_are_bounded_and_pinned(client):
             assert denied["error"]["code"] == "manifest_untrusted" and calls == [stable]
         denied, calls = await run({**routes, cdn: httpx.Response(302, headers={"location": cdn})})
         assert denied["error"]["code"] == "manifest_untrusted" and calls == [stable, tag, cdn]
+
+
+@pytest.mark.asyncio
+async def test_update_preview_retries_only_transient_and_reports_each_stage(client, monkeypatch):
+    monkeypatch.setattr(update_gate, "RETRY_DELAY_SECONDS", 0)
+    calls = []
+    version = "1.3.0-rc.1"
+    tag = update_gate.DOWNLOAD_PREFIX + f"v{version}/latest.json"
+    cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/123/example?token=DO_NOT_LEAK"
+    def handler(req):
+        calls.append(str(req.url))
+        if len(calls) == 1:
+            raise httpx.ConnectTimeout("proxy-user:secret-token@private", request=req)
+        if str(req.url).startswith(update_gate.RELEASES_API):
+            return httpx.Response(200, json=[{
+                "tag_name": f"v{version}", "draft": False, "prerelease": True,
+                "assets": [{"name": "latest.json"}, {"name": update_gate.installer_name(version)}]
+            }])
+        if str(req.url) == tag:
+            return httpx.Response(302, headers={"location": cdn})
+        return httpx.Response(200, json=_manifest(version=version))
+
+    async with SessionLocal() as db:
+        result = await update_gate.check_update(db, channel="preview", current_version="1.1.0",
+            settings=get_settings(), transport=httpx.MockTransport(handler), dry_state=True)
+    assert result["state"] == "available", result
+    attempts = result["network"]["attempts"]
+    assert [(a["stage"], a["attempt"], a["result"]) for a in attempts] == [
+        ("release_list", 1, "timeout"), ("release_list", 2, "response"),
+        ("manifest", 1, "response"), ("manifest_cdn", 1, "response")]
+    assert attempts[0]["phase"] == "connect"
+    assert all(a["route"] == "direct" and a["elapsedMs"] >= 0 for a in attempts)
+    assert "DO_NOT_LEAK" not in json.dumps(result) and "secret-token" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_update_global_deadline_blocks_slow_hops(client, monkeypatch):
+    import time
+    monkeypatch.setattr(update_gate, "NETWORK_DEADLINE_SECONDS", 0.06)
+    monkeypatch.setattr(update_gate, "ATTEMPT_SECONDS", 0.04)
+    monkeypatch.setattr(update_gate, "RETRY_DELAY_SECONDS", 0)
+    count = 0
+    async def slow(req):
+        nonlocal count
+        count += 1
+        await asyncio.sleep(1)
+        return httpx.Response(200, json=_manifest())
+    async with SessionLocal() as db:
+        started = time.monotonic()
+        result = await update_gate.check_update(db, channel="stable", current_version="1.1.0",
+            settings=get_settings(), transport=httpx.MockTransport(slow), dry_state=True)
+        elapsed = time.monotonic() - started
+    assert result["error"]["code"] == "timeout" and result["offer"] is None
+    assert not result["install"]["installAllowed"]
+    assert count == 2 and len(result["network"]["attempts"]) == 2
+    assert elapsed < 0.5
+
+
+@pytest.mark.asyncio
+async def test_update_proxy_mode_actual_route_and_opaque_credentials(client, monkeypatch):
+    monkeypatch.setattr(update_gate, "getproxies", lambda: {"https": "http://proxyuser:secret123@127.0.0.1:7890"})
+    monkeypatch.setattr(update_gate, "proxy_bypass", lambda host: False)
+    routes = []
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=_manifest()))
+    def direct():
+        routes.append("direct")
+        return httpx.AsyncClient(transport=transport, trust_env=False)
+    def proxied(proxy):
+        assert proxy == "http://proxyuser:secret123@127.0.0.1:7890"
+        routes.append("proxy")
+        return httpx.AsyncClient(transport=transport, trust_env=False)
+    monkeypatch.setattr(update_gate, "_make_client", direct)
+    monkeypatch.setattr(update_gate, "_make_proxy_client", proxied)
+    for mode, expected in (("direct", "direct"), ("system", "proxy")):
+        response = await client.post("/api/updates/check", json={"channel": "stable", "networkMode": mode})
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["state"] == "available"
+        assert payload["network"]["mode"] == mode
+        assert payload["network"]["attempts"][0]["route"] == expected
+        assert "proxyuser" not in response.text and "secret123" not in response.text
+    assert routes == ["direct", "proxy"]
+    # Invalid mode rejected before HTTP; malformed owner proxy is not used or bypassed.
+    denied = await client.post("/api/updates/check", json={"networkMode": "untrusted-url"})
+    assert denied.status_code == 422
+    monkeypatch.setattr(update_gate, "getproxies", lambda: {"https": "socks5://proxyuser:secret123@127.0.0.1:7890"})
+    invalid = await client.post("/api/updates/check", json={"networkMode": "system"})
+    assert invalid.status_code == 200 and invalid.json()["error"]["code"] == "proxy_config_invalid"
+    assert "secret123" not in invalid.text and routes == ["direct", "proxy"]
+    monkeypatch.setattr(update_gate, "proxy_bypass", lambda host: True)
+    bypassed = await client.post("/api/updates/check", json={"networkMode": "system"})
+    assert bypassed.json()["network"]["attempts"][0]["route"] == "direct" and routes[-1] == "direct"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,expected", [
+    ("tls", "tls_error"), ("rate_limit", "rate_limited"),
+    ("redirect", "manifest_untrusted"), ("bad_signature", "signature_mismatch"),
+])
+async def test_update_never_retries_security_or_rate_limit(client, kind, expected):
+    calls = []
+    def handler(req):
+        calls.append(str(req.url))
+        if kind == "tls":
+            raise httpx.ConnectError("SSL: CERTIFICATE_VERIFY_FAILED private-proxy-user", request=req)
+        if kind == "rate_limit":
+            return httpx.Response(429, headers={"retry-after": "120"})
+        if kind == "redirect":
+            return httpx.Response(302, headers={"location": "https://example.invalid/private"})
+        return httpx.Response(200, json=_manifest(sig=_sig(name="wrong.exe")))
+    async with SessionLocal() as db:
+        result = await update_gate.check_update(db, channel="stable", current_version="1.1.0",
+            settings=get_settings(), transport=httpx.MockTransport(handler), dry_state=True)
+    assert len(calls) == 1 and result["error"]["code"] == expected
+    assert result["offer"] is None and not result["install"]["installAllowed"]
+    assert "private-proxy-user" not in json.dumps(result) and "example.invalid" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_update_failed_check_invalidates_recent_offer_and_confirmation(client, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "updater_public_key", "dGVzdC1wdWJsaWMta2V5")
+    monkeypatch.setattr(settings, "update_installed", True)
+    monkeypatch.setattr(update_gate, "RETRY_DELAY_SECONDS", 0)
+    async with SessionLocal() as db:
+        ok = await update_gate.check_update(db, channel="stable", current_version="1.1.0", settings=settings,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=_manifest())))
+        offer = ok["offer"]
+        confirm = await update_gate.confirm_offer(db, channel="stable", offer=offer,
+                                                  current_version="1.1.0", settings=settings)
+        cid = confirm["confirmation"]["confirmationId"]
+        assert (await update_gate.verify_before_install(db, channel="stable", offer=offer, confirmation_id=cid,
+            current_version="1.1.0", settings=settings))["allowed"]
+        def offline(req):
+            raise httpx.ConnectError("offline", request=req)
+        error = await update_gate.check_update(db, channel="stable", current_version="1.1.0", settings=settings,
+            transport=httpx.MockTransport(offline))
+        assert error["cache"]["stale"] and not error["install"]["installAllowed"]
+        with pytest.raises(update_gate.UpdateGateError) as info:
+            await update_gate.confirm_offer(db, channel="stable", offer=offer,
+                                            current_version="1.1.0", settings=settings)
+        assert info.value.code == "offer_not_checked"
+        denied = await update_gate.verify_before_install(db, channel="stable", offer=offer, confirmation_id=cid,
+            current_version="1.1.0", settings=settings)
+        assert not denied["allowed"]
+        # Even a manually altered state cannot authorize stale offline display cache.
+        await update_gate.transition(db, "checking")
+        await update_gate.transition(db, "available")
+        with pytest.raises(update_gate.UpdateGateError) as info:
+            await update_gate.confirm_offer(db, channel="stable", offer=offer,
+                                            current_version="1.1.0", settings=settings)
+        assert info.value.code == "offer_not_checked"
+
+
+@pytest.mark.asyncio
+async def test_update_route_cache_replay_denied_across_sessions(client, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "updater_public_key", "test")
+    monkeypatch.setattr(settings, "update_installed", True)
+    monkeypatch.setattr(update_gate, "RETRY_DELAY_SECONDS", 0)
+    online = True
+    def handler(req):
+        if not online:
+            raise httpx.ConnectError("offline", request=req)
+        return httpx.Response(200, json=_manifest())
+    monkeypatch.setattr(update_gate, "_make_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), trust_env=False))
+    check = await client.post("/api/updates/check", json={"channel": "stable", "currentVersion": "1.1.0"})
+    assert check.status_code == 200 and check.json()["install"]["installAllowed"]
+    body = {"channel": "stable", "currentVersion": "1.1.0", "offer": check.json()["offer"]}
+    confirmed = await client.post("/api/updates/confirm", json=body)
+    assert confirmed.status_code == 200, confirmed.text
+    body["confirmationId"] = confirmed.json()["confirmation"]["confirmationId"]
+    online = False
+    failed = await client.post("/api/updates/check", json={"channel": "stable", "currentVersion": "1.1.0"})
+    assert failed.json()["cache"]["stale"]
+    # New request + database session sees the offline flag, not only in-process mutable ORM state.
+    status = (await client.get("/api/updates/status")).json()
+    assert status["cache"][f"{update_gate.REPO}:stable:x64"]["online"] is False
+    denied = await client.post("/api/updates/verify-install", json=body)
+    assert denied.status_code == 200 and not denied.json()["allowed"]
+    assert (await client.post("/api/updates/confirm", json=body)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_update_concurrent_check_refuses_duplicate_network_work(client, monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+    async def handler(req):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=_manifest())
+    monkeypatch.setattr(update_gate, "_make_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), trust_env=False))
+    first = asyncio.create_task(client.post("/api/updates/check", json={"channel": "stable"}))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        duplicate = await client.post("/api/updates/check", json={"channel": "preview", "networkMode": "system"})
+        assert duplicate.status_code == 409 and duplicate.json()["detail"]["code"] == "update_check_busy"
+        assert calls == 1
+    finally:
+        release.set()
+        await first

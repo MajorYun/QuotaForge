@@ -134,6 +134,15 @@ npx playwright test            # 6 个 spec 13 条 E2E，自启隔离后端（�
 
 ## 7. 关键业务规则（改动前必看）
 
+### RC.7 CEO 协议新增约束
+
+- 权限入口以 [CEO-V3.md](docs/CEO-V3.md) 为准。RC.7 采用签名端明确完整申请 + 主人一次确认冻结预览；持续授权在范围内不反复询问。旧隐式授权不迁移，受信身份保留；旧 UI 仅在高级设置。
+- 普通路径只可在批准的 Git 根与锁定基线工作；原始字节 pin 不放宽，Git checkpoint LF/CRLF 必须有确定性 checkout 证明。第三方执行、付费模型、任意命令、秘密及发布仍拒绝。
+- 单次明确初始化许可限定官方 GitHub 来源、目标路径与候选分支；受保护文件维护是独立一次许可，现有小文件/锁定提交/人工合并，拒绝用普通任务绕过。
+- 仅原固定功能测试、独立安全审查真实成功且产物、角色、基线不变的技术失败可显式重审；不重跑开发、测试、安全审查，不自动重试，不使用纯格式检查代替功能测试。
+- 更新网络诊断、有限重试及缓存失效见 [RC7-UPDATE-NETWORK.md](docs/RC7-UPDATE-NETWORK.md)；真实 Windows 签名更新闸门保持，失败不重复安装陈旧缓存或绕过签名。
+- [RC.7 验收清单](docs/RC7-ACCEPTANCE.md) 区分离线合成协议测试和实际订阅模型/Windows 真机，不得宣称未验收的功能完成。
+
 ### 7.1 额度与预算
 - 统一额度模型：`QuotaBlock` / `QuotaSnapshot`（`services/quota_model.py`）；`quota_source` 仅允许 `provider_reported`、`manual`、`estimated`、`simulated`。
 - Codex：官方 App Server JSON-RPC（`codex app-server`）→ `initialize`、`initialized`、`account/read`、`account/rateLimits/read`，监听 `account/rateLimits/updated`（稀疏推送用 `_deep_merge` 合并）；5h/周窗口由官方返回，不硬编码套餐；审批默认 `decline`（`config.approval_policy` 可调，fail-closed 不自动放行）。

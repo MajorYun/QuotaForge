@@ -389,7 +389,7 @@ async def _probe(kind: str, row: ConnectorRecord | None) -> tuple[bool, str]:
                 base = github_import.api_base()
             except github_import.GitHubError as exc:
                 return False, exc.message
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
                 r = await client.get(f"{base}/user", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
             if r.status_code == 200:
                 login = r.json().get("login", "")

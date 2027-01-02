@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, expect, it, vi } from 'vitest'
 import { DotPanel } from './DotPanel'
+import { LegacyAuthorizationPanel } from './LegacyAuthorizationPanel'
 vi.mock('../../lib/desktopSession',()=>({isDesktopSession:true}))
 vi.mock('../../lib/api',()=>({api:{
   projects:async()=>({projects:[{id:1,team_id:3,name:'试验项目',team_name:'开发小队',status:'active'}]}),
@@ -30,9 +31,8 @@ it('checks scope before pairing and requires explicit owner confirmation',async(
     }
   }))
   const confirm=vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
-  render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><DotPanel/></QueryClientProvider>)
-  fireEvent.click(screen.getByRole('button',{name:'奶龙授权'}))
-  fireEvent.click(screen.getByText('高级：旧版单项目授权（v2，独立功能）'))
+  render(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><LegacyAuthorizationPanel/></QueryClientProvider>)
+  fireEvent.click(screen.getByRole('button',{name:'打开旧版单项目授权（v2）'}))
   expect(await screen.findByRole('option',{name:'试验项目 · 开发小队'})).toBeInTheDocument()
   expect((screen.getByLabelText('授权时长') as HTMLSelectElement).value).toBe('0')
   const issue=screen.getByRole('button',{name:'检查范围并生成配对码'})
@@ -63,17 +63,17 @@ it('prompts once for a newly signed request and does not require the legacy work
   let shown=0
   Object.defineProperty(HTMLDialogElement.prototype,'showModal',{configurable:true,value(){shown++;this.setAttribute('open','')}})
   Object.defineProperty(HTMLDialogElement.prototype,'close',{configurable:true,value(){this.removeAttribute('open');this.dispatchEvent(new Event('close'))}})
-  const pending={id:'signed-request',fingerprint:'a'.repeat(64),preview:'b'.repeat(64),trusted:true,expires:Math.floor(Date.now()/1000)+180}
+  const pending={id:'signed-request',fingerprint:'a'.repeat(64),preview:'b'.repeat(64),trusted:true,expires:Math.floor(Date.now()/1000)+180,proposal:{projects:[],accounts:[],tests:[],minutes:60,taskLimit:2,operations:[],budget:[]}}
   vi.stubGlobal('fetch',vi.fn(async(url:string)=>{
     if(url==='/api/desktop/ceo-v3')return new Response(JSON.stringify({target:'127.0.0.1:8765',device:{fingerprint:pending.fingerprint},pending,grant:null,inventory:{projects:[],accounts:[]}}))
-    if(url==='/api/desktop/dot')return new Response(JSON.stringify({active:false}))
-    throw new Error('legacy v2 should stay unopened')
+    throw new Error('legacy v1/v2 should stay unopened')
   }))
   const client=new QueryClient({defaultOptions:{queries:{retry:false}}})
   render(<QueryClientProvider client={client}><DotPanel/></QueryClientProvider>)
-  await screen.findByRole('button',{name:'允许日常管理与受限开发'})
+  await screen.findByRole('button',{name:'允许'})
   expect(shown).toBe(1)
   expect(screen.queryByRole('button',{name:'检查范围并生成配对码'})).not.toBeInTheDocument()
+  expect(screen.queryByText(/旧版/,{selector:'summary'})).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button',{name:'关闭'}))
   await client.invalidateQueries({queryKey:['ceo-routine-v3']})
   await waitFor(()=>expect(screen.getByRole('button',{name:/奶龙授权.*待确认/})).toBeInTheDocument())

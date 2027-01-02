@@ -30,6 +30,7 @@ Capability notes (reported truthfully in ``get_capabilities``):
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 import json
 import shutil
 import tempfile
@@ -48,6 +49,7 @@ from .base import (
     ModelInfo,
     ProviderAdapter,
     ProviderEvent,
+    ProviderError,
     TaskRequest,
 )
 from .cli_common import (
@@ -329,8 +331,9 @@ class CodexAdapter(ProviderAdapter):
                 yield ProviderEvent("error", "API Key 凭据缺失", data={"code": "auth_expired"})
                 return
         try:
-            async for evt in self._run_appserver(req, resume):
-                yield evt
+            async with aclosing(self._run_appserver(req, resume)) as events:
+                async for evt in events:
+                    yield evt
             return
         except _AppServerUnavailable as exc:
             if str(exc) == "cancelled":
@@ -392,6 +395,7 @@ class CodexAdapter(ProviderAdapter):
             raise _AppServerUnavailable(redact(str(exc))[:200])
         thread_id: str | None = None
         turn_id: str | None = None
+        completed: dict | None = None
         session_id = req.session_id or f"codex-{req.run_id}"
         try:
             mcp_names = [str(n) for n in (req.context.get("mcp_names") or []) if n]
@@ -452,15 +456,18 @@ class CodexAdapter(ProviderAdapter):
                 "confirmed": None,
             })
             turn_id = str((started_turn.get("turn") or {}).get("id") or "")
+            if roots is not None and not turn_id:
+                raise ProviderError("Codex 未返回回合标识",code="codex_terminal_invalid")
             stream.turn_id = turn_id
             # stream events until turn/completed or timeout
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
             last_message = ""
             token_usage: dict | None = None
-            delta_buf: list[str] = []
             error_seen = False
-            completed: dict | None = None
+            explicit_finals = []
+            implicit_finals = []
+            message_ids = set()
 
             def _approval(approval: dict) -> str:
                 mode = str(self.config.get("approval_policy") or "decline")
@@ -494,29 +501,53 @@ class CodexAdapter(ProviderAdapter):
                         break
                     method = item.get("method")
                     params = item.get("params") or {}
+                    if roots is not None and (params.get("threadId") not in (None,thread_id)
+                            or params.get("turnId") not in (None,turn_id)):
+                        raise ProviderError("Codex 事件归属与当前回合不符",code="codex_terminal_invalid")
                     if method == "item/agentMessage/delta":
-                        delta_buf.append(str(params.get("delta") or ""))
+                        pass  # Never accumulate an unbounded, nonterminal delta buffer.
                     elif method == "item/completed":
                         it = params.get("item") or {}
                         itype = it.get("type")
                         if itype == "agentMessage":
-                            text = str(it.get("text") or "")
-                            if text:
-                                last_message = text
-                                yield ProviderEvent("message", text[:4000], data={"text": text})
+                            text = it.get("text")
+                            if isinstance(text,str) and text:
+                                if roots is not None:
+                                    phase = it.get("phase")
+                                    iid = it.get("id")
+                                    if iid is not None and iid in message_ids:
+                                        raise ProviderError("Codex 重复完成消息",code="codex_final_ambiguous")
+                                    if iid is not None:
+                                        message_ids.add(iid)
+                                    if phase in ("final_answer","finalAnswer"):
+                                        explicit_finals.append(text)
+                                    elif phase is None:
+                                        implicit_finals.append(text)
+                                    elif phase not in ("commentary","analysis"):
+                                        raise ProviderError("Codex 消息阶段未知",code="codex_final_ambiguous")
+                                    # Only expose bounded progress, never raw model deliberation.
+                                    yield ProviderEvent("message","Codex 已提交消息，正在等待回合结束",
+                                                        data={"phase":"final" if phase in ("final_answer","finalAnswer") else "message"})
+                                else:
+                                    last_message = text
+                                    yield ProviderEvent("message", text[:4000], data={"text": text})
                         elif itype == "commandExecution":
                             yield ProviderEvent("tool", f"命令：{str(it.get('command') or '')[:500]}",
                                                 data={"tool": "commandExecution", "command": it.get("command"),
                                                       "exit_code": it.get("exitCode"), "status": it.get("status")})
                         elif itype == "fileChange":
-                            yield ProviderEvent("file_changed", "文件变更",
-                                                data={"changes": it.get("changes") or [], "status": it.get("status")})
+                            if roots is not None:
+                                yield ProviderEvent("tool","受限执行出现文件写入工具",data={"tool":"fileChange"})
+                            else:
+                                yield ProviderEvent("file_changed", "文件变更",
+                                                    data={"changes": it.get("changes") or [], "status": it.get("status")})
                         elif itype == "mcpToolCall":
                             yield ProviderEvent("tool", f"MCP 工具：{it.get('tool') or it.get('server')}",
                                                 data={"tool": "mcpToolCall", "name": it.get("tool")})
                         elif itype == "reasoning":
-                            yield ProviderEvent("thinking", str(it.get("summary", [{}])[0].get("text") if isinstance(
-                                it.get("summary"), list) and it.get("summary") else "")[:500])
+                            yield ProviderEvent("thinking", "Codex 正在分析" if roots is not None else str(
+                                it.get("summary", [{}])[0].get("text") if isinstance(
+                                it.get("summary"), list) and it.get("summary") and isinstance(it["summary"][0],dict) else "")[:500])
                     elif method == "thread/tokenUsage/updated":
                         token_usage = params.get("tokenUsage") or token_usage
                     elif method == "turn/diff/updated":
@@ -529,9 +560,16 @@ class CodexAdapter(ProviderAdapter):
                             error_seen = True
                             yield ProviderEvent("error", f"Codex 执行失败: {msg}",
                                                 data={"code": code, "retryable": True})
+                            break
                     elif method == "turn/completed":
                         completed = params.get("turn") or {}
+                        if roots is not None and completed.get("id") != turn_id:
+                            raise ProviderError("Codex 回合结束标识不符",code="codex_terminal_invalid")
                         break
+                else:
+                    # The underlying RunClient returns on closure. This is not
+                    # a heartbeat, and must never be treated as a successful turn.
+                    raise ProviderError("Codex 事件流提前关闭",code="audit_stream_closed")
                 if completed is not None or error_seen:
                     break
                 if stream.cancel_requested:
@@ -541,6 +579,9 @@ class CodexAdapter(ProviderAdapter):
                 return
             if completed is not None:
                 status = str(completed.get("status") or "")
+                if roots is not None and status not in ("completed","failed","interrupted"):
+                    error_seen=True
+                    yield ProviderEvent("error","Codex 未确认回合成功结束",data={"code":"codex_terminal_invalid","retryable":False})
                 if status == "failed":
                     err = completed.get("error") or {}
                     msg = str(err.get("message") or "Codex 回合失败")
@@ -577,9 +618,22 @@ class CodexAdapter(ProviderAdapter):
                     else "按 Provider 配置的 API 单价估算费用",
                 })
             if not error_seen:
-                yield ProviderEvent("result", last_message[:500] if last_message else "Codex 执行结束",
+                if roots is not None:
+                    if completed is None or completed.get("status")!="completed":
+                        raise ProviderError("Codex 未确认回合成功结束",code="codex_terminal_missing")
+                    finals = explicit_finals if explicit_finals else implicit_finals
+                    if len(finals)!=1:
+                        raise ProviderError("Codex 最终消息缺失或无法唯一确认",
+                                            code="codex_final_missing" if not finals else "codex_final_ambiguous")
+                    last_message = finals[0]
+                yield ProviderEvent("result", "Codex 已结束独立回合" if roots is not None else last_message[:500] if last_message else "Codex 执行结束",
                                     data={"text": last_message, "session_id": session_id, "mode": "appserver"})
         finally:
+            if roots is not None and turn_id and completed is None and not stream.cancel_requested:
+                try:
+                    await self.cancel_task(session_id)
+                except Exception:
+                    pass
             stream.approval_handler = None
             stream.close()
             _ACTIVE_RUNS.pop(session_id, None)

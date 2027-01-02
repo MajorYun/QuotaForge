@@ -17,7 +17,7 @@
 
 ## 奶龙日常授权 v3（开发候选）
 
-新签名协议为固定回环接口，不是通用 REST 转发。桌面登录会话的拥有者才可通过 `POST /api/desktop/ceo-v3` 执行 `status | allow | revoke | forget`。签名设备通过 `POST /api/ceo/v3/pair` 发起或查询申请，通过 `POST /api/ceo/v3` 使用获批日常操作。签名域、nonce、有效时长、项目根及账户组身份、精确任务文件与 Git 基线分别校验。已信任签名设备不须反复挑战、逐模型或逐文件审批；未批准的项目、付费执行、第三方安装、任意命令、自动合并与发布仍不开放。
+新签名协议为固定回环接口，不是通用 REST 转发。桌面登录会话的拥有者才可通过 `POST /api/desktop/ceo-v3` 执行 `status | allow | deny | revoke | forget`。签名设备通过 `POST /api/ceo/v3/pair` 发起或查询申请，通过 `POST /api/ceo/v3` 使用获批日常操作。签名申请明确项目/账号组/固定测试/期限/任务次数/操作 ID/预算，可附单独初始化与维护清单；主人只确认冻结预览摘要或拒绝，不在界面逐个授权。签名域、nonce、有效时长、项目根及账户组身份、精确任务文件与 Git 基线分别校验。RC.6 旧授权不自动继承，设备信任继续有效。已信任签名设备不须反复挑战、逐模型或逐文件审批；未批准的项目、付费执行、第三方安装、任意命令、自动合并与发布仍不开放。单次明确批准可从官方 GitHub 初始化候选项目或制作小型保护文件草稿；原固定功能测试与独立安全审查通过且成果未变的技术失败可独立请求代码重审。
 
 完整字段、使用示例、能力目录与当前限制参见 [CEO v3 日常授权](CEO-V3.md)。v2 和旧 Dot 接口仅供旧工作流，新授权替代旧授权，不允许多套授权并存。
 
@@ -695,7 +695,7 @@ POST /api/tasks {"title":" 修复 登录  超时 ","role_id":2,"execution_plan":
 | `POST /api/lifecycle/quit` | `{mode:"wait"|"stop"|"cancel", waitSeconds?:0..120}`。`wait`/`stop` 先冻结新调度；活动任务未确认停止返回 `confirmed:false, phase:"draining", reason:"active_tasks", activeTaskIds:[...]`（可重试或 `cancel`）；历史未决预算预留返回 `reason:"pending_writes"`；全部确认后 `phase:"exited", confirmed:true` 并停止调度，重复退出幂等返回 `alreadyExited:true`。`cancel` 仅在 draining 可用（409 `not_draining`），恢复调度。更新进行中退出/退出中更新均返回 409 `update_in_progress` / `update_busy`。 |
 | `PATCH /api/settings` | 新增 `close_behavior: "exit"|"tray"`（默认 `exit`）；非法值 422。桌面壳仅当 `close_behavior=="tray"` 且托盘可用且非 draining 时隐藏窗口，否则关闭窗口即退出；托盘左键恢复、菜单提供恢复窗口/查看任务/显式退出，tooltip 展示运行/暂停/错误与活动任务数。 |
 | `GET /api/updates/status` | 更新门禁当前状态、历史迁移、通道、仓库、安装能力（`supported`, `publicKeyConfigured`, `installed`, `reason`, `releasePage`）、缓存与确认记录。 |
-| `POST /api/updates/check` | `{channel:"stable"|"preview", arch?, currentVersion?}`。固定仓库 `MajorYun/QuotaForge`：stable 仅读 `releases/latest/download/latest.json`（404 → `stable_manifest_missing`「当前没有可用的正式版清单」，不切 RC）；preview 分页读取 releases（过滤 draft/缺资产/低版本，跟随受信 Link）。返回 `{state, channel, arch, currentVersion, offer, error, cache{etag, checkedAt, notModified, stale, cachedVersion}, source, observedAt, install{..., installAllowed}}`。ETag 合并/304 复用；离线失败仅展示过期缓存且 `installAllowed:false`。 |
+| `POST /api/updates/check` | `{channel:"stable"|"preview", arch?, currentVersion?, networkMode?:"direct"|"system"}`。固定仓库 `MajorYun/QuotaForge`：stable 仅读 `releases/latest/download/latest.json`（404 → `stable_manifest_missing`「当前没有可用的正式版清单」，不切 RC）；preview 分页读取 releases（过滤 draft/缺资产/低版本，跟随受信 Link）。返回 `{state, channel, arch, currentVersion, offer, error, cache{etag, checkedAt, notModified, stale, cachedVersion}, source, observedAt, install{..., installAllowed}}`。ETag 合并/304 复用；网络 36 秒整体期限、单次 12 秒、暂时错误最多重试一次，`network.attempts` 提供不含凭据的阶段、路由、次数、耗时、HTTP状态与失败类别；并发检查 409 `update_check_busy`。离线失败仅展示过期缓存、在线证明失效且 `installAllowed:false`。原生安装器传输独立。见 [更新网络](RC7-UPDATE-NETWORK.md)。 |
 | `POST /api/updates/confirm` | `{channel, offer, arch?, currentVersion?}` 需先检查且能力受支持；报价/摘要/来源变化返回 409 `offer_changed`，过期 `offer_stale`，不支持 `install_unsupported`。返回 `{confirmation:{confirmationId,digest,offer,confirmedAt}, state:"confirmed"}`。 |
 | `POST /api/updates/verify-install` | `{channel, offer, confirmationId, arch?, currentVersion?}` 安装前复验；拒绝 `not_confirmed`/`offer_changed`/`offer_stale`/`downgrade_blocked`/`signature_mismatch`/`install_unsupported`。 |
 | `POST /api/updates/transition` | `{event, detail?}` 状态机迁移；非法迁移 409 `invalid_transition`。 |

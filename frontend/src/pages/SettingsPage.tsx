@@ -1,5 +1,6 @@
 import { Updates } from '../components/Updates'
 import { BudgetPanel } from '../components/BudgetPanel'
+import { LegacyAuthorizationPanel } from '../components/layout/LegacyAuthorizationPanel'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import clsx from 'clsx'
@@ -570,6 +571,7 @@ export function SettingsPage() {
                     </button>
                   </div>
                 </section>
+                <LegacyAuthorizationPanel />
               </div>
             )}
 

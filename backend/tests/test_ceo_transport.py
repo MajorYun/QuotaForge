@@ -196,14 +196,14 @@ async def test_v3_device_signed_loopback_relay(client, project_tmp, tmp_path):
 
     identity=await cli("init")
     async with desktop() as owner:
-        signed=await cli("pair-request",{"target":target})
+        from tests.test_ceo_routine import make_proposal
+        signed=await cli("pair-request",{"target":target,"proposal":make_proposal([project["id"]],[],taskLimit=2)})
         request=await cli("relay",signed)
         assert request["fingerprint"]==identity["fingerprint"] and request["grant"] is None
         assert (await cli("relay",signed,deny=True))["code"]=="pair_denied"
         status=await owner("status")
         p=status["pending"]
-        grant=await owner("allow",pending=p["id"],fingerprint=p["fingerprint"],preview=p["preview"],
-                          projects=[project["id"]],accounts=[],tests=[],minutes=0,taskLimit=2)
+        grant=await owner("allow",pending=p["id"],fingerprint=p["fingerprint"],preview=p["preview"])
         gid=grant["grant"]["id"]
         query=dict(target=target,grant=gid,op="project.list",args={})
         signed=await cli("routine",query)

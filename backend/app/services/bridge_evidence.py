@@ -3,6 +3,7 @@ import re
 import unicodedata
 
 from .worktree import path_allowed
+from .audit_diagnostics import public_error
 
 # Reject the entire field before displaying it. No links, control characters,
 # filesystem paths, opaque identifiers, or credential-shaped text.
@@ -50,7 +51,8 @@ def audit_details(task):
                     passed=r.get("passed") is True, timed_out=r.get("timed_out") is True)
                for r in commands[:12] if isinstance(r, dict)]
     kind = report.get("verification_kind")
-    return {"verification": dict(kind=kind if kind in ("diff_check","commands","existence","python-project") else "unknown",
+    failure = public_error(audit.get("error_code")) if audit.get("error_code") else None
+    return {"auditError": failure, "verification": dict(kind=kind if kind in ("diff_check","commands","existence","python-project") else "unknown",
             functional_tests=report.get("functional_tests") if report.get("functional_tests") in ("passed","failed","not_run") else "unknown",
             baseline=report.get("baseline") if re.fullmatch("[0-9a-f]{40}", str(report.get("baseline"))) else None,
             reviewed=report.get("reviewed_head") if re.fullmatch("[0-9a-f]{40}", str(report.get("reviewed_head"))) else None,

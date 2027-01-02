@@ -53,7 +53,7 @@ from ..serializers import (
     usage_to_dict,
 )
 from . import budget as budget_service
-from . import context_pack, effort, review, sessions, tools as tools_service, watchdog
+from . import audit_diagnostics, context_pack, effort, review, sessions, tools as tools_service, watchdog
 from . import mcp_service, quota_model, quota_service, runtime
 from .usage_calc import aggregate_usage, compute_account_quota
 from .worktree import (
@@ -251,6 +251,16 @@ class Engine:
                 run.error = "应用重启或异常退出，运行被中断"
                 task = await db.get(Task, run.task_id)
                 if task is not None and task.status in ("running", "auditing"):
+                    plan=await db.get(Plan,task.plan_id) if task.plan_id else None
+                    if plan and (plan.raw or {}).get("delegated_dot"):
+                        if task.status=="auditing":
+                            run.status="failed"; run.error_code="audit_interrupted"
+                            task.audit_report={"verdict":"unavailable","summary":audit_diagnostics.MESSAGES["audit_interrupted"],
+                                               "issues":[],"error_code":"audit_interrupted"}
+                        task.status="failed"; task.error_code=run.error_code or "permission_denied"
+                        task.resume_requested=False
+                        task.status_detail="应用重启，委托授权已停止；保留交付与证据，禁止自动重试"
+                        continue
                     task.status = "pending"
                     task.error_code = None
                     task.resume_requested = bool(task.session_id)
@@ -260,6 +270,13 @@ class Engine:
                                      payload={"previous_run_id": run.id}))
             res2 = await db.execute(select(Task).where(Task.status.in_(["running", "auditing"])))
             for task in res2.scalars().all():
+                if task.status not in ("running","auditing"):
+                    continue
+                plan=await db.get(Plan,task.plan_id) if task.plan_id else None
+                if plan and (plan.raw or {}).get("delegated_dot"):
+                    task.status="failed"; task.error_code="permission_denied"; task.resume_requested=False
+                    task.status_detail="应用重启，委托授权已停止；禁止自动重试"
+                    continue
                 task.status = "pending"
                 task.error_code = None
                 task.resume_requested = bool(task.session_id)
@@ -969,6 +986,46 @@ class Engine:
             self._release_runner(task_id)
             self.notify()
 
+    async def _run_reaudit(self, task_id: int, prior_id: int, expected_head: str) -> None:
+        """Explicit post-commit code review only. Never invoke the developer."""
+        try:
+            from . import audit_recovery, delegation
+            async with self.sf() as db:
+                task=await db.get(Task,task_id)
+                if not task or task.status!="auditing":
+                    return
+                project=await db.get(Project,task.project_id)
+                plan=await db.get(Plan,task.plan_id)
+                lease=await delegation.check(db,self,task,project)
+                execution, _, prior, head, diff, tests = await audit_recovery.pinned_review(
+                    db,task,project,plan,recovery=True,queued=True)
+                if not lease or not lease.valid() or prior.id!=prior_id or head!=expected_head:
+                    raise PermissionError
+                executor=await db.get(Role,execution.role_id)
+                await self._audit_phase(db,task,project,executor,task.worktree_path,task.base_commit,
+                                        diff,tests,execution,required=True)
+                await db.commit()
+        except asyncio.CancelledError:
+            # Preserve the previously verified worktree when cancelling only a review.
+            async with self.sf() as db:
+                task=await db.get(Task,task_id)
+                if task and task.status=="auditing":
+                    for run in await db.scalars(select(TaskRun).where(TaskRun.task_id==task_id,TaskRun.status=="running")):
+                        run.status="interrupted"; run.error_code="audit_cancelled"; run.finished_at=utcnow()
+                    await self._set_status(db,task,"failed","重审已取消，原始交付保留",error_code="audit_cancelled")
+                    await db.commit()
+        except Exception:
+            async with self.sf() as db:
+                task=await db.get(Task,task_id)
+                if task and task.status=="auditing":
+                    for run in await db.scalars(select(TaskRun).where(TaskRun.task_id==task_id,TaskRun.status=="running")):
+                        run.status="failed"; run.error_code="audit_authority_changed"; run.finished_at=utcnow()
+                    await self._set_status(db,task,"failed","重审前授权、提交或证据校验失败，原始交付保留",error_code="audit_authority_changed")
+                    await db.commit()
+        finally:
+            self._release_runner(task_id)
+            self.notify()
+
     async def _unexpected_failure(self, task_id: int, exc: Exception) -> None:
         try:
             async with self.sf() as db:
@@ -1572,7 +1629,8 @@ class Engine:
                 if (not lease.valid() or (role.permissions or {}).get("run_commands") is not True
                         or "run_tests" not in (role.allowed_tools or [])):
                     raise PermissionError
-                check = await ceo_scope.verify(wt_path, lease.scope, extra_forbidden)
+                check = await ceo_scope.verify(wt_path, lease.scope, extra_forbidden, project_root=project.path,
+                                               checkout_digest=lease.checkout_pins[task.id][ceo_scope.TEST])
                 if (not lease.valid() or await git_ops.rev_parse(wt_path, "HEAD") != reviewed_head
                         or await git_ops.is_dirty(wt_path)):
                     check.update(passed=False, output="测试期间工作树或授权发生变化")
@@ -1911,10 +1969,8 @@ class Engine:
             guard_fired = exc.trigger
         except CapabilityUnavailable:
             acc["error"] = {"code": "capability_unavailable", "message": "平台不支持审计调用", "retryable": False}
-        except ProviderError as exc:
-            acc["error"] = {"code": exc.code, "message": redact(str(exc)), "retryable": exc.retryable}
-        except Exception as exc:  # noqa: BLE001
-            acc["error"] = {"code": "provider_error", "message": redact(str(exc)), "retryable": True}
+        except Exception as exc:  # Safe, typed diagnostics, including ProviderError.
+            acc["error"] = {**audit_diagnostics.from_exception(exc), "retryable": False}
         acc["guard_fired"] = guard_fired
         await self._settle_budget(db, run.id, acc, (task, run, reviewer, account, model, provider, project, exec_run))
         if guard_fired is not None:
@@ -1925,16 +1981,27 @@ class Engine:
             await db.commit()
             return
         error_info = acc.get("error")
+        if gated and not error_info:
+            try:
+                pinned=test_report.get("reviewed_head") or test_report.get("dual_review_head")
+                if (not pinned or (lease and not lease.valid()) or await git_ops.rev_parse(wt_path,"HEAD")!=pinned
+                        or await git_ops.is_dirty(wt_path)):
+                    raise PermissionError
+            except (PermissionError,OSError,RuntimeError):
+                error_info={**audit_diagnostics.public_error("audit_authority_changed"),"retryable":False}
 
         if error_info:
-            code = str(error_info.get("code") or "provider_error")
-            msg = clip(redact(str(error_info.get("message") or code)), 500)
+            diagnostic = audit_diagnostics.public_error(error_info.get("code"))
+            code, msg = diagnostic["code"], diagnostic["message"]
             run.status = "failed"
             run.error_code = code
             run.error = msg
             run.finished_at = utcnow()
             task.audit_report = {"round": audit_round, "verdict": "unavailable", "summary": f"审计执行失败：{msg}",
-                                 "issues": [], "audited_at": iso(utcnow()), "error_code": code}
+                                 "issues": [], "audited_at": iso(utcnow()), "error_code": code,
+                                 "error_stage": "review_stream"}
+            await self._emit(db,task,run.id,"audit_error",msg,
+                             {**diagnostic,"stage":"review_stream","audit_round":audit_round},level="warning")
             if code == "quota_exceeded":
                 account.status = "quota_exceeded"
                 account.status_detail = f"审计调用额度不足：{msg}"
@@ -1951,20 +2018,37 @@ class Engine:
                 self.bus.publish("account_update", {"account_id": account.id})
                 await db.commit()
             else:
-                await self._emit(db, task, run.id, "audit_error", f"审计执行失败（{code}）：{msg}",
-                                 {"code": code, "audit_round": audit_round}, level="warning")
                 await self._set_status(db, task, "failed" if gated else "awaiting_approval",
-                                       f"审计执行失败（{code}），转人工验收", error_code=None)
+                                       f"审计执行失败（{code}）：{msg}", error_code=code)
                 await db.commit()
             return
 
         text = str(acc.get("result_text") or "")
-        run.summary = clip(text, 4000)
+        run.summary = "已接收最终审查报告，等待校验" if gated else clip(text, 4000)
         try:
             head_sha = await git_ops.rev_parse(wt_path, "HEAD")
         except git_ops.GitError:
             head_sha = base_commit
-        parsed, _ = review._parse(text) if text.strip() else (None, "")
+        if gated:
+            from .delivery_protocol import no_protocol, unique_object
+            try:
+                no_protocol(text)
+                parsed=json.loads(text,object_pairs_hook=unique_object)
+                def check_strings(value):
+                    if isinstance(value,str):
+                        no_protocol(value)
+                    elif isinstance(value,list):
+                        for v in value: check_strings(v)
+                    elif isinstance(value,dict):
+                        for k,v in value.items():
+                            no_protocol(k); check_strings(v)
+                check_strings(parsed)
+                if not isinstance(parsed,dict):
+                    parsed=None
+            except (ValueError,RecursionError,ProviderError):
+                parsed=None
+        else:
+            parsed, _ = review._parse(text) if text.strip() else (None, "")
         expected_review_role = review.SECURITY_ROLE if security else review.CODE_ROLE
         if review.is_new_format(parsed):
             # Evidence-bound structured review (P1-04): invalid output or missing
@@ -2011,7 +2095,7 @@ class Engine:
             run.finished_at = utcnow()
             task.audit_report = {
                 "round": audit_round, "verdict": mapped_verdict, "summary": summary,
-                "issues": findings, "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
+                "issues": findings, "raw_text": "" if gated else clip(text, 3000), "audited_at": iso(utcnow()),
                 "model_key": model.model_key, "reviewer_role_id": reviewer.id,
                 "reviewer_name": reviewer.name, "decision": decision,
                 "errors": errors, "review_id": recorded["review"]["id"],
@@ -2047,7 +2131,7 @@ class Engine:
                 await self._maybe_auto_merge(db, task)
             return
 
-        verdict = parse_audit_verdict(text, strict=gated)
+        verdict = parse_audit_verdict(text, strict=gated) if not gated or parsed is not None else None
         run.status = "succeeded" if verdict is not None else "failed"
         if verdict is None:
             run.error_code = "audit_unparsable"
@@ -2056,11 +2140,14 @@ class Engine:
         if verdict is None:
             task.audit_report = {"round": audit_round, "verdict": "unknown",
                                  "summary": "审计输出无法解析为约定的 JSON，转人工验收",
-                                 "issues": [], "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
-                                 "model_key": model.model_key, "reviewer_role_id": reviewer.id}
+                                 "issues": [], "raw_text": "" if gated else clip(text, 3000), "audited_at": iso(utcnow()),
+                                 "model_key": model.model_key, "reviewer_role_id": reviewer.id,
+                                 "error_code": "audit_unparsable", "error_stage": "review_parse"}
+            await self._emit(db, task, run.id, "audit_error",audit_diagnostics.MESSAGES["audit_unparsable"],
+                             {"code":"audit_unparsable","stage":"review_parse"},level="warning")
             await self._emit(db, task, run.id, "audit",
                              "审计输出无法解析为 JSON，转人工验收", task.audit_report, level="warning")
-            await self._set_status(db, task, "failed" if gated else "awaiting_approval", "审计输出无法解析，等待用户验收", error_code=None)
+            await self._set_status(db, task, "failed" if gated else "awaiting_approval", "审计输出无法解析，等待用户验收", error_code="audit_unparsable")
             await db.commit()
             return
 
@@ -2091,7 +2178,7 @@ class Engine:
         run.audit = verdict
         task.audit_report = {
             "round": audit_round, "verdict": verdict["verdict"], "summary": verdict["summary"],
-            "issues": verdict["issues"], "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),
+            "issues": verdict["issues"], "raw_text": "" if gated else clip(text, 3000), "audited_at": iso(utcnow()),
             "model_key": model.model_key, "reviewer_role_id": reviewer.id, "reviewer_name": reviewer.name,
             "legacy_format": True, "review_id": recorded["review"]["id"],
         }
@@ -2531,7 +2618,15 @@ class Engine:
                 if is_ceo or test_report.get("dual_review_required") or self._strict_risk(task, changed):
                     runs = list(await db.scalars(select(TaskRun).where(TaskRun.task_id == task.id)
                                                  .order_by(TaskRun.id.desc()).limit(3)))
-                    if (actor == "auto" or await git_ops.rev_parse(project.path, project.base_branch) != task.base_commit
+                    if is_ceo and plan.planner=="ceo-v3":
+                        from .audit_recovery import pinned_review
+                        try:
+                            await pinned_review(db,task,project,plan)
+                        except (ValueError,PermissionError,OSError,RuntimeError) as exc:
+                            raise EngineError("原始交付、测试或独立审查证据无效", "permission_denied", 403) from exc
+                        if actor=="auto":
+                            raise EngineError("须人工批准", "permission_denied", 403)
+                    elif (actor == "auto" or await git_ops.rev_parse(project.path, project.base_branch) != task.base_commit
                             or head != (test_report.get("reviewed_head") if is_ceo else test_report.get("dual_review_head"))
                             or [r.phase for r in runs] != ["audit", "security", "execute"]
                             or len({r.role_id for r in runs}) != 3

@@ -17,7 +17,8 @@ from tests.test_ceo_routine_ops import call, card, grant
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid",[False,True])
-async def test_routine_restricted_multifile_execution(client, project_tmp, monkeypatch, invalid):
+@pytest.mark.parametrize("autocrlf",[False,True])
+async def test_routine_restricted_multifile_execution(client, project_tmp, monkeypatch, invalid, autocrlf):
     wb,wa,wm=await catalog_login(client,monkeypatch,"workbuddy")
     codex,ca,cm=await catalog_login(client,monkeypatch,"codex")
     calls=[]
@@ -27,6 +28,9 @@ async def test_routine_restricted_multifile_execution(client, project_tmp, monke
             assert not req.role_allowed_tools and not req.session_id
             if req.mode=="execute":
                 assert "ORIGINAL" in req.description
+                # Actual checkout has CRLF despite the owner's root LF bytes.
+                if autocrlf:
+                    assert "a = 1 # ORIGINAL\\r\\n" in req.description
                 text=json.dumps({"src/old.py":"a = 2\n","src/new.py":
                     "<｜DSML｜invoke>" if invalid else "b = 3\n"})
             else:
@@ -37,19 +41,21 @@ async def test_routine_restricted_multifile_execution(client, project_tmp, monke
     monkeypatch.setattr(engine,"build_adapter",lambda *a:Stub())
     monkeypatch.setattr(client.app_engine,"_should_sync_quota",lambda *a:False)
     team=await create_team(client,"routine_ex",with_security=True)
-    p=await create_project(client,project_tmp,"routine_ex_"+str(invalid),team["id"])
+    p=await create_project(client,project_tmp,"routine_ex_"+str(invalid)+"_"+str(autocrlf),team["id"])
     root=Path(p["path"])
+    await git_ops.run_git(["config", "--local", "core.autocrlf", str(autocrlf).lower()], cwd=str(root))
+    git_config=(root/".git/config").read_bytes()
     (root/"src").mkdir(exist_ok=True)
     (root/"tests").mkdir(exist_ok=True)
-    (root/"src/old.py").write_text("a = 1 # ORIGINAL\n",encoding="utf8")
-    (root/"tests/qf_verify.py").write_text(
+    (root/"src/old.py").write_bytes(b"a = 1 # ORIGINAL\n")
+    (root/"tests/qf_verify.py").write_bytes(
         "import ast,pathlib,unittest\n"
         "class Contract(unittest.TestCase):\n"
         " def test_contract(self):\n"
         "  a=ast.literal_eval(pathlib.Path('src/old.py').read_text().split('=')[1].strip())\n"
         "  b=ast.literal_eval(pathlib.Path('src/new.py').read_text().split('=')[1].strip())\n"
         "  self.assertEqual(a+b,5)\n"
-        "unittest.main()\n",encoding="utf8")
+        "unittest.main()\n".encode("utf8"))
     await git_ops.commit_all(str(root),"owner fixture")
     e=client.app_engine
     async with SessionLocal() as db:
@@ -77,7 +83,9 @@ async def test_routine_restricted_multifile_execution(client, project_tmp, monke
             return state if state["state"] in ("failed","awaiting_approval") else None
 
     result=await wait_until(status,timeout=15,desc="v3 restricted execution")
-    assert (root/"src/old.py").read_text().strip()=="a = 1 # ORIGINAL"
+    assert (root/"src/old.py").read_bytes()==b"a = 1 # ORIGINAL\n"
+    assert (root/"tests/qf_verify.py").read_bytes().endswith(b"unittest.main()\n")
+    assert (root/".git/config").read_bytes()==git_config
     assert not (root/"src/new.py").exists()
     async with SessionLocal() as db:
         row=await db.get(Task,tid)
@@ -87,7 +95,7 @@ async def test_routine_restricted_multifile_execution(client, project_tmp, monke
             assert result["state"]=="failed",result
             assert result["errorCode"]=="delivery_protocol_markup" and result["statusDetail"]
             assert calls==["developer"]
-            assert (wt/"src/old.py").read_text().strip()=="a = 1 # ORIGINAL"
+            assert (wt/"src/old.py").read_bytes()==(b"a = 1 # ORIGINAL\r\n" if autocrlf else b"a = 1 # ORIGINAL\n")
             assert not (wt/"src/new.py").exists()
         else:
             assert result["state"]=="awaiting_approval",result

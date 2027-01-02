@@ -63,6 +63,7 @@ import type {
   LifecycleState,
   UpdateChannel,
   UpdateCheckResult,
+  UpdateNetworkMode,
   UpdateConfirmResult,
   UpdateOffer,
   UpdateStatus,
@@ -402,8 +403,8 @@ export const api = {
   updateSettings: (payload: Record<string, unknown>) => request<SettingsResponse>('PATCH', '/api/settings', payload),
   lifecycleState: () => request<LifecycleState>('GET', '/api/lifecycle/state'),
   updatesStatus: () => request<UpdateStatus>('GET', '/api/updates/status'),
-  checkUpdates: (payload: { channel: UpdateChannel; arch?: string }) =>
-    request<UpdateCheckResult>('POST', '/api/updates/check', payload),
+  checkUpdates: (payload: { channel: UpdateChannel; arch?: string; networkMode?: UpdateNetworkMode }) =>
+    request<UpdateCheckResult>('POST', '/api/updates/check', payload, 45000),
   confirmUpdate: (payload: { channel: UpdateChannel; offer: UpdateOffer; arch?: string }) =>
     request<UpdateConfirmResult>('POST', '/api/updates/confirm', payload),
   verifyUpdateInstall: (payload: {

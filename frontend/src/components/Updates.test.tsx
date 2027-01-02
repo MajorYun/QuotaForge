@@ -163,3 +163,30 @@ it('blocks install when verification is rejected after confirmation', async () =
   expect(invoke).not.toHaveBeenCalledWith('check_update', expect.anything())
   confirm.mockRestore()
 })
+
+it('makes the owner-selected proxy check explicit and displays bounded safe route diagnostics', async () => {
+  vi.mocked(api.checkUpdates).mockResolvedValue(checkResult({
+    state: 'error', offer: null, install: installCapability(),
+    error: { code: 'timeout', message: '连接更新服务超时，请检查网络后重试' },
+    network: {
+      mode: 'system', deadlineSeconds: 36,
+      attempts: [
+        { stage: 'release_list', attempt: 1, route: 'proxy', result: 'timeout', phase: 'connect', elapsedMs: 12000 },
+        { stage: 'release_list', attempt: 2, route: 'proxy', result: 'http', status: 503, elapsedMs: 300 },
+      ],
+    },
+  }) as never)
+  render(<Updates version="1.1.0-rc.6" />)
+  await screen.findByLabelText('检查网络方式')
+  fireEvent.change(screen.getByLabelText('检查网络方式'), { target: { value: 'system' } })
+  expect(localStorage.getItem('qf.updateNetwork')).toBe('system')
+  fireEvent.click(screen.getByText('检查更新'))
+  await screen.findByText(/连接更新服务超时/)
+  expect(api.checkUpdates).toHaveBeenCalledWith({ channel: 'stable', networkMode: 'system' })
+  expect(screen.getByText(/发布列表 · 第 1 次 · 已配置代理/)).toBeTruthy()
+  expect(screen.getByText(/HTTP 503/)).toBeTruthy()
+  expect(screen.getByText(/不记录代理地址、凭据/)).toBeTruthy()
+  expect(screen.queryByText(/确认并安装 v/)).toBeNull()
+  fireEvent.change(screen.getByLabelText('检查网络方式'), { target: { value: 'direct' } })
+  expect(screen.queryByText(/连接更新服务超时/)).toBeNull()
+})

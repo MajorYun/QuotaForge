@@ -717,6 +717,7 @@ async def verify_repository(token: str, repository_id: int) -> dict[str, Any]:
         "defaultBranch": default_branch if isinstance(default_branch, str) else "",
         "canRead": can_read,
         "archived": bool(body.get("archived")),
+        "sizeKiB": body.get("size") if type(body.get("size")) is int and body["size"] >= 0 else None,
     }
 
 

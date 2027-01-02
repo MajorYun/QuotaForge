@@ -55,7 +55,8 @@ def main():
         payload = b'QuotaForge.CEO.pair.v2\n' + (d['target']+'\n'+d['challenge']).encode()
         return dict(result, proof=key.sign(payload).hex())
     if args.action in ("pair-request", "pair-status"):
-        if set(d) != {"target"}:
+        required={"target","proposal"} if args.action=="pair-request" else {"target"}
+        if set(d)!=required or (args.action=="pair-request" and type(d["proposal"]) is not dict):
             raise ValueError
         d.update(public=public.hex(), action="request" if args.action == "pair-request" else "status")
         route = "pair-v3"

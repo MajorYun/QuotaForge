@@ -22,7 +22,7 @@ from .providers.workspace_tools import Workspace, safe_path
 from .schemas import (ProjectUpdate, RoleBindingIn, RoleCreate, RoleUpdate, TaskCreate,
                       TeamCreate, TeamUpdate)
 from .secrets_store import redact
-from .services import budget, ceo_scope, git_ops
+from .services import audit_diagnostics, budget, ceo_scope, git_ops
 from .services.bridge_evidence import public_text, tool_metadata
 from .services.delegation import (GrantError, Lease, binding_identity, digest, fingerprint,
                                   identity, model_pin)
@@ -32,9 +32,9 @@ from .services.title_policy import display_title, validate_title
 from .utils import iso, utcnow
 
 WRITE = {
-    "project.bind", "team.create", "team.update", "team.archive",
-    "role.create", "role.update", "task.card", "task.execute", "task.reassign",
-    "task.adjust", "task.stop", "task.pause", "task.resume", "budget.lower",
+    "project.bind", "project.initialize", "team.create", "team.update", "team.archive",
+    "role.create", "role.update", "task.card", "task.maintenance_card", "task.execute", "task.reassign",
+    "task.adjust", "task.stop", "task.pause", "task.resume", "task.reaudit", "budget.lower",
 }
 OPS = WRITE | {
     "project.list", "project.get", "team.list", "role.list", "model.list",
@@ -51,7 +51,7 @@ _PROTECTED = (
     "backend/alembic/", "backend/migrations/",
     "backend/app/services/budget.", "backend/app/services/ledger.",
     "backend/app/services/ceo_scope.", "backend/app/services/control.",
-    "backend/app/services/delegation.", "backend/app/services/delivery_protocol.",
+    "backend/app/services/delegation.", "backend/app/services/delivery_protocol.", "backend/app/services/audit_recovery.", "backend/app/services/audit_diagnostics.",
     "backend/app/services/dot_control.", "backend/app/services/engine.",
     "backend/app/services/git_ops.", "backend/app/services/worktree.",
     "backend/app/services/runtime.", "backend/app/services/policy.",
@@ -66,7 +66,7 @@ _PROTECTED = (
     "backend/app/api/lifecycle.", "backend/app/api/extensions.", "backend/app/api/terminal.",
     "backend/app/api/devtools_ext.", "backend/app/api/git_ext.", "backend/app/api/harness.",
     "frontend/src-tauri/", "frontend/src/api/",
-    "frontend/src/components/layout/dot", "frontend/src/components/layout/ceo",
+    "frontend/src/components/layout/dot", "frontend/src/components/layout/ceo", "frontend/src/components/layout/legacyauthorization",
     "frontend/src/lib/ceo", "frontend/src/lib/desktop", "frontend/src/lib/api.",
     "frontend/src/components/updates", "frontend/src/components/budgetpanel",
     "backend/tests/test_ceo", "backend/tests/test_dot", "backend/tests/test_security",
@@ -301,11 +301,11 @@ async def task(db,g,i,*,own=False):
     return t,p,plan
 
 
-def task_view_safe(t):
+def task_view_safe(t, maintenance=()):
     return dict(id=t.id,project=t.project_id,team=t.team_id,plan=t.plan_id,role=t.role_id,
                 title=display_title(t.title),state=tag(t.status),statusDetail=safe_detail(t.status_detail),
                 errorCode=tag(t.error_code), summary=public_text(t.summary), updated=iso(t.updated_at),
-                deliverables=[v for v in (t.deliverables or []) if ordinary_path(v)])
+                deliverables=[v for v in (t.deliverables or []) if ordinary_path(v) or v in maintenance and ceo_scope.allowed(v)])
 
 
 async def trusted_git_root(p):
@@ -371,7 +371,7 @@ def schedule_view(state):
 
 async def _safe_file(t,p,op,args):
     rel=args["path"]
-    require(ordinary_path(rel) and rel in (t.deliverables or []) and rel in (t.allowed_paths or []),
+    require((ordinary_path(rel) or rel in args.get("_maintenance",()) and ceo_scope.allowed(rel)) and rel in (t.deliverables or []) and rel in (t.allowed_paths or []),
             "成果路径不在任务范围内")
     require(t.status in _TERMINAL and t.worktree_path, "成果尚未就绪")
     root_path(p)
@@ -419,6 +419,9 @@ async def _safe_file(t,p,op,args):
 async def business(db,engine,g,op,args):
     """All fields explicitly enumerated; unknown operations denied."""
     require(op in OPS and g["_valid"](), "授权已撤销或操作不支持")
+    if op=="project.initialize":
+        from .ceo_project_init import initialize
+        return await initialize(db,g,args)
     if op=="project.list":
         fields(args)
         out=[]
@@ -526,15 +529,25 @@ async def business(db,engine,g,op,args):
                 if len(out)>=offset+200:
                     return out[offset:]
         return out[offset:]
-    if op=="task.card":
-        fields(args,("project","role","title","goal","plan","nonGoals","tests","files","dependencies","verify"))
+    if op in ("task.card","task.maintenance_card"):
+        protected=op=="task.maintenance_card"
+        keys=("project","role","title","goal","plan","nonGoals","tests","files","dependencies","verify")
+        fields(args,keys+("proposal",) if protected else keys)
         p=await project(db,g,args["project"])
         t=await team(db,g,p.team_id)
         r=await db.get(Role,integer(args["role"]))
         require(r and r.team_id==t.id and r.template_key=="developer","请选择团队开发角色")
         files=args["files"]
-        require(type(files) is list and 1<=len(files)<=8 and all(ordinary_path(f) for f in files)
-                and len(set(f.casefold() for f in files))==len(files),"仅允许不重复的普通项目文件，受保护路径需独立授权")
+        permit=None
+        if protected:
+            from .ceo_project_init import maintenance_matches
+            require(type(args["proposal"]) is str,"维护授权编号无效")
+            permit=g.get("maintenance",{}).get(args["proposal"])
+            require(permit and permit["files"]==files and permit["project"]==p.id
+                    and args["verify"] is False,"只能使用业主批准的维护文件；禁止运行修改后的代码")
+        else:
+            require(type(files) is list and 1<=len(files)<=8 and all(ordinary_path(f) for f in files)
+                    and len(set(f.casefold() for f in files))==len(files),"仅允许不重复的普通项目文件，受保护路径需独立授权")
         require(type(args["verify"]) is bool,"固定测试开关必须是布尔值")
         tests=args["tests"]
         require(type(tests) is list and 1<=len(tests)<=10,"需要验收标准")
@@ -548,15 +561,28 @@ async def business(db,engine,g,op,args):
             dep=await db.get(Task,integer(d))
             require(dep and dep.project_id==p.id and dep.merged_at,"依赖须为同项目已合并任务")
         rules,base=await baseline(p,files,args["verify"],g["tests"].get(str(p.id)))
+        extra={}
+        if permit:
+            maintenance_matches(p,permit,files,rules,base)
+            instruction += "\nOwner approved protected maintenance reason: "+permit["reason"]
+            extra["maintenance"]=dict(permit)
+            extra["maintenanceProposal"]=args["proposal"]
         plan=Plan(project_id=p.id,team_id=t.id,planner="ceo-v3",status="draft",requirement=instruction,
-                  summary=title,raw=dict(grant=g["id"],rules=rules,scope=base,dependencies=deps))
+                  summary=title,raw=dict(grant=g["id"],rules=rules,scope=base,dependencies=deps,**extra))
         db.add(plan); await db.flush()
         item=await add_plan_task(plan.id,TaskCreate(title=title,description=instruction,goal=goal,
             acceptance_criteria=tests,role_id=r.id,allowed_paths=files,deliverables=files,max_retries=0),db)
         draft=await db.get(Task,item["id"])
         plan.raw={**plan.raw,"fingerprint":fingerprint(p,draft)}
         await db.flush()
-        return task_view_safe(draft)
+        if permit:
+            # The SQLite plan is a draft record, not protected authority.
+            # Persist the one-time accepted permit and immutable task identity
+            # in the owner-vault-pinned grant itself.
+            g["maintenance"].pop(args["proposal"])
+            g.setdefault("maintenanceUsed",{})[str(draft.id)]={
+                "proposal":args["proposal"],"permit":digest(permit),"task":fingerprint(p,draft)}
+        return task_view_safe(draft, files if permit else ())
     if op=="task.list":
         fields(args,("project",),("cursor",))
         p=await project(db,g,args["project"])
@@ -565,13 +591,35 @@ async def business(db,engine,g,op,args):
         return [task_view_safe(t) for t in rows]
     if op.startswith("task."):
         if op=="task.execute": fields(args,("task","version"))
+        elif op=="task.reaudit": fields(args,("task","prior","head"))
         elif op=="task.reassign": fields(args,("task","role","version"))
         elif op=="task.adjust": fields(args,("task","version","priority"))
         elif op in ("task.result","task.diff"): fields(args,("task","path"),("cursor",))
         elif op=="task.events": fields(args,("task",),("cursor",))
         else: fields(args,("task",))
-        t,p,plan=await task(db,g,args["task"],own=op in WRITE)
-        if op=="task.status": return task_view_safe(t)
+        t,p,plan=await task(db,g,args["task"],own=op in WRITE and op not in ("task.reaudit","task.stop"))
+        if op=="task.stop":
+            require(plan and plan.planner=="ceo-v3" and plan.project_id==p.id and plan.team_id==t.team_id==p.team_id,
+                    "任务超出本次授权")
+            lease=getattr(engine,"ceo_routine_leases",{}).get(t.id)
+            require(plan.raw.get("grant")==g["id"] or (lease and lease.valid()
+                    and lease.grant_id==g["id"] and lease.started.get(t.id)=="reaudit"),
+                    "只允许控制本次授权的任务或显式重审")
+            await team(db,g,t.team_id)
+        if op=="task.reaudit":
+            require(plan and not (plan.raw or {}).get("maintenance"),
+                    "受保护维护任务不允许通过普通重审权限读取或执行")
+        scoped_maintenance=()
+        if plan and plan.planner=="ceo-v3" and plan.raw.get("grant")==g["id"] and plan.raw.get("maintenance"):
+            permit=plan.raw["maintenance"]
+            pinned=g.get("maintenanceUsed",{}).get(str(t.id))
+            require(pinned and pinned=={"proposal":plan.raw.get("maintenanceProposal"),
+                    "permit":digest(permit),"task":fingerprint(p,t)},
+                    "维护草稿未匹配业主授权的已使用许可")
+            from .ceo_project_init import maintenance_matches
+            maintenance_matches(p,permit,t.deliverables,plan.raw["rules"],plan.raw["scope"])
+            scoped_maintenance=permit["files"]
+        if op=="task.status": return task_view_safe(t,scoped_maintenance)
         if op=="task.schedule": return schedule_view(await schedule(db,engine,t,"schedule",[str(p.id),str(t.id)]))
         if op=="task.execute":
             require(type(args["version"]) is str and re.fullmatch("[0-9a-f]{64}",args["version"]),"任务编排版本无效")
@@ -585,6 +633,12 @@ async def business(db,engine,g,op,args):
                     "草稿已变动，请重新创建任务")
             rules,base=await baseline(p,t.deliverables,bool(plan.raw["rules"]["verify"]),g["tests"].get(str(p.id)))
             require(rules==plan.raw["rules"] and base==plan.raw["scope"],"Git 基线或文件内容已改变，请重建任务")
+            maintenance=plan.raw.get("maintenance")
+            if maintenance:
+                from .ceo_project_init import maintenance_matches
+                maintenance_matches(p,maintenance,t.deliverables,rules,base)
+            else:
+                require(all(ordinary_path(f) for f in t.deliverables),"受保护文件须获得独立维护批准")
             lease=Lease(dict(mode="control",taskLimit=1,requestLimit=3),g["_valid"])
             lease.ceo=True; lease.planner="ceo-v3"; lease.grant_id=g["id"]
             lease.kinds=("developer","security_engineer","reviewer")
@@ -598,7 +652,12 @@ async def business(db,engine,g,op,args):
             pid, tid = p.id, t.team_id
             async def scope_guard(fresh):
                 try:
-                    await trusted_git_root(await project(fresh,g,pid))
+                    approved=await project(fresh,g,pid)
+                    await trusted_git_root(approved)
+                    if maintenance:
+                        require(await git_ops.rev_parse(approved.path,"HEAD")==maintenance["head"]
+                                and await git_ops.rev_parse(approved.path,"refs/heads/"+approved.base_branch)==maintenance["head"],
+                                "候选分支基线已变化")
                     await team(fresh,g,tid)
                     for aid in valid_accounts:
                         await account(fresh,g,aid)
@@ -611,6 +670,63 @@ async def business(db,engine,g,op,args):
             engine.ceo_routine_leases[t.id]=lease
             g["remaining"]-=1
             return result
+        if op=="task.reaudit":
+            from .services.audit_recovery import pinned_review
+            from .models import Approval
+            require(g["remaining"]>0 and isinstance(g.get("_post_commit"),list),
+                    "本次授权没有可用的重审额度")
+            require(not engine._active and not engine._dispatch_frozen,
+                    "请等待当前任务结束后再显式重审")
+            await team(db,g,t.team_id)
+            await trusted_git_root(p)
+            execution, security, prior, head, _, _ = await pinned_review(db,t,p,plan,recovery=True)
+            require(integer(args["prior"])==prior.id and args["head"]==head,"审查状态或交付提交已改变")
+            rules,base=await baseline(p,t.deliverables,bool(plan.raw["rules"]["verify"]),g["tests"].get(str(p.id)))
+            prior_scope=plan.raw["scope"]
+            require(rules==plan.raw["rules"] and base.get("head")==prior_scope.get("head")
+                    and base.get("inputs")==prior_scope.get("inputs")
+                    and ("checkout" not in prior_scope or base.get("checkout")==prior_scope["checkout"]),
+                    "原始基线、批准的测试或文件内容已变化")
+            lease=Lease(dict(mode="control",taskLimit=1,requestLimit=3),g["_valid"])
+            lease.ceo=True; lease.planner="ceo-v3"; lease.grant_id=g["id"]
+            lease.kinds=("reviewer",)
+            lease.scope=base; lease.rules={t.id:rules}; lease.pairs={}
+            valid_accounts={}
+            for r in await db.scalars(select(Role).where(Role.team_id==t.team_id,Role.template_key.in_(lease.kinds))):
+                require(r.account_id and r.model_id,"当前角色绑定不完整")
+                a,m,provider=await binding(db,g,r.account_id,r.model_id)
+                lease.pairs[a.id,m.id]=(identity(provider,a,m),model_pin(m))
+                valid_accounts[a.id]=(a.provider_id,a.created_at)
+            pid,tid,team_id=p.id,t.id,t.team_id
+            async def scope_guard(fresh):
+                try:
+                    await trusted_git_root(await project(fresh,g,pid))
+                    await team(fresh,g,team_id)
+                    for aid in valid_accounts:
+                        await account(fresh,g,aid)
+                except (GrantError,PermissionError,OSError,RuntimeError) as exc:
+                    raise PermissionError("CEO 项目或账号范围已变化") from exc
+            lease.scope_guard=scope_guard
+            await lease.bind(db,[team_id],valid_accounts)
+            lease.drafts[tid]=fingerprint(p,t)
+            lease.started[tid]="reaudit"
+            lease.used.update({(tid,"execute","developer"),(tid,"audit","security_engineer")})
+            lease.tasks=lease.calls=0
+            await lease.verify(db,t,p,engine)
+            db.add(Approval(task_id=tid,action="reaudit",actor="delegated_ceo",
+                       note=__import__("json").dumps(dict(prior=prior.id,head=head,base=t.base_commit,reviewer=prior.role_id))))
+            await engine._set_status(db,t,"auditing","已授权仅重审原始交付，等待独立代码审查")
+            g["remaining"]-=1
+            prior_id=prior.id
+            def launch():
+                import asyncio
+                if not hasattr(engine,"ceo_routine_leases"):
+                    engine.ceo_routine_leases={}
+                engine.ceo_routine_leases[tid]=lease
+                runner=asyncio.create_task(engine._run_reaudit(tid,prior_id,head),name=f"qf-reaudit-{tid}")
+                engine._active[tid]=runner
+            g["_post_commit"].append(launch)
+            return dict(task=tid,state="auditing",reviewCalls=1,developerCalls=0,reviewed=head)
         if op in ("task.reassign","task.adjust"):
             require(plan.status==t.status=="draft" and plan.raw["fingerprint"]==fingerprint(p,t),
                     "仅允许修改未运行且未被外部更改的草稿")
@@ -621,8 +737,10 @@ async def business(db,engine,g,op,args):
                 require(r and r.team_id==t.team_id and r.template_key=="developer","目标角色不属于团队开发人员")
                 t.role_id,t.role_hint=r.id,r.template_key
                 plan.raw={**plan.raw,"fingerprint":fingerprint(p,t)}
+                if scoped_maintenance:
+                    g["maintenanceUsed"][str(t.id)]["task"]=fingerprint(p,t)
                 await db.flush()
-                return task_view_safe(t)
+                return task_view_safe(t,scoped_maintenance)
             return await schedule(db,engine,t,"adjust",[str(p.id),str(t.id),args["version"],str(integer(args["priority"],0,10))])
         if op=="task.stop":
             active=engine._active.get(t.id)
@@ -650,8 +768,11 @@ async def business(db,engine,g,op,args):
             rows=await db.scalars(select(TaskEvent).where(TaskEvent.project_id==p.id,TaskEvent.task_id==t.id,
                     TaskEvent.id>cursor).order_by(TaskEvent.id).limit(50))
             return [dict(id=e.id,at=iso(e.ts),run=e.run_id,type=tag(e.type),level=tag(e.level),
-                message=safe_detail(e.message) if e.type in ("task_status","status","guard","error",
-                  "scope_violation","test_result","retry","audit_error","audit","dot_schedule","reassign","budget_overrun") else None,
+                message=(audit_diagnostics.public_error((e.payload or {}).get("code"))["message"] if e.type=="audit_error"
+                         else safe_detail(e.message) if e.type in ("task_status","status","guard","error",
+                  "scope_violation","test_result","retry","audit","dot_schedule","reassign","budget_overrun") else None),
+                **({"errorCode":audit_diagnostics.public_error((e.payload or {}).get("code"))["code"],
+                    "stage":tag((e.payload or {}).get("stage"))} if e.type=="audit_error" else {}),
                 **tool_metadata(e)) for e in rows]
         if op in ("task.evidence","task.usage"):
             valid={}
@@ -660,7 +781,8 @@ async def business(db,engine,g,op,args):
                 except GrantError: pass
             if op=="task.usage" and not valid: return []
             return await task_view(db,t,p,op.split(".")[1],[],valid,(),details=True)
-        if op in ("task.result","task.diff"): return await _safe_file(t,p,op,{**args,"_db":db})
+        if op in ("task.result","task.diff"):
+            return await _safe_file(t,p,op,{**args,"_db":db,"_maintenance":scoped_maintenance})
     if op in ("budget.list","budget.lower"):
         fields(args,("project",),("task",) if op=="budget.list" else ("task","unit","window","cap","revision"))
         p=await project(db,g,args["project"])

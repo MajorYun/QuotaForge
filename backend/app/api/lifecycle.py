@@ -1,6 +1,7 @@
 """Desktop lifecycle, tray state and signed-update gate endpoints (P1-08/P1-09)."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -36,6 +37,7 @@ class QuitIn(BaseModel):
 
 
 class UpdateCheckIn(BaseModel):
+    networkMode: str = Field(default="direct", pattern="^(direct|system)$")
     channel: str = Field(default="stable", pattern="^(stable|preview)$")
     arch: str = Field(default="x64", pattern="^(x64|arm64)$")
     currentVersion: Optional[str] = None
@@ -115,13 +117,22 @@ async def update_status(request: Request, db: AsyncSession = Depends(get_db)):
 async def update_check(payload: UpdateCheckIn, request: Request, db: AsyncSession = Depends(get_db)):
     settings = get_settings()
     current = payload.currentVersion or settings.version
-    try:
-        result = await update_gate.check_update(
-            db, channel=payload.channel, current_version=current, arch=payload.arch, settings=settings)
-    except update_gate.UpdateGateError as exc:
-        raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from None
-    request.app.state.update_last = result
-    return result
+    lock = getattr(request.app.state, "update_check_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.update_check_lock = lock
+    if lock.locked():
+        raise HTTPException(status_code=409, detail={
+            "code": "update_check_busy", "message": "已有更新检查正在进行，请稍后再试"})
+    async with lock:
+        try:
+            result = await update_gate.check_update(
+                db, channel=payload.channel, current_version=current, arch=payload.arch, settings=settings,
+                network_mode=payload.networkMode)
+        except update_gate.UpdateGateError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.as_dict()) from None
+        request.app.state.update_last = result
+        return result
 
 
 @router.post("/updates/confirm")

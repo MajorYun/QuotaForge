@@ -6,16 +6,20 @@ state instead of guessing "latest".
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import re
+import socket
+import ssl
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
@@ -33,6 +37,11 @@ CACHE_SETTING = "update_cache_v1"
 STATE_SETTING = "update_state_v1"
 CONFIRM_SETTING = "update_confirmation_v1"
 STALE_AFTER_SECONDS = 6 * 3600
+NETWORK_MODES = ("direct", "system")
+NETWORK_DEADLINE_SECONDS = 36.0
+ATTEMPT_SECONDS = 12.0
+NETWORK_ATTEMPTS = 2
+RETRY_DELAY_SECONDS = 0.2
 
 STATES = (
     "idle", "checking", "available", "current", "error", "confirmed", "downloading",
@@ -350,18 +359,38 @@ def classify_http_error(status: int, headers: httpx.Headers, body_text: str, cha
 
 
 def classify_exception(exc: Exception) -> dict:
-    if isinstance(exc, httpx.TimeoutException):
-        return {"code": "timeout", "message": "连接更新服务超时，请检查网络后重试"}
+    # Error strings may contain proxy userinfo, signed CDN query tokens, paths,
+    # or other sensitive request context. Inspect internally; return only labels.
+    causes: list[BaseException] = []
+    cursor: BaseException | None = exc
+    while cursor is not None and cursor not in causes and len(causes) < 8:
+        causes.append(cursor)
+        cursor = cursor.__cause__ or cursor.__context__
+    description = " ".join(str(item).lower() for item in causes)
+    if any(isinstance(item, ssl.SSLError) for item in causes) or any(
+        k in description for k in ("certificate", "ssl:", "ssl error", "tls", "handshake", "cert_verify")
+    ):
+        return {"code": "tls_error", "message": "更新服务 TLS 证书或握手校验失败，已中止",
+                "phase": "tls"}
+    if isinstance(exc, httpx.ProxyError):
+        return {"code": "proxy_error", "message": "代理连接失败，请检查系统代理配置", "phase": "proxy"}
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        phase = ("connect" if isinstance(exc, httpx.ConnectTimeout)
+                 else "read" if isinstance(exc, httpx.ReadTimeout)
+                 else "write" if isinstance(exc, httpx.WriteTimeout)
+                 else "pool" if isinstance(exc, httpx.PoolTimeout) else "deadline")
+        return {"code": "timeout", "message": "连接更新服务超时，请检查网络后重试", "phase": phase}
     if isinstance(exc, httpx.ConnectError):
-        text = str(exc).lower()
-        if any(k in text for k in ("name or service", "getaddrinfo", "nodename", "name resolution")):
-            return {"code": "dns_error", "message": "无法解析更新服务域名（DNS 失败），请检查网络"}
-        if any(k in text for k in ("certificate", "ssl", "tls", "handshake")):
-            return {"code": "tls_error", "message": "更新服务 TLS 证书校验失败，已中止"}
-        return {"code": "network_error", "message": "无法连接更新服务，请检查网络"}
+        if any(isinstance(item, socket.gaierror) for item in causes) or any(
+            k in description for k in ("name or service", "getaddrinfo", "nodename", "name resolution")
+        ):
+            return {"code": "dns_error", "message": "无法解析更新服务域名（DNS 失败），请检查网络", "phase": "dns"}
+        return {"code": "network_error", "message": "无法连接更新服务，请检查网络", "phase": "connect"}
+    if isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)):
+        return {"code": "network_error", "message": "更新服务响应连接中断，请稍后重试", "phase": "read"}
     if isinstance(exc, httpx.HTTPError):
-        return {"code": "network_error", "message": "更新请求失败，请稍后重试"}
-    return {"code": "network_error", "message": "更新检查失败"}
+        return {"code": "network_error", "message": "更新请求失败，请稍后重试", "phase": "transport"}
+    return {"code": "network_error", "message": "更新检查失败", "phase": "unknown"}
 
 
 def channel_capability(settings: Any, arch: str = "x64") -> dict:
@@ -412,10 +441,127 @@ async def _put_setting(db: Any, key: str, value: Any) -> None:
 
 
 def _make_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=False, trust_env=False)
+    return httpx.AsyncClient(timeout=httpx.Timeout(ATTEMPT_SECONDS), follow_redirects=False,
+                             trust_env=False)
 
 
-async def _get_manifest(client: httpx.AsyncClient, source: str, headers: dict) -> httpx.Response:
+def _make_proxy_client(proxy: str) -> httpx.AsyncClient:
+    # Explicit proxy transport only; never inherit SSL_CERT_FILE/SSL_CERT_DIR or
+    # arbitrary environmental transport settings. TLS verification remains on.
+    return httpx.AsyncClient(proxy=proxy, timeout=httpx.Timeout(ATTEMPT_SECONDS),
+                             follow_redirects=False, trust_env=False)
+
+
+def _system_proxy(url: httpx.URL) -> str | None:
+    """Owner opted in to OS/standard HTTPS_PROXY configuration (including NO_PROXY).
+
+    urllib discovers Windows registry or environment configuration. PAC,
+    unsupported SOCKS, or malformed proxy endpoints are not silently evaluated.
+    This function never sends proxy credentials to an application endpoint.
+    """
+    proxies = getproxies()
+    if proxy_bypass(url.host):
+        return None
+    raw = proxies.get(url.scheme) or proxies.get("all")
+    if not raw:
+        return None
+    try:
+        parsed = httpx.URL(raw if "://" in raw else "http://" + raw)
+        if (parsed.scheme not in ("http", "https") or not parsed.host
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise ValueError
+        return str(parsed)
+    except (ValueError, httpx.InvalidURL):
+        raise UpdateGateError(400, "proxy_config_invalid",
+                              "系统代理配置无效或协议不受支持；请配置 HTTP/HTTPS 代理或选择直接连接") from None
+
+
+class UpdateNetwork:
+    """Short-lived, fixed-destination update transport; all attempts share one wall deadline."""
+
+    def __init__(self, mode: str, transport: httpx.AsyncBaseTransport | None = None):
+        self.mode = mode
+        self.transport = transport
+        self.deadline = time.monotonic() + NETWORK_DEADLINE_SECONDS
+        self.attempts: list[dict] = []
+        self.clients: dict[str | None, httpx.AsyncClient] = {}
+        self.routes: dict[str, str | None] = {}
+        self.stack = AsyncExitStack()
+
+    async def __aenter__(self):
+        await self.stack.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.stack.__aexit__(*exc)
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    async def _client(self, proxy: str | None) -> httpx.AsyncClient:
+        if proxy not in self.clients:
+            if self.transport is not None:
+                client = httpx.AsyncClient(transport=self.transport, timeout=httpx.Timeout(ATTEMPT_SECONDS),
+                                           follow_redirects=False, trust_env=False)
+            else:
+                try:
+                    client = _make_proxy_client(proxy) if proxy else _make_client()
+                except (ValueError, httpx.InvalidURL) as exc:
+                    if proxy:
+                        raise UpdateGateError(400, "proxy_config_invalid", "已配置代理无法建立受支持的连接") from None
+                    raise exc
+            self.clients[proxy] = await self.stack.enter_async_context(client)
+        return self.clients[proxy]
+
+    async def get(self, url: str | httpx.URL, *, headers: dict, follow_redirects: bool = False) -> httpx.Response:
+        target = httpx.URL(url)
+        # Never expose CDN signed query parameters, proxy endpoints, or URLs in diagnostics.
+        stage = "release_list" if target.host == "api.github.com" or target.host == "127.0.0.1" else (
+            "manifest_cdn" if target.host == "release-assets.githubusercontent.com" else "manifest")
+        host_key = target.scheme + "://" + target.host
+        for number in range(1, NETWORK_ATTEMPTS + 1):
+            start = time.monotonic()
+            record = {"stage": stage, "attempt": number, "route": "unresolved" if self.mode == "system" else "direct"}
+            response = None
+            try:
+                remaining = self.remaining()
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(min(remaining, ATTEMPT_SECONDS)):
+                    proxy = None
+                    if self.mode == "system" and target.host != "127.0.0.1":
+                        if host_key not in self.routes:
+                            self.routes[host_key] = await asyncio.to_thread(_system_proxy, target)
+                        proxy = self.routes[host_key]
+                    record["route"] = "proxy" if proxy else "direct"
+                    client = await self._client(proxy)
+                    response = await client.get(target, headers=headers, follow_redirects=False)
+                record.update({"status": response.status_code,
+                               "result": "http" if response.status_code >= 400 else "response"})
+                retry = (response.status_code in (500, 502, 503, 504) and
+                         not response.headers.get("retry-after"))
+            except UpdateGateError as exc:
+                record.update({"result": exc.code, "phase": "proxy"})
+                retry = False
+                failure = exc
+            except Exception as exc:  # noqa: BLE001
+                classified = classify_exception(exc)
+                record.update({"result": classified["code"], "phase": classified["phase"]})
+                retry = classified["code"] in ("timeout", "dns_error", "network_error") and classified["phase"] != "unknown"
+                failure = exc
+            finally:
+                record["elapsedMs"] = max(0, int((time.monotonic() - start) * 1000))
+                self.attempts.append(record)
+            if retry and number < NETWORK_ATTEMPTS and self.remaining() > RETRY_DELAY_SECONDS:
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
+                continue
+            if response is not None:
+                return response
+            raise failure
+        raise AssertionError("unreachable")
+
+
+async def _get_manifest(client: UpdateNetwork, source: str, headers: dict) -> httpx.Response:
     """GitHub redirects release assets. Follow only its canonical manifest and asset CDN."""
     url = httpx.URL(source)
     for hop in range(3):
@@ -423,7 +569,10 @@ async def _get_manifest(client: httpx.AsyncClient, source: str, headers: dict) -
         if response.status_code not in (301, 302, 303, 307, 308):
             return response
         location = response.headers.get("location", "")
-        target = url.join(location)
+        try:
+            target = url.join(location)
+        except (ValueError, httpx.InvalidURL):
+            raise UpdateGateError(502, "manifest_untrusted", "更新清单重定向格式无效，已拒绝") from None
         tagged = re.fullmatch(rf"/{re.escape(REPO)}/releases/download/v([^/]+)/latest\.json", target.path)
         same_manifest = (str(url) == STABLE_MANIFEST_URL and target.host == "github.com"
                          and tagged and SAFE_VERSION_RE.fullmatch(tagged[1]) and not target.query)
@@ -471,7 +620,7 @@ async def transition(db: Any, event: str, detail: dict | None = None) -> dict:
 # Check flow
 # ---------------------------------------------------------------------------
 
-async def _fetch_release_pages(client: httpx.AsyncClient, settings: Any, channel: str,
+async def _fetch_release_pages(client: UpdateNetwork, settings: Any, channel: str,
                                now: datetime) -> tuple[list[dict], dict | None]:
     """Collect preview releases across trusted pages. Returns (releases, error)."""
     url: str | None = releases_api(settings) + "?per_page=30&page=1"
@@ -483,6 +632,8 @@ async def _fetch_release_pages(client: httpx.AsyncClient, settings: Any, channel
         seen.add(url)
         try:
             resp = await client.get(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "QuotaForge"})
+        except UpdateGateError as exc:
+            return releases, exc.as_dict()
         except Exception as exc:  # noqa: BLE001
             return releases, classify_exception(exc)
         if resp.status_code != 200:
@@ -534,7 +685,10 @@ def _select_preview(releases: list[dict], current_version: str, arch: str) -> di
 
 async def check_update(db: Any, *, channel: str, current_version: str, arch: str = "x64",
                        settings: Any = None, transport: httpx.AsyncBaseTransport | None = None,
-                       now: datetime | None = None, dry_state: bool = False) -> dict:
+                       now: datetime | None = None, dry_state: bool = False,
+                       network_mode: str = "direct") -> dict:
+    if network_mode not in NETWORK_MODES:
+        raise UpdateGateError(400, "invalid_network_mode", "网络方式只能是 direct 或 system")
     if channel not in CHANNELS:
         raise UpdateGateError(400, "invalid_channel", "更新通道只能是 stable 或 preview")
     if arch not in ARCHES:
@@ -545,10 +699,20 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
     capability = channel_capability(settings, arch)
     cache_all: dict = await _get_setting(db, CACHE_SETTING, {})
     cache_key = f"{REPO}:{channel}:{arch}"
-    cached = cache_all.get(cache_key) if isinstance(cache_all, dict) else None
+    # Copy the SQLAlchemy JSON value: in-place mutation may never flush.
+    cache_all = dict(cache_all) if isinstance(cache_all, dict) else {}
+    cached = cache_all.get(cache_key)
+    if not isinstance(cached, dict):
+        cached = None
     state_rec = await current_state(db)
     prev_state = str(state_rec.get("state") or "idle")
     if not dry_state:
+        # Invalidate any earlier online proof before this request starts. A
+        # failure, cancellation or another channel check cannot authorize an
+        # offline install from the old display cache.
+        if cached:
+            cache_all[cache_key] = {**cached, "online": False}
+            await _put_setting(db, CACHE_SETTING, cache_all)
         if prev_state in ("idle", "ready", "current", "available", "error", "recovery"):
             try:
                 await transition(db, "checking")
@@ -561,7 +725,10 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
                     {"from": prev_state, "to": "checking", "at": iso(now)}])[-20:], "detail": {}})
 
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "QuotaForge"}
+    client = UpdateNetwork(network_mode, transport)
     result: dict[str, Any] = {
+        "network": {"mode": network_mode, "deadlineSeconds": NETWORK_DEADLINE_SECONDS,
+                    "attempts": client.attempts},
         "state": "error",
         "channel": channel,
         "arch": arch,
@@ -578,6 +745,8 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
     }
 
     def finish_error(error: dict) -> dict:
+        if error.get("code") in ("manifest_untrusted", "signature_invalid", "signature_mismatch") and client.attempts:
+            client.attempts[-1].update(result=error["code"], phase="security")
         result["state"] = "error"
         result["error"] = error
         result["offer"] = None
@@ -622,12 +791,6 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
             return None, {"code": exc.code, "message": exc.message}, False
         return {"offer": offer, "etag": resp.headers.get("etag")}, None, False
 
-    client_factory = _make_client
-    if transport is not None:
-        client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(15.0),
-                                   follow_redirects=False, trust_env=False)
-    else:
-        client = client_factory()
     async with client:
         manifest_url = STABLE_MANIFEST_URL
         if channel == "preview":
@@ -675,8 +838,6 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
                 "channel": channel,
                 "arch": arch,
             }
-            if not dry_state:
-                await _put_setting(db, CACHE_SETTING, cache_all)
             result["cache"]["etag"] = etag
             result["cache"]["checkedAt"] = _iso(now)
             result["offer"] = offer
@@ -693,13 +854,13 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
             result["notice"] = "已是最新版本"
         else:
             result["state"] = "available"
-            stale = False
+            stale = True
             if result["cache"].get("checkedAt"):
                 try:
                     at = _aware(datetime.fromisoformat(str(result["cache"]["checkedAt"]).replace("Z", "+00:00")))
                     stale = (now - at).total_seconds() > STALE_AFTER_SECONDS
                 except ValueError:
-                    stale = False
+                    pass
             result["cache"]["stale"] = stale
         install_allowed = bool(capability["supported"] and result["state"] == "available"
                                and not result["cache"]["stale"])
@@ -712,6 +873,11 @@ async def check_update(db: Any, *, channel: str, current_version: str, arch: str
         else:
             reason = ""
         result["install"] = {**capability, "installAllowed": install_allowed, "reason": reason}
+        if not dry_state:
+            cache_all = {**cache_all, cache_key: {
+                **cache_all[cache_key], "online": result["state"] == "available" and not result["cache"]["stale"],
+            }}
+            await _put_setting(db, CACHE_SETTING, cache_all)
         return await _finalize(db, result, channel, capability, cached, cache_all, cache_key, dry_state)
 
 
@@ -722,14 +888,17 @@ async def _finalize(db: Any, result: dict, channel: str, capability: dict, cache
     state = result["state"]
     if state in ("available", "current", "error"):
         record = await current_state(db)
+        detail = {"error": result.get("error")} if state == "error" else {}
+        if state == "available" and result["offer"]:
+            detail = {"digest": offer_digest(result["offer"]), "channel": channel, "arch": result["arch"]}
         if record.get("state") == "checking":
-            await transition(db, state, {"error": result.get("error")} if state == "error" else None)
+            await transition(db, state, detail)
         else:
             await _put_setting(db, STATE_SETTING, {
                 "state": state,
                 "history": (list(record.get("history") or []) + [
                     {"from": record.get("state"), "to": state, "at": result["observedAt"]}])[-20:],
-                "detail": {"error": result.get("error")} if state == "error" else {},
+                "detail": detail,
             })
     return result
 
@@ -744,11 +913,14 @@ async def confirm_offer(db: Any, *, channel: str, offer: dict, current_version: 
     if not capability["supported"]:
         raise UpdateGateError(409, "install_unsupported", capability["reason"])
     normalized = validate_offer(offer, channel=channel, arch=arch, current_version=current_version)
+    record = await current_state(db)
+    if record.get("state") not in ("available", "confirmed"):
+        raise UpdateGateError(409, "offer_not_checked", "请先成功在线检查更新，再确认安装")
     if channel == "stable" and is_prerelease(normalized["version"]):
         raise UpdateGateError(400, "manifest_untrusted", "正式通道不允许预发布版本")
     cache_all: dict = await _get_setting(db, CACHE_SETTING, {})
     cached = cache_all.get(f"{REPO}:{channel}:{arch}") if isinstance(cache_all, dict) else None
-    if not cached or not isinstance(cached.get("offer"), dict):
+    if not cached or cached.get("online") is not True or not isinstance(cached.get("offer"), dict):
         raise UpdateGateError(409, "offer_not_checked", "请先检查更新，再确认安装")
     cached_offer = validate_offer(cached["offer"], channel=channel, arch=arch)
     if offer_digest(cached_offer) != offer_digest(normalized):
@@ -761,8 +933,11 @@ async def confirm_offer(db: Any, *, channel: str, offer: dict, current_version: 
     except ValueError:
         raise UpdateGateError(409, "offer_stale", "更新检查时间无效，请重新检查") from None
     record = await current_state(db)
+    proof = {"digest": offer_digest(normalized), "channel": channel, "arch": arch}
+    if record.get("detail") != proof or record.get("state") not in ("available", "confirmed"):
+        raise UpdateGateError(409, "offer_not_checked", "当前报价不是最近一次成功在线检查的结果")
     if record.get("state") == "available":
-        await transition(db, "confirmed", {"digest": offer_digest(normalized)})
+        await transition(db, "confirmed", proof)
     confirmation = {
         "confirmationId": hashlib.sha256(
             f"{offer_digest(normalized)}:{_iso(utcnow())}".encode()).hexdigest()[:24],
@@ -783,14 +958,19 @@ async def verify_before_install(db: Any, *, channel: str, offer: dict, confirmat
         normalized = validate_offer(offer, channel=channel, arch=arch, current_version=current_version)
     except UpdateGateError as exc:
         return {"allowed": False, "code": exc.code, "message": exc.message}
+    record = await current_state(db)
+    if record.get("state") != "confirmed":
+        return {"allowed": False, "code": "offer_not_checked", "message": "请先成功在线检查并确认当前更新"}
     stored: dict = await _get_setting(db, CONFIRM_SETTING, {})
     if not stored or stored.get("confirmationId") != confirmation_id:
         return {"allowed": False, "code": "not_confirmed", "message": "安装前必须由用户显式确认当前报价"}
     if stored.get("digest") != offer_digest(normalized):
         return {"allowed": False, "code": "offer_changed", "message": "报价、版本、摘要或来源已变化，请重新确认"}
+    if record.get("detail") != {"digest": offer_digest(normalized), "channel": channel, "arch": arch}:
+        return {"allowed": False, "code": "offer_not_checked", "message": "当前报价不是最近一次成功在线检查的结果"}
     cache_all: dict = await _get_setting(db, CACHE_SETTING, {})
     cached = cache_all.get(f"{REPO}:{channel}:{arch}") if isinstance(cache_all, dict) else None
-    if not cached or not isinstance(cached.get("offer"), dict):
+    if not cached or cached.get("online") is not True or not isinstance(cached.get("offer"), dict):
         return {"allowed": False, "code": "offer_not_checked", "message": "缺少有效的检查记录，请重新检查"}
     if offer_digest(validate_offer(cached["offer"], channel=channel, arch=arch)) != offer_digest(normalized):
         return {"allowed": False, "code": "offer_changed", "message": "报价与最近一次检查结果不一致，请重新检查"}
