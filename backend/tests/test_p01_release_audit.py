@@ -53,6 +53,9 @@ async def test_silent_provider_is_interrupted_and_no_late_write(client, project_
     assert done["error_code"] == "deadline"
     assert interrupted.is_set()
     assert done["test_report"]["guard"]["trigger"]["reason"] == "total_deadline"
+    last=done["test_report"]["guard"]["lastStep"]
+    assert last["type"]=="no_observed_step" and last["effectiveProgress"] is False
+    assert "未观测" in last["detail"]
 
 
 @pytest.mark.asyncio

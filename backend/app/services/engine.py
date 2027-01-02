@@ -867,8 +867,12 @@ class Engine:
             Reservation.call_id.like(f"run-{run.id}:%"), Reservation.state.in_(budget_service.ACTIVE_STATES))))
         pending = [{"callId": r.call_id, "scope": r.scope, "amount": r.amount, "consumed": r.consumed,
                     "state": r.state} for r in pending_rows]
+        # A real deadline may fire before the provider emits any effective step.
+        # Report that observed state explicitly, never fabricate a tool call or artifact.
+        last_step = acc.get("lastStep") or {"type": "no_observed_step", "effectiveProgress": False,
+                                            "detail": "截至停止尚未观测到有效执行步骤"}
         payload = {
-            "trigger": trigger, "lastStep": acc.get("lastStep") or {}, "reportedUsage": dict(run.usage or {}),
+            "trigger": trigger, "lastStep": last_step, "reportedUsage": dict(run.usage or {}),
             "pendingReservations": pending, "reason": trigger.get("reason"),
             "suggestion": trigger.get("suggestion"),
         }

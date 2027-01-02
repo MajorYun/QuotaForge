@@ -54,3 +54,7 @@
 - 前端 `npm run build`（含 tsc）成功；11 个 Vitest 文件 **73 passed / 73**；真实 Playwright 预算设置页新增覆盖待 GitHub Linux 浏览器验证（独立主机缺浏览器二进制、下载返回 403）。
 - `scripts/e2e_smoke.py` **PASS**：真实 uvicorn/HTTP/WebSocket、文件交付、Git 历史、账目与数据库迁移/恢复；使用隔离 mock，未访问真实模型；`git diff --check` 与 Python 语法检查成功。
 - 远端本次精确候选提交仍须普通 CI 和 Windows signed update E2E 全绿，随后另行决定是否签名发布。未使用真实用户电脑、真实模型或密钥；未创建标签/正式 Release。
+
+### RC.5 GitHub 实测反馈与修复
+
+精确候选 `b8725d7` 的 [CI 53260311060](https://github.com/MajorYun/QuotaForge/actions/runs/53260311060) 中，前端 build/Vitest/全部真实 Playwright（含新增预算页）成功；Ubuntu 后端 `test_engine_guard_deadline_stops_and_reports` 在负载下发现 1 秒总时限可能早于任何有效模型步骤，导致报告 `lastStep={}`。这属于真实状态展示缺陷，不是放松守卫的理由。本次修复在没有有效步骤时显式报告 `no_observed_step`、`effectiveProgress=false` 和中文描述；保持原计时、停止与证据断言，额外验证静默流退出且不伪造文件/工具进展。守卫定向回归 **12 passed**，exit 0。新候选 SHA 仍必须独立通过正常 CI 与 Windows 签名更新 E2E，不能沿用上一个提交的结果。
