@@ -169,7 +169,8 @@ async def tools_authorize(payload: AuthorizeIn, db: AsyncSession = Depends(get_d
     except tools_service.ToolDenied as exc:
         raise HTTPException(status_code=403, detail={
             "code": exc.code, "message": str(exc), "tool": exc.tool or payload.tool}) from exc
-    return {"authorized": True, "platformKind": kind, "checkedAt": iso(utcnow()), **result}
+    return {"authorized": True, "platformKind": kind, "checkedAt": iso(utcnow()),
+            **result, "previewOnly": True}
 
 
 # ---------------------------------------------------------------------------

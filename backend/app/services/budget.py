@@ -6,12 +6,13 @@ explicit reliable conversion (which is not attempted here).
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import BudgetPolicy, Reservation, UsagePosting
+from ..models import BudgetPolicy, Reservation, UsagePosting, UsageRecord
 
 ORDERED_SCOPES = ("task", "account", "project", "global", "role", "model", "grant")
 ACTIVE_STATES = ("reserved", "dispatched", "partial", "reconciling")
@@ -36,9 +37,11 @@ def _window_start(window: str, now: datetime) -> datetime | None:
 
 async def set_policy(db: AsyncSession, *, scope: str, scope_id, unit: str, window: str = "total",
                      cap: float | None, currency: str | None = None) -> BudgetPolicy:
+    if window not in ("total", "task", "day", "month"):
+        raise BudgetError("invalid_window", "预算时间窗口无效")
     if scope not in ORDERED_SCOPES:
         raise BudgetError("invalid_scope", "不支持的预算层级")
-    if cost_invalid := (cap is None or not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap < 0):
+    if cost_invalid := (cap is None or not isinstance(cap, (int, float)) or isinstance(cap, bool) or not math.isfinite(cap) or cap < 0):
         if cost_invalid:
             raise BudgetError("invalid_cap", "预算上限必须是非负数；null 表示未配置，请删除策略")
     latest = await db.scalar(
@@ -46,7 +49,8 @@ async def set_policy(db: AsyncSession, *, scope: str, scope_id, unit: str, windo
                                    BudgetPolicy.unit == unit, BudgetPolicy.currency == currency,
                                    BudgetPolicy.window == window).order_by(BudgetPolicy.revision.desc()).limit(1))
     row = BudgetPolicy(scope=scope, scope_id=str(scope_id or ""), unit=unit, currency=currency,
-                       window=window, cap=float(cap), revision=(latest.revision + 1) if latest else 1)
+                       window=window, cap=float(cap), revision=(latest.revision + 1) if latest else 1,
+                       frozen=bool(latest and latest.frozen))
     db.add(row)
     await db.flush()
     return row
@@ -79,15 +83,27 @@ def _apply_context(policies: list[BudgetPolicy], context: dict) -> list[BudgetPo
 
 
 async def _settled(db: AsyncSession, policy: BudgetPolicy, now: datetime) -> float:
-    stmt = select(func.coalesce(func.sum(UsagePosting.delta), 0.0)).where(
-        UsagePosting.unit == policy.unit, UsagePosting.currency.is_(None) if policy.currency is None
+    unit = "usd" if policy.unit == "money" and policy.currency == "USD" else policy.unit
+    stmt = select(UsagePosting.run_id, func.coalesce(func.sum(UsagePosting.delta), 0.0)).where(
+        UsagePosting.unit == unit, UsagePosting.currency.is_(None) if policy.currency is None
         else UsagePosting.currency == policy.currency)
-    column = {"task": UsagePosting.task_id, "account": UsagePosting.account_id,
-              "project": UsagePosting.project_id, "role": UsagePosting.role_id,
-              "model": UsagePosting.model_id}.get(policy.scope)
+    if unit == "tokens":
+        # Token components (cache, reasoning) are already included in totals.
+        # The Codex thread_total observation is telemetry alongside per-call deltas.
+        stmt = stmt.where(~UsagePosting.metric.in_(("cache_read_tokens", "cache_read", "reasoning")),
+                          UsagePosting.basis != "thread_total")
+    metric = {"tokens": UsageRecord.tokens_in + UsageRecord.tokens_out,
+              "credits": UsageRecord.credits, "usd": UsageRecord.cost_usd}.get(unit)
+    historical = None
+    if metric is not None and (policy.currency is None or (unit == "usd" and policy.currency == "USD")):
+        historical = select(UsageRecord.run_id, func.coalesce(func.sum(metric), 0.0))
+    column = {"task": "task_id", "account": "account_id", "project": "project_id",
+              "role": "role_id", "model": "model_id"}.get(policy.scope)
     if column is not None:
         try:
-            stmt = stmt.where(column == int(policy.scope_id))
+            stmt = stmt.where(getattr(UsagePosting, column) == int(policy.scope_id))
+            if historical is not None:
+                historical = historical.where(getattr(UsageRecord, column) == int(policy.scope_id))
         except (TypeError, ValueError):
             return 0.0
     elif policy.scope == "grant":
@@ -95,12 +111,28 @@ async def _settled(db: AsyncSession, policy: BudgetPolicy, now: datetime) -> flo
     start = _window_start(policy.window, now)
     if start is not None:
         stmt = stmt.where(UsagePosting.created_at >= start)
-    return float(await db.scalar(stmt) or 0.0)
+        if historical is not None:
+            historical = historical.where(UsageRecord.recorded_at >= start)
+    current = {rid: float(amount) for rid, amount in (await db.execute(
+        stmt.group_by(UsagePosting.run_id))).all()}
+    old = {} if historical is None else {rid: float(amount) for rid, amount in (await db.execute(
+        historical.group_by(UsageRecord.run_id))).all()}
+    # Legacy history and new observations are dual-written per run. Do not
+    # erase RC.4 usage or count both copies; never count a partial posting as
+    # the complete legacy run. Unlinked manual/planning records are legacy-only.
+    total = current.pop(None, 0.0) + old.pop(None, 0.0)
+    return total + sum(max(current.get(rid, 0.0), old.get(rid, 0.0)) for rid in current.keys() | old.keys())
 
 
 async def _outstanding(db: AsyncSession, policy: BudgetPolicy) -> float:
-    stmt = select(func.coalesce(func.sum(Reservation.amount - Reservation.consumed), 0.0)).where(
-        Reservation.policy_id == policy.id, Reservation.state.in_(ACTIVE_STATES))
+    # Outstanding liabilities survive policy revision. Revisions must not reset in-flight spend.
+    bucket = select(BudgetPolicy.id).where(
+        BudgetPolicy.scope == policy.scope, BudgetPolicy.scope_id == policy.scope_id,
+        BudgetPolicy.unit == policy.unit, BudgetPolicy.currency == policy.currency,
+        BudgetPolicy.window == policy.window)
+    remaining = Reservation.amount - Reservation.consumed
+    stmt = select(func.coalesce(func.sum(case((remaining > 0, remaining), else_=0)), 0.0)).where(
+        Reservation.policy_id.in_(bucket), Reservation.state.in_(ACTIVE_STATES))
     return float(await db.scalar(stmt) or 0.0)
 
 
@@ -131,7 +163,7 @@ async def reserve(db: AsyncSession, *, call_id: str, upper_bound: float, unit: s
                   currency: str | None = None, context: dict | None = None,
                   now: datetime | None = None, expires_at: datetime | None = None) -> dict:
     """Atomically reserve the worst-case upper bound against every applicable layer."""
-    if not call_id or not isinstance(upper_bound, (int, float)) or isinstance(upper_bound, bool) or upper_bound < 0:
+    if not call_id or not isinstance(upper_bound, (int, float)) or isinstance(upper_bound, bool) or not math.isfinite(upper_bound) or upper_bound < 0:
         raise BudgetError("invalid_reservation", "预占金额无效")
     now = now or datetime.utcnow()
     context = context or {}
@@ -186,6 +218,44 @@ async def reserve(db: AsyncSession, *, call_id: str, upper_bound: float, unit: s
         raise
 
 
+async def reserve_dispatch(db: AsyncSession, *, run_id: int, estimates: dict[str, float], context: dict) -> list[str]:
+    """Reserve every configured bucket atomically before any model call.
+
+    Missing or unsupported unit/currency upper bounds are blockers, not free calls.
+    Reserve as dispatched in the same commit, so a crash cannot release a possibly
+    sent request. No configured policy means no reservation (not an invented cap).
+    """
+    await db.execute(text("BEGIN IMMEDIATE"))
+    try:
+        await check_caps(db, context)
+        policies = await applicable_policies(db, context)
+        units = set()
+        for policy in policies:
+            if policy.cap is None:
+                continue
+            unit = "usd" if policy.unit == "money" and policy.currency == "USD" else policy.unit
+            currency = "USD" if unit == "usd" else None
+            upper = estimates.get(unit)
+            if (unit not in ("tokens", "credits", "usd") or policy.currency != currency
+                    or not isinstance(upper, (int, float)) or isinstance(upper, bool)
+                    or not math.isfinite(upper) or upper <= 0):
+                raise BudgetError("budget_bound_unknown", f"预算桶 {policy.scope}/{policy.unit} 缺少可靠用量上界，已停止派发")
+            settled = await _settled(db, policy, datetime.utcnow())
+            outstanding = await _outstanding(db, policy)
+            if settled + outstanding + upper > policy.cap + 1e-9:
+                raise BudgetError("budget_exceeded", f"预算不足：{policy.scope} 已用 {settled:g}，未结 {outstanding:g}，预占 {upper:g}")
+            # A single transaction spans every configured unit/scope. Any failure rolls back all.
+            db.add(Reservation(call_id=f"run-{run_id}:{unit}", policy_id=policy.id,
+                               scope=policy.scope, scope_id=policy.scope_id, unit=policy.unit,
+                               currency=policy.currency, amount=float(upper), state="dispatched"))
+            units.add(unit)
+        await db.commit()
+        return sorted(units)
+    except BaseException:
+        await db.rollback()
+        raise
+
+
 async def mark_dispatched(db: AsyncSession, call_id: str) -> int:
     await db.execute(text("BEGIN IMMEDIATE"))
     rows = list(await db.scalars(select(Reservation).where(
@@ -198,7 +268,7 @@ async def mark_dispatched(db: AsyncSession, call_id: str) -> int:
 
 async def settle(db: AsyncSession, call_id: str, actual: float, *, final: bool = True) -> dict:
     """Apply actual usage to reservations; overage freezes the bucket."""
-    if actual < 0:
+    if not isinstance(actual, (int, float)) or isinstance(actual, bool) or not math.isfinite(actual) or actual < 0:
         raise BudgetError("invalid_actual", "实际用量不能为负")
     await db.execute(text("BEGIN IMMEDIATE"))
     rows = list(await db.scalars(select(Reservation).where(

@@ -47,14 +47,15 @@ def build(*, task, role, commit: str, files: list[tuple[str, str]], purpose: str
           budget_chars: int = DEFAULT_BUDGET, use_cache: bool = True) -> dict[str, Any]:
     """Select bounded relevant snippets; return context pack with cache metadata."""
     files = [(str(p), str(c)) for p, c in (files or []) if p and isinstance(c, str)]
-    key = cache_key(commit=commit, files=files, role=role, purpose=purpose)
+    query_text = " ".join(filter(None, [getattr(task, "title", ""), getattr(task, "description", ""),
+                                        getattr(task, "goal", ""), " ".join(getattr(task, "acceptance_criteria", None) or []),
+                                        " ".join(getattr(task, "deliverables", None) or [])]))
+    key = hashlib.sha256((cache_key(commit=commit, files=files, role=role, purpose=purpose)
+                          + "|" + str(budget_chars) + "|" + query_text).encode()).hexdigest()
     if use_cache and key in _CACHE:
         cached = dict(_CACHE[key])
         cached["cacheHit"] = True
         return cached
-    query_text = " ".join(filter(None, [getattr(task, "title", ""), getattr(task, "description", ""),
-                                        getattr(task, "goal", ""), " ".join(getattr(task, "acceptance_criteria", None) or []),
-                                        " ".join(getattr(task, "deliverables", None) or [])]))
     query = _tokens(query_text)
     candidates: list[tuple[int, str, int, dict]] = []
     total_chars = 0

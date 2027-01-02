@@ -24,7 +24,6 @@ from ..models import (
     Role,
     Task,
     Team,
-    Team,
     UsageRecord,
 )
 from ..schemas import GitHubImportIn, PlanGenerate, ProjectCreate, ProjectUpdate, TaskCreate, TaskUpdate
@@ -269,8 +268,12 @@ async def list_projects(db: AsyncSession = Depends(get_db)):
 @router.post("/projects", status_code=201)
 async def create_project(payload: ProjectCreate, db: AsyncSession = Depends(get_db)):
     path = _resolve_project_path(payload.path, payload.source)
-    if payload.team_id is not None and await db.get(Team, payload.team_id) is None:
-        raise HTTPException(status_code=400, detail="所选团队不存在")
+    if payload.team_id is not None:
+        team = await db.get(Team, payload.team_id)
+        if team is None:
+            raise HTTPException(status_code=400, detail="所选团队不存在")
+        if team.archived_at is not None:
+            raise HTTPException(status_code=409, detail="所选团队已归档")
     existing = await db.scalar(select(Project).where(Project.path == str(path)))
     if existing is not None:
         raise HTTPException(status_code=409, detail="该项目路径已被其他项目使用")
@@ -438,6 +441,8 @@ async def generate_plan(project_id: int, payload: PlanGenerate, db: AsyncSession
     team = await db.get(Team, team_id)
     if team is None:
         raise HTTPException(status_code=400, detail="所选团队不存在")
+    if team.archived_at is not None:
+        raise HTTPException(status_code=409, detail="团队已归档")
     roles = list((await db.execute(select(Role).where(Role.team_id == team.id))).scalars().all())
     if not roles:
         raise HTTPException(status_code=400, detail="团队没有任何角色，请先配置团队角色")
@@ -453,9 +458,18 @@ async def generate_plan(project_id: int, payload: PlanGenerate, db: AsyncSession
         provider = await db.get(Provider, architect.provider_id)
         account = await db.get(Account, architect.account_id)
         model = await db.get(ModelRecord, architect.model_id)
-        if (provider is not None and provider.enabled and provider.kind == "openai_compatible"
-                and account is not None and account.status in ("active", "unknown")
-                and model is not None and model.available):
+        plan_model_ok = (provider is not None and provider.enabled and provider.kind == "openai_compatible"
+                         and account is not None and account.provider_id == provider.id
+                         and account.status in ("active", "unknown")
+                         and model is not None and model.provider_id == provider.id and model.available)
+        if plan_model_ok:
+            from ..services.budget import applicable_policies
+            caps = await applicable_policies(db, {"project": project.id, "account": account.id,
+                                                   "role": architect.id, "model": model.id, "global": ""})
+            if any(cap.cap is not None or cap.frozen for cap in caps):
+                plan_model_ok = False
+                warnings.append("存在适用硬预算，规划入口尚无可靠请求上界；采用离线规则规划，不发起付费调用")
+        if plan_model_ok:
             from ..providers.base import TaskRequest
             from ..providers.registry import build_adapter
 
@@ -489,7 +503,8 @@ async def generate_plan(project_id: int, payload: PlanGenerate, db: AsyncSession
                     credits=float(u.get("credits") or 0.0),
                     cost_usd=(float(u["cost_usd"]) if u.get("cost_usd") is not None else None),
                     unit=str(u.get("unit") or "usd"), source=str(u.get("source") or "provider_reported"),
-                    is_estimated=bool(u.get("is_estimated", False)), note="架构师规划用量",
+                    is_estimated=bool(u.get("is_estimated", False) or u.get("cost_usd") is not None),
+                    note="架构师规划用量；费用如有为配置单价估算，不是服务商账单",
                 ))
             if error_msg:
                 warnings.append(f"LLM 规划失败，已回退规则规划：{error_msg[:200]}")
@@ -545,6 +560,9 @@ async def confirm_plan(plan_id: int, db: AsyncSession = Depends(get_db), engine=
     project = await db.get(Project, plan.project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
+    team = await db.get(Team, plan.team_id) if plan.team_id else None
+    if team is None or team.archived_at is not None:
+        raise HTTPException(status_code=409, detail="计划团队不存在或已归档")
     tasks = list((await db.execute(select(Task).where(Task.plan_id == plan.id))).scalars().all())
     if not tasks:
         raise HTTPException(status_code=400, detail="计划中没有任务")

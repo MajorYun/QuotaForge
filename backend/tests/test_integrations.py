@@ -165,11 +165,12 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
     assert "技术总监（Architect）" in plan_req["body"]["messages"][0]["content"]  # architect prompt used
     # planning usage was recorded
     records = (await client.get("/api/usage/records")).json()["records"]
-    plan_rec = next(x for x in records if x["note"] == "架构师规划用量")
+    plan_rec = next(x for x in records if x["note"].startswith("架构师规划用量"))
     assert plan_rec["role_name"] == "技术总监"
     assert plan_rec["tokens_in"] == 120 and plan_rec["tokens_out"] == 30
     assert plan_rec["unit"] == "usd" and plan_rec["cost_usd"] == pytest.approx(0.00018)
-    assert plan_rec["source"] == "provider_reported" and plan_rec["is_estimated"] is False
+    assert plan_rec["source"] == "provider_reported" and plan_rec["is_estimated"] is True
+    assert "估算" in plan_rec["note"]
 
     # 4. architect task execution is switched back to Mock (chat-only API cannot edit files)
     r = await client.patch(f"/api/roles/{roles['architect']['id']}", json=mock_binding)
@@ -261,7 +262,7 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
     for rec in audit_recs:
         assert rec["tokens_in"] == 120 and rec["tokens_out"] == 30
         assert rec["cost_usd"] == pytest.approx(0.00018)
-        assert rec["source"] == "provider_reported" and rec["is_estimated"] is False
+        assert rec["source"] == "provider_reported" and rec["is_estimated"] is True
         assert rec["account_label"] == "Stub API 账号"
     usage = (await client.get("/api/usage/summary")).json()
     groups = {g["group"]: {i["label"]: i for i in g["items"]} for g in usage["groups"]}
@@ -283,7 +284,7 @@ async def test_llm_planner_and_real_http_reviewer_flow(client, tmp_path, stub_se
     assert audited_account["quota"]["used"] == pytest.approx(count * 0.00018)
     assert audited_account["quota"]["remaining"] == pytest.approx(5.0 - count * 0.00018)
     assert audited_account["quota"]["source"] == "provider_reported"
-    assert audited_account["quota"]["is_estimated"] is False
+    assert audited_account["quota"]["is_estimated"] is True
 
     # 7. approve → deliverables from Mock execution really land in the project
     for t in tasks:

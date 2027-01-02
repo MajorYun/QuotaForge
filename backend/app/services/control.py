@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import json
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from ..models import ControlIntent, Task, TaskEvent, TaskRun
 from ..utils import utcnow
@@ -65,6 +65,7 @@ async def submit(engine, task_id: int, *, command_id: str, action: str, payload:
 
     digest = _digest(action, payload, expected_revision, run_id)
     async with engine.sf() as db:
+        await db.execute(text("BEGIN IMMEDIATE"))
         task = await db.get(Task, task_id)
         if task is None:
             raise ControlError(404, "not_found", "任务不存在")

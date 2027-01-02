@@ -472,7 +472,7 @@ async def test_review_decisions_recorded_and_exposed(client, tmp_path):
                                "issues": [{"severity": "major", "file": "src/r.py", "message": "缺测试"}]},
             legacy=True)
         assert legacy["validation"]["legacy"] is True
-        assert legacy["review"]["legacyFormat"] is True and legacy["review"]["decision"] == "pass"
+        assert legacy["review"]["legacyFormat"] is True and legacy["review"]["decision"] == "changes_requested"
         assert legacy["review"]["findings"][0]["severity"] == "major"
         await db.commit()
 
@@ -481,7 +481,7 @@ async def test_review_decisions_recorded_and_exposed(client, tmp_path):
     body = r.json()
     assert len(body["reviews"]) == 3
     decisions = [x["decision"] for x in body["reviews"]]
-    assert decisions == ["pass", "invalid", "pass"]
+    assert decisions == ["pass", "invalid", "changes_requested"]
     assert body["reviews"][1]["invalidReason"]
     assert body["reviews"][2]["legacyFormat"] is True
     assert body["codeReview"]["legacyFormat"] is True
@@ -499,8 +499,8 @@ def _payload(**kw):
     base = {"kind": "skill", "name": "demo-skill", "source": "https://github.com/acme/demo",
             "version": "1.0.0", "commit": "a" * 40, "checksum": "b" * 64, "license": "MIT",
             "dependencies": ["dep@1.2.3"], "hooks": [], "processes": False,
-            "permissions": ["files.read"], "dataScope": "", "signatureState": "verified",
-            "signature": True}
+            "permissions": ["files.read"], "dataScope": "", "signatureState": "unknown",
+            "signature": False}
     base.update(kw)
     return base
 
@@ -511,7 +511,8 @@ async def test_supply_chain_lifecycle_cache_and_invalidation(client):
         payload = _payload()
         analysis = supply_chain.analyze(payload)
         assert analysis["allowedToApprove"] is True
-        assert all(c["passed"] for c in analysis["checks"])
+        assert not next(c["passed"] for c in analysis["checks"] if c["id"] == "signature")
+        assert not next(c["passed"] for c in analysis["checks"] if c["id"] == "artifact.digest_match")
 
         res = await supply_chain.review(db, payload)
         assert res["reused"] is False and res["review"]["state"] == "reviewed"
@@ -576,6 +577,7 @@ async def test_supply_chain_blocks_risky_items(client):
         (_payload(name="bad-checksum", checksum="xyz"), "checksum_missing"),
         (_payload(name="bad-digest", artifactDigest="c" * 64), "digest_mismatch"),
         (_payload(name="bad-sig", signature=True, signatureState="unverified"), "signature_unverified"),
+        (_payload(name="fake-verified", signature=True, signatureState="verified"), "signature_unverified"),
         (_payload(name="bad-license", license="GPL-3.0"), "license_unverified"),
         (_payload(name="bad-deps", dependencies=["dep-without-pin"]), "dependencies_unpinned"),
         (_payload(name="bad-hooks", hooks=["postinstall=evil.js"]), "install_hook_present"),
@@ -644,7 +646,9 @@ async def test_supply_chain_http_endpoints(client):
                           json={"grant": {"tools": ["skill"], "ops": ["install"]}, "actualDigest": "b" * 64})
     assert r.status_code == 200 and r.json()["review"]["state"] == "enabled"
     r = await client.post("/api/supply/check-enable", json={"itemKey": "skill:http-good"})
-    assert r.status_code == 200 and r.json()["allowed"] is True
+    assert r.status_code == 200 and r.json()["allowed"] is False and r.json()["code"] == "digest_unknown"
+    r = await client.post("/api/supply/check-enable", json={"itemKey": "skill:http-good", "actualDigest": "b" * 64})
+    assert r.status_code == 200 and r.json()["allowed"] is True and r.json()["metadataOnly"] is True
     r = await client.get("/api/supply/reviews")
     assert r.status_code == 200 and any(x["itemKey"] == "skill:http-good" for x in r.json()["reviews"])
     r = await client.post(f"/api/supply/reviews/{rid2}/revoke", json={"reason": "漏洞通报"})

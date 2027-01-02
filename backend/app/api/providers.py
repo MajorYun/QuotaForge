@@ -363,6 +363,8 @@ async def list_accounts(db: AsyncSession = Depends(get_db)):
     out = []
     for a in accounts:
         p = await db.get(Provider, a.provider_id)
+        if p and (p.is_mock or p.kind == "mock") and not pool_service.mock_enabled():
+            continue
         out.append(account_to_dict(a, p, quota=await _quota_for(db, a)))
     return {"accounts": out}
 

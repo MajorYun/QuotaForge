@@ -32,7 +32,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "blocked": {"quarantined", "revoked"},
     "revoked": set(),
 }
-POLICY_VERSION = "v1"
+POLICY_VERSION = "v2-metadata"
 KINDS = ("skill", "plugin", "extension", "mcp", "connector", "package")
 OFFICIAL_HOSTS: dict[str, tuple[str, ...]] = {
     "skill": ("github.com",),
@@ -108,9 +108,10 @@ def cache_key(payload: dict) -> str:
         "dependencies": sorted(str(d) for d in (payload.get("dependencies") or [])),
         "permissions": sorted(str(p) for p in (payload.get("permissions") or [])),
         "dataScope": payload.get("dataScope") or "", "targetScope": payload.get("targetScope") or "",
-        "policyVersion": payload.get("policyVersion") or POLICY_VERSION,
+        "policyVersion": POLICY_VERSION,
         "license": payload.get("license") or "", "hooks": sorted(str(h) for h in (payload.get("hooks") or [])),
         "processes": payload.get("processes") is True, "signatureState": payload.get("signatureState") or "",
+        "signaturePresent": bool(payload.get("signature")),
     }
     return hashlib.sha256(json.dumps(relevant, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -152,14 +153,13 @@ def analyze(payload: dict) -> dict[str, Any]:
         checks.append({"id": "artifact.digest_match", "passed": False, "detail": "实际工件摘要与声明不符"})
         findings.append({"severity": "blocking", "code": "digest_mismatch", "detail": "工件摘要不一致"})
     else:
-        checks.append({"id": "artifact.digest_match", "passed": True, "detail": "未提供实际工件时仅校验声明格式"})
+        checks.append({"id": "artifact.digest_match", "passed": False,
+                       "detail": "仅核对声明格式/一致性，未从实际工件独立计算摘要"})
 
     sig_state = str(payload.get("signatureState") or "unknown")
-    if sig_state == "verified":
-        checks.append({"id": "signature", "passed": True, "detail": "签名已通过本机信任公钥验证"})
-    elif payload.get("signature"):
-        checks.append({"id": "signature", "passed": False, "detail": f"签名状态为 {sig_state}，未验证"})
-        findings.append({"severity": "blocking", "code": "signature_unverified", "detail": "签名未验证"})
+    if payload.get("signature") or sig_state == "verified":
+        checks.append({"id": "signature", "passed": False, "detail": "当前入口无真实公钥验证；声明不能证明签名"})
+        findings.append({"severity": "blocking", "code": "signature_unverified", "detail": "签名未真实验证"})
     else:
         checks.append({"id": "signature", "passed": False, "detail": "未提供签名（仅告警，不视为已验证）"})
         findings.append({"severity": "warning", "code": "signature_missing", "detail": "未提供签名"})
@@ -225,7 +225,7 @@ def view(row: SupplyReview) -> dict[str, Any]:
         "id": row.id, "itemKey": row.item_key, "kind": row.kind, "name": row.name,
         "source": row.source, "version": row.version, "commit": row.commit,
         "artifactDigest": row.artifact_digest, "state": row.state, "cacheKey": row.cache_key,
-        "policyVersion": row.policy_version, "checks": list(row.checks or []),
+        "policyVersion": row.policy_version, "metadataOnly": True, "checks": list(row.checks or []),
         "findings": list(row.findings or []), "permissions": list(row.permissions or []),
         "dataScope": row.data_scope, "approvedBy": row.approved_by,
         "approvedAt": iso(row.approved_at) if row.approved_at else None,
@@ -289,7 +289,7 @@ async def review(db: AsyncSession, payload: dict) -> dict[str, Any]:
     row.permissions = sorted({str(p) for p in (payload.get("permissions") or [])})
     row.data_scope = str(payload.get("dataScope") or "")
     row.cache_key = key
-    row.policy_version = str(payload.get("policyVersion") or POLICY_VERSION)
+    row.policy_version = POLICY_VERSION
     row.checks = analysis["checks"]
     row.findings = analysis["findings"]
     row.updated_at = utcnow()
@@ -313,6 +313,8 @@ async def _get(db: AsyncSession, review_id: int) -> SupplyReview:
 
 async def approve(db: AsyncSession, review_id: int, approved_by: str = "user") -> dict:
     row = await _get(db, review_id)
+    if row.policy_version != POLICY_VERSION:
+        raise SupplyError("review_stale", "安全审核规则已更新，请重新审核")
     if row.state not in ("reviewed",):
         raise SupplyError("not_reviewed", f"当前状态 {row.state} 不能批准（需为 reviewed）")
     if any(f.get("severity") == "blocking" for f in (row.findings or [])):
@@ -329,6 +331,8 @@ async def enable(db: AsyncSession, review_id: int, *, grant: dict | None = None,
     row = await _get(db, review_id)
     if row.state == "revoked":
         raise SupplyError("revoked", f"审核已撤销：{row.revoked_reason or 'revoked'}")
+    if row.policy_version != POLICY_VERSION:
+        raise SupplyError("review_stale", "安全审核规则已更新，请重新审核")
     if row.state != "approved":
         raise SupplyError("not_approved", f"当前状态 {row.state} 未批准启用")
     if grant is not None:
@@ -337,7 +341,9 @@ async def enable(db: AsyncSession, review_id: int, *, grant: dict | None = None,
         if (tools is not None and row.kind not in tools and row.item_key not in tools) or (
                 ops is not None and not set(ops) & {"install", "enable", "extension"}):
             raise SupplyError("grant_denied", "本次调用授权不包含启用该内容的范围", 403)
-    if actual_digest is not None and actual_digest != row.artifact_digest:
+    if actual_digest is None:
+        raise SupplyError("digest_unknown", "缺少安装工件摘要，拒绝启用；当前元数据审核不是验签")
+    if actual_digest != row.artifact_digest:
         # Installed artifact differs from the reviewed one: invalidate immediately.
         row.state = "revoked"
         row.revoked_reason = "digest_mismatch"
@@ -368,6 +374,8 @@ async def check_enable(db: AsyncSession, item_key: str, *, grant: dict | None = 
         return {"allowed": False, "code": "revoked", "reason": f"审核已撤销：{row.revoked_reason}"}
     if row.state == "blocked":
         return {"allowed": False, "code": "blocked", "reason": "静态检查存在阻断风险"}
+    if row.policy_version != POLICY_VERSION:
+        return {"allowed": False, "code": "review_stale", "reason": "需要按现行规则重新审核"}
     if row.state not in ("approved", "enabled"):
         return {"allowed": False, "code": "not_approved", "reason": f"当前状态 {row.state} 尚未批准"}
     if actual_digest is not None and actual_digest != row.artifact_digest:
@@ -382,7 +390,10 @@ async def check_enable(db: AsyncSession, item_key: str, *, grant: dict | None = 
         if (tools is not None and row.kind not in tools and row.item_key not in tools) or (
                 ops is not None and not set(ops) & {"install", "enable", "extension"}):
             return {"allowed": False, "code": "grant_denied", "reason": "本次授权不包含启用该内容的范围"}
-    return {"allowed": True, "code": "ok", "reason": "审核有效且授权匹配", "review": view(row)}
+    if actual_digest is None:
+        return {"allowed": False, "code": "digest_unknown", "reason": "缺少工件摘要，无法核对"}
+    return {"allowed": True, "code": "ok", "reason": "元数据审核及提交摘要匹配；此接口不执行工件验签",
+            "metadataOnly": True, "review": view(row)}
 
 
 async def list_reviews(db: AsyncSession) -> list[dict]:

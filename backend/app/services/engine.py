@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +38,7 @@ from ..models import (
     Task,
     TaskEvent,
     TaskRun,
+    Team,
     UsageRecord,
 )
 from ..providers.base import CapabilityUnavailable, ProviderError, TaskRequest
@@ -59,6 +61,7 @@ from .worktree import (
     deliverables_satisfied,
     find_violations,
     paths_overlap,
+    path_allowed,
 )
 from ..utils import clip, iso, utcnow
 
@@ -599,40 +602,51 @@ class Engine:
         return effort.resolve_params(task, role, model, provider, platform_timeout_seconds=platform_timeout)
 
     async def _context_pack_for(self, task: Task, role: Role, wt_path: str, base_commit: str) -> dict | None:
+        from ..providers.workspace_tools import safe_path
+
+        if "read_files" not in (role.allowed_tools or []):
+            return None
         try:
-            root = Path(wt_path).resolve()
-            if not root.is_dir():
+            root = Path(wt_path)
+            safe_path(root)
+            if root != root.resolve() or not root.is_dir():
                 return None
             candidates: list[tuple[str, str]] = []
             seen: set[str] = set()
-            specs = [*(task.deliverables or []), *(task.allowed_paths or [])]
-            for spec in specs:
+            scope = (role.permissions or {}).get("allowed_paths") or []
+            for spec in [*(task.deliverables or []), *(task.allowed_paths or [])]:
                 if len(candidates) >= 20:
                     break
                 raw = str(spec).strip().replace("\\", "/")
-                if not raw or any(ch in raw for ch in "*?[]"):
+                if (not raw or raw in seen or not path_allowed(raw, task.allowed_paths or [])
+                        or (scope and not path_allowed(raw, scope))
+                        or any(ch in raw for ch in "*?[]")):
                     continue
-                target = (root / raw).resolve()
-                if not target.is_relative_to(root):
+                parts = raw.split("/")
+                if any(not part or part.startswith(".") or re.search(
+                        r"(?i)secret|credential|password|passwd|private.?key|token|id_rsa|id_ed25519|node_modules|venv",
+                        part) for part in parts):
                     continue
-                if target.is_file():
-                    files = [target]
-                elif target.is_dir():
-                    files = sorted(target.rglob("*"))[:20]
-                else:
-                    continue
-                for path in files:
-                    if len(candidates) >= 20 or not path.is_file() or path.is_symlink():
+                target = root
+                try:
+                    for part in parts:
+                        target /= part
+                        safe_path(target)
+                    if (not target.is_relative_to(root) or not target.resolve().is_relative_to(root)
+                            or not target.is_file() or target.stat().st_size > 64000
+                            or target.suffix.lower() not in {".py", ".md", ".txt", ".ts", ".tsx", ".js",
+                                ".rs", ".go", ".java", ".css", ".html", ".json"}):
                         continue
-                    try:
-                        rel = path.relative_to(root).as_posix()
-                        if rel in seen or path.stat().st_size > 64000:
-                            continue
-                        content = path.read_text("utf8", errors="replace")
-                    except OSError:
+                    content = target.read_text("utf8")
+                    # Avoid introducing unrequested credential-like data to model prompts.
+                    if redact(content) != content or re.search(
+                            r"(?i)BEGIN .*PRIVATE KEY|(?:secret|token|password|api[_-]?key|authorization)\s*['\"]?\s*[:=]\s*['\"]?\S+",
+                            content):
                         continue
-                    seen.add(rel)
-                    candidates.append((rel, content))
+                except (PermissionError, OSError, UnicodeDecodeError, ValueError):
+                    continue
+                seen.add(raw)
+                candidates.append((raw, content))
             if not candidates:
                 return None
             pack = context_pack.build(task=task, role=role, commit=base_commit, files=candidates,
@@ -648,11 +662,11 @@ class Engine:
         if not isinstance(raw, dict):
             raw = (provider.config or {}).get("call_upper_bound")
         estimates: dict[str, float] = {}
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
             estimates["credits"] = float(raw)
         elif isinstance(raw, dict):
             for unit, value in raw.items():
-                if unit in ("credits", "tokens", "usd") and isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 10_000_000:
+                if unit in ("credits", "tokens", "usd") and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 < value <= 10_000_000:
                     estimates[unit] = float(value)
         return estimates
 
@@ -661,35 +675,17 @@ class Engine:
         context = {"task": task.id, "account": account.id, "project": task.project_id,
                    "role": role.id, "model": model.id, "global": ""}
         acc["budgetContext"] = context
-        try:
-            await budget_service.check_caps(db, context)
-        except budget_service.BudgetError as exc:
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-            return exc.code, exc.message
+        estimates = self._budget_estimates(task, provider)
+        acc["budgetActual"] = {}
+        acc["budgetUnits"] = []
+        acc["budgetBounds"] = estimates
         try:
             await db.commit()
-        except Exception:
+            acc["budgetUnits"] = await budget_service.reserve_dispatch(
+                db, run_id=run.id, estimates=estimates, context=context)
+        except budget_service.BudgetError as exc:
             await db.rollback()
-        estimates = self._budget_estimates(task, provider)
-        acc["budgetUnits"] = list(estimates)
-        acc["budgetActual"] = {}
-        for unit, upper in estimates.items():
-            call_id = f"run-{run.id}:{unit}"
-            try:
-                await budget_service.reserve(db, call_id=call_id, upper_bound=upper, unit=unit, context=context)
-                await budget_service.mark_dispatched(db, call_id)
-            except budget_service.BudgetError as exc:
-                for done_unit in estimates:
-                    if done_unit == unit:
-                        break
-                    try:
-                        await budget_service.release(db, f"run-{run.id}:{done_unit}", "preempted")
-                    except Exception:
-                        pass
-                return exc.code, exc.message
+            return exc.code, exc.message
         return None
 
     async def _settle_budget(self, db: AsyncSession, run_id: int, acc: dict, objs: tuple = ()) -> None:
@@ -703,7 +699,12 @@ class Engine:
         actual = acc.get("budgetActual") or {}
         for unit in acc.get("budgetUnits") or []:
             try:
-                result = await budget_service.settle(db, f"run-{run_id}:{unit}", float(actual.get(unit, 0.0)), final=True)
+                # Missing usage is unknown. On interrupted/error runs keep unresolved
+                # liability; reporting a partial delta is not proof of final settlement.
+                if unit not in actual:
+                    continue
+                complete = not (acc.get("error") or acc.get("guard_fired") or acc.get("ledger_incomplete")) and bool(acc.get("result_text"))
+                result = await budget_service.settle(db, f"run-{run_id}:{unit}", float(actual[unit]), final=complete)
                 if result.get("overage"):
                     self.bus.publish("usage", {"budget_overage": True, "run_id": run_id, "unit": unit})
             except Exception:
@@ -739,7 +740,9 @@ class Engine:
         etype = str(getattr(ev, "type", "") or "")
         data = dict(getattr(ev, "data", None) or {})
         if etype in ("thinking", "log", "message", "params", "quota_cost", "usage", "session", "error"):
-            guard.touch_activity(kind="turn" if etype == "thinking" else "heartbeat")
+            guard.touch_activity()
+        if etype == "turn":
+            guard.touch_activity(kind="turn")
         if etype == "tool":
             tool = str(data.get("tool") or "tool")
             payload = data.get("input", data.get("path", ""))
@@ -784,6 +787,11 @@ class Engine:
             if code in ("stream_disconnected", "connection_error"):
                 guard.on_stream_disconnected()
             if code == "budget_exceeded":
+                guard.on_budget_blocked()
+        for unit in acc.get("budgetUnits", []):
+            actual = (acc.get("budgetActual") or {}).get(unit)
+            upper = (acc.get("budgetBounds") or {}).get(unit)
+            if actual is not None and upper is not None and actual > upper:
                 guard.on_budget_blocked()
         return guard.check()
 
@@ -1049,7 +1057,8 @@ class Engine:
                 cost_usd=(float(data["cost_usd"]) if data.get("cost_usd") is not None else None),
                 unit=str(data.get("unit") or "credits"),
                 source=str(data.get("source") or "provider_reported"),
-                is_estimated=bool(data.get("is_estimated", False)),
+                is_estimated=bool(data.get("is_estimated", False) or (
+                    data.get("cost_usd") is not None and provider.kind in ("openai_compatible", "codex"))),
                 note=clip(redact(str(data.get("note") or "")), 380),
             )
         except (TypeError, ValueError):
@@ -1069,6 +1078,8 @@ class Engine:
         try:
             await self._record_ledger(db, task, run, data, role, account, model, provider, data, acc)
         except Exception:
+            if acc is not None:
+                acc["ledger_incomplete"] = True
             logger.exception("usage ledger append failed for task %s", task.id)
         self.bus.publish("usage", {"record": usage_to_dict(rec), "account_id": account.id,
                                    "project_id": task.project_id})
@@ -1095,7 +1106,7 @@ class Engine:
             "observed_at": utcnow(),
             "price_version": str((provider.config or {}).get("price_version") or "") or None,
         }
-        actual: dict[str, float] = {"tokens": 0.0, "credits": 0.0, "usd": 0.0}
+        actual: dict[str, float] = {}
         tin = int(data.get("tokens_in") or 0)
         tout = int(data.get("tokens_out") or 0)
         for metric, value, suffix in (("input_tokens", tin, "in"), ("output_tokens", tout, "out")):
@@ -1105,7 +1116,7 @@ class Engine:
                 **common, "metric": metric, "unit": "tokens", "basis": "delta",
                 "value": float(value), "event_key": f"{key_base}:{suffix}",
             })
-            actual["tokens"] += float(res.get("delta") or 0.0)
+            actual["tokens"] = actual.get("tokens", 0.0) + float(res.get("delta") or 0.0)
         credits = data.get("credits")
         credits_reported = data.get("credits_reported")
         if isinstance(credits, (int, float)) and not isinstance(credits, bool):
@@ -1114,14 +1125,17 @@ class Engine:
                     **common, "metric": "credits", "unit": "credits", "basis": "delta",
                     "value": float(credits), "event_key": f"{key_base}:credits",
                 })
-                actual["credits"] += float(res.get("delta") or 0.0)
+                actual["credits"] = actual.get("credits", 0.0) + float(res.get("delta") or 0.0)
         cost = data.get("cost_usd")
         if isinstance(cost, (int, float)) and not isinstance(cost, bool):
             res = await ledger.record_observation(db, {
                 **common, "metric": "cost_usd", "unit": "usd", "currency": "USD", "basis": "delta",
+                "source": "estimated" if provider.kind in ("openai_compatible", "codex") or data.get("is_estimated") else ledger_source,
+                "confidence": "estimated" if provider.kind in ("openai_compatible", "codex") or data.get("is_estimated") else confidence,
                 "value": float(cost), "event_key": f"{key_base}:usd",
             })
-            actual["usd"] += float(res.get("delta") or 0.0)
+            if provider.kind not in ("openai_compatible", "codex") and not data.get("is_estimated"):
+                actual["usd"] = actual.get("usd", 0.0) + float(res.get("delta") or 0.0)
         thread_total = data.get("thread_total")
         if isinstance(thread_total, (int, float)) and not isinstance(thread_total, bool) and thread_total >= 0:
             await ledger.record_observation(db, {
@@ -1137,8 +1151,7 @@ class Engine:
         if acc is not None:
             bucket = acc.setdefault("budgetActual", {})
             for unit, value in actual.items():
-                if value:
-                    bucket[unit] = float(bucket.get(unit) or 0.0) + value
+                bucket[unit] = float(bucket.get(unit) or 0.0) + value
 
     async def _execute(self, task_id: int) -> None:
         async with self.sf() as db:
@@ -1155,6 +1168,16 @@ class Engine:
                 await self._precheck_fail(db, task, "role_unbound", "角色未完整绑定平台、账号与模型")
                 return
 
+            team = await db.get(Team, task.team_id) if task.team_id else None
+            if team is not None and team.archived_at is not None:
+                await self._precheck_fail(db, task, "team_archived", "团队已归档")
+                return
+            if (provider.is_mock or provider.kind == "mock") and not self.settings.allow_mock:
+                await self._precheck_fail(db, task, "mock_disabled", "生产环境禁止执行模拟平台")
+                return
+            if not provider.enabled or not model.available or account.status in ("disabled", "unavailable", "auth_expired", "quota_exceeded"):
+                await self._block(db, task, "binding_unavailable", "运行前平台、账号或模型已不可用")
+                return
             denial = runtime.task_denial(role, task)
             if denial:
                 await self._precheck_fail(db, task, "permission_denied", denial)
@@ -1248,7 +1271,8 @@ class Engine:
                 "audit_round": int((task.audit_report or {}).get("round") or 0),
                 "execution_params": params,
             }
-            pack = await self._context_pack_for(task, role, wt_path, base_commit)
+            # Delegated adapters receive only the inputs pinned by the signed grant.
+            pack = None if lease else await self._context_pack_for(task, role, wt_path, base_commit)
             if pack:
                 context["context_pack"] = pack
             req = self._request_of(task, project, role, account, model, run.id, "execute", attempt,
@@ -1334,23 +1358,15 @@ class Engine:
                 if stream is None:
                     stream = (delegation.restricted(self,adapter,req,lease,acc)
                               if lease else adapter.start_task(req))
-                try:
-                    async for ev in stream:
-                        await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
-                        trigger = self._guard_observe(acc, ev, wt_path)
-                        if trigger is not None:
-                            guard_fired = trigger
-                            break
-                finally:
-                    aclose = getattr(stream, "aclose", None)
-                    if aclose is not None:
-                        try:
-                            await aclose()
-                        except Exception:
-                            pass
+                async def handle_event(ev):
+                    await self._handle_event(db, task, run, ev, acc, role, account, model, provider)
+                    return self._guard_observe(acc, ev, wt_path)
+                await watchdog.consume_guarded(stream, guard, handle_event)
                 if guard_fired is None and self._should_sync_quota(db, account, provider, acc):
                     await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)
                     await self._refresh_account(db, account)
+            except watchdog.GuardStopped as exc:
+                guard_fired = exc.trigger
             except CapabilityUnavailable:
                 acc["error"] = {"code": "capability_unavailable", "message": "平台不支持所需能力", "retryable": False}
             except ProviderError as exc:
@@ -1359,6 +1375,7 @@ class Engine:
             except Exception as exc:  # noqa: BLE001
                 acc["error"] = {"code": "provider_error", "message": redact(f"执行异常: {exc}"), "retryable": True}
                 await self._emit(db, task, run.id, "error", redact(f"执行异常: {exc}"), {"code": "provider_error"}, level="error")
+            acc["guard_fired"] = guard_fired
             await self._settle_budget(db, run.id, acc, (task, run, role, account, model, provider, project))
             if guard_fired is not None:
                 await self._guard_stop(db, task, run, acc, guard_fired, adapter)
@@ -1679,7 +1696,9 @@ class Engine:
         account = await db.get(Account, reviewer.account_id) if reviewer.account_id else None
         model = await db.get(ModelRecord, reviewer.model_id) if reviewer.model_id else None
         provider = await db.get(Provider, reviewer.provider_id) if reviewer.provider_id else None
-        if account is None or model is None or provider is None or not provider.enabled:
+        if (account is None or model is None or provider is None or not provider.enabled
+                or not model.available or account.provider_id != provider.id or model.provider_id != provider.id
+                or ((provider.is_mock or provider.kind == "mock") and not self.settings.allow_mock)):
             await self._set_status(db, task, "failed" if gated else "awaiting_approval",
                                    "审计角色绑定不完整或平台已停用，转人工验收", error_code=None)
             await db.commit()
@@ -1690,7 +1709,7 @@ class Engine:
                                    error_code="auth_expired")
             await self._emit(db, task, exec_run.id, "audit_error", "审计账号授权过期", {"code": "auth_expired"}, level="warning")
             return
-        if account.status == "disabled":
+        if account.status in ("disabled", "unavailable"):
             await self._set_status(db, task, "blocked", f"审计账号「{account.label}」已停用", error_code="account_disabled")
             return
         quota = await self._quota(db, account)
@@ -1750,7 +1769,7 @@ class Engine:
         guard = watchdog.Watchdog(
             params["tier"]["tier"], overrides=params["guard"]["limits"],
             requested_effort=params["effort"].get("requested"),
-            effort_source=str(params["effort"].get("source") or "tier"))
+            effort_source=str(params["effort"].get("source") or "tier"), require_artifact=False)
         guard.sent_params = {"effort": params["effort"].get("sent")}
         acc: dict[str, Any] = {"result_text": "", "test_result": None, "error": None, "session_id": None,
                                "guard": guard, "plan": params, "budgetActual": {}, "budgetUnits": []}
@@ -1775,29 +1794,22 @@ class Engine:
             from . import delegation
             lease = await delegation.check(db, self, task, project)
             stream = delegation.restricted(self, adapter, req, lease, acc) if lease else adapter.start_task(req)
-            try:
-                async for ev in stream:
-                    await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
-                    trigger = self._guard_observe(acc, ev, wt_path)
-                    if trigger is not None:
-                        guard_fired = trigger
-                        break
-            finally:
-                aclose = getattr(stream, "aclose", None)
-                if aclose is not None:
-                    try:
-                        await aclose()
-                    except Exception:
-                        pass
+            async def handle_event(ev):
+                await self._handle_event(db, task, run, ev, acc, reviewer, account, model, provider)
+                return self._guard_observe(acc, ev, wt_path)
+            await watchdog.consume_guarded(stream, guard, handle_event)
             if guard_fired is None and self._should_sync_quota(db, account, provider, acc):
                 await quota_service.sync_after_run(self.sf, self.bus, account.id, provider.id)
                 await self._refresh_account(db, account)
+        except watchdog.GuardStopped as exc:
+            guard_fired = exc.trigger
         except CapabilityUnavailable:
             acc["error"] = {"code": "capability_unavailable", "message": "平台不支持审计调用", "retryable": False}
         except ProviderError as exc:
             acc["error"] = {"code": exc.code, "message": redact(str(exc)), "retryable": exc.retryable}
         except Exception as exc:  # noqa: BLE001
             acc["error"] = {"code": "provider_error", "message": redact(str(exc)), "retryable": True}
+        acc["guard_fired"] = guard_fired
         await self._settle_budget(db, run.id, acc, (task, run, reviewer, account, model, provider, project, exec_run))
         if guard_fired is not None:
             await self._guard_stop(db, task, run, acc, guard_fired, adapter)
@@ -1946,7 +1958,13 @@ class Engine:
             await db.commit()
             return
 
-        run.audit = verdict
+        prior_security_id = None
+        if not security:
+            from ..models import ReviewDecision
+            lead = await db.scalar(select(ReviewDecision).where(
+                ReviewDecision.task_id == task.id, ReviewDecision.reviewer_role == review.SECURITY_ROLE
+            ).order_by(ReviewDecision.id.desc()).limit(1))
+            prior_security_id = lead.reviewer_role_id if lead is not None else None
         recorded = await review.record_decision(
             db, task_id=task.id, run_id=run.id,
             reviewer_name=reviewer.name, reviewer_role=expected_review_role,
@@ -1954,7 +1972,17 @@ class Engine:
             base_sha=base_commit, head_sha=head_sha, diff=diff, report=verdict, legacy=True,
             executor_name=executor_role.name,
             session_id=run.session_id, executor_session_id=exec_run.session_id,
+            lead_reviewer_role_id=prior_security_id,
         )
+        if not recorded["validation"]["valid"]:
+            run.status = "failed"
+            run.error_code = "review_not_independent"
+            run.error = "审计角色或会话不独立"
+            run.audit = {"verdict": "invalid", "issues": verdict["issues"]}
+            await self._set_status(db, task, "failed", run.error, error_code=run.error_code)
+            await db.commit()
+            return
+        run.audit = verdict
         task.audit_report = {
             "round": audit_round, "verdict": verdict["verdict"], "summary": verdict["summary"],
             "issues": verdict["issues"], "raw_text": clip(text, 3000), "audited_at": iso(utcnow()),

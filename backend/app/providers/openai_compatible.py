@@ -242,6 +242,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 if size > 96000 or remaining <= size + 128:
                     raise ProviderError("上下文或本次运行的 token 预算不足", code="budget_exceeded")
                 payload["max_tokens"] = min(limit, remaining - size - 128)
+                yield ProviderEvent("turn", "开始兼容 API 请求", data={"turn": turn + 1})
                 text, thought, calls, usage, finish = "", "", {}, {}, None
                 received = 0
                 async with client.stream("POST", base + "/chat/completions", headers=self._headers(), json=payload) as resp:
@@ -323,9 +324,18 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     if self.authorize_turn:
                         await self.authorize_turn()
                     fn = call["function"]
-                    value = workspace.call(fn["name"], json.loads(fn["arguments"]))
+                    args = json.loads(fn["arguments"])
+                    value = workspace.call(fn["name"], args)
                     messages.append({"role":"tool","tool_call_id":call["id"],"content":value})
-                    yield ProviderEvent("log", "受限工具已执行 " + fn["name"])
+                    import hashlib
+                    path = args.get("path")
+                    yield ProviderEvent("tool", "受限工具已执行 " + fn["name"], data={
+                        "tool": fn["name"], "path": path,
+                        "result": hashlib.sha256(value.encode("utf8")).hexdigest()})
+                    if fn["name"] == "write_file" and value == "written":
+                        yield ProviderEvent("file_changed", "工作树文件已写入", data={"path": path})
+                    if fn["name"] == "verify" and value == "syntax passed":
+                        yield ProviderEvent("test_result", "内置语法验证通过", data={"passed": True, "commands": [path]})
             raise ProviderError("达到六轮请求上限", code="budget_exceeded")
 
 

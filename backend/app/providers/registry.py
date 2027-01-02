@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import ProviderAdapter
+from .base import CapabilityUnavailable, ProviderAdapter
 from .codex import CodexAdapter
 from .mock import MockAdapter
 from .openai_compatible import OpenAICompatibleAdapter
@@ -82,6 +82,9 @@ PROVIDER_KINDS = [
 
 
 def build_adapter(provider: Any, account: Any = None) -> ProviderAdapter:
+    from ..config import get_settings
+    if (provider.kind == "mock" or getattr(provider, "is_mock", False)) and not get_settings().allow_mock:
+        raise CapabilityUnavailable("start_task", "生产环境禁止调用模拟平台")
     cls = ADAPTERS.get(provider.kind)
     if cls is None:
         raise ValueError(f"未知的 Provider 类型: {provider.kind}")

@@ -13,6 +13,7 @@ validated non-empty artifact refreshes ``lastArtifact``.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from dataclasses import dataclass
@@ -50,12 +51,55 @@ class GuardTrigger:
         }
 
 
+class GuardStopped(Exception):
+    def __init__(self, trigger: dict):
+        super().__init__(trigger.get("message"))
+        self.trigger = trigger
+
+
+async def consume_guarded(stream, guard, handle, *, poll_seconds: float = 0.25):
+    """Consume a provider stream in ONE task, independently monitor silent time.
+
+    Provider generators may hold asyncio.timeout/task-local state across yields;
+    do not call anext from a succession of different tasks.
+    """
+    waiting_for_provider = True
+
+    async def consume():
+        nonlocal waiting_for_provider
+        try:
+            async for event in stream:
+                waiting_for_provider = False
+                trigger = await handle(event)
+                if trigger:
+                    raise GuardStopped(trigger)
+                waiting_for_provider = True
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if aclose:
+                await aclose()
+
+    worker = asyncio.create_task(consume())
+    try:
+        while not worker.done():
+            await asyncio.wait([worker], timeout=poll_seconds)
+            if not worker.done() and waiting_for_provider:
+                trigger = guard.check()
+                if trigger:
+                    raise GuardStopped(trigger)
+        await worker
+    finally:
+        if not worker.done():
+            worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
 class Watchdog:
     def __init__(self, tier: str = "S", *, clock=time.monotonic, overrides: dict | None = None,
-                 requested_effort: str | None = None, effort_source: str = "tier"):
+                 requested_effort: str | None = None, effort_source: str = "tier", require_artifact: bool = True):
         if tier not in TIERS:
             raise ValueError("未知档位")
         self.tier = tier
+        self.require_artifact = require_artifact
         self.limits = {**TIERS[tier], **(overrides or {})}
         self.clock = clock
         self.start = clock()
@@ -204,7 +248,7 @@ class Watchdog:
         if elapsed >= self.limits["deadlineSeconds"] + self._extension:
             return trigger("DEADLINE", "total_deadline", "任务总时限已到",
                            "停止执行，汇总最后有效进展与账目")
-        if self.last_artifact is None and elapsed >= self.limits["firstArtifactSeconds"]:
+        if self.require_artifact and self.last_artifact is None and elapsed >= self.limits["firstArtifactSeconds"]:
             return trigger("NO_ARTIFACT", "first_artifact_overdue", "已过首份有效产物时限仍无有效产物",
                            "停止空转，输出当前证据或明确阻塞原因")
         if progress_ago >= self.limits["noProgressSeconds"]:

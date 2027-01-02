@@ -110,12 +110,15 @@ def validate_report(report: Any, *, expected_role: str, base_sha: str = "", head
     else:
         for item in raw_checks:
             if isinstance(item, str) and item.strip():
-                checks.append({"name": item.strip()[:120], "command": "", "exitCode": None, "passed": True})
+                # A name alone is not evidence of a completed check.
+                errors.append("check_evidence_missing")
             elif isinstance(item, dict) and isinstance(item.get("passed"), bool):
                 exit_code = item.get("exitCode")
                 if exit_code is not None and (not isinstance(exit_code, int) or isinstance(exit_code, bool)):
                     errors.append("check_exit_code_invalid")
                     continue
+                if exit_code is not None and bool(item["passed"]) != (exit_code == 0):
+                    errors.append("check_result_inconsistent")
                 checks.append({
                     "name": str(item.get("name") or item.get("command") or "check")[:160],
                     "command": str(item.get("command") or "")[:300],
@@ -178,8 +181,8 @@ def validate_report(report: Any, *, expected_role: str, base_sha: str = "", head
         errors.append("reviewers_not_separate")
     if session_id and executor_session_id and session_id == executor_session_id:
         errors.append("session_not_separate")
-    if reviewer_name_expected and reviewer and reviewer != reviewer_name_expected and not reviewer:
-        errors.append("reviewer_missing")
+    if reviewer_name_expected and reviewer != reviewer_name_expected:
+        errors.append("reviewer_identity_mismatch")
 
     valid = not errors
     normalized = {
@@ -226,11 +229,22 @@ async def record_decision(db: AsyncSession, *, task_id: int, run_id: int | None,
                     "impact": str(item.get("impact") or "")[:500],
                     "fix": str(item.get("advice") or item.get("fix") or "")[:500],
                 })
+        if any(f["severity"] in ("critical", "major") for f in findings):
+            decision = "changes_requested"
+        errors = []
+        if reviewer_role_id is not None and reviewer_role_id == executor_role_id:
+            errors.append("not_independent")
+        if lead_reviewer_role_id is not None and reviewer_role_id == lead_reviewer_role_id:
+            errors.append("reviewers_not_separate")
+        if session_id and executor_session_id and session_id == executor_session_id:
+            errors.append("session_not_separate")
+        if errors:
+            decision = "invalid"
         row = ReviewDecision(
             task_id=task_id, run_id=run_id, reviewer_name=(reviewer_name or "reviewer")[:120],
             reviewer_role=reviewer_role, reviewer_role_id=reviewer_role_id, executor_role_id=executor_role_id,
             base_sha=base_sha, head_sha=head_sha, diff_digest=diff_digest(diff), checks=[], findings=findings,
-            decision=decision, report={**data, "legacyFormat": True}, invalid_reason="legacy_format",
+            decision=decision, report={**data, "legacyFormat": True}, invalid_reason="legacy_format" + (":" + ",".join(errors) if errors else ""),
             legacy_format=True,
         )
         db.add(row)
@@ -243,12 +257,12 @@ async def record_decision(db: AsyncSession, *, task_id: int, run_id: int | None,
             payload={"legacyFormat": True, "reviewId": row.id, "decision": decision},
         ))
         await db.flush()
-        return {"validation": {"valid": True, "decision": decision, "errors": [], "legacy": True},
+        return {"validation": {"valid": not errors, "decision": decision, "errors": errors, "legacy": True},
                 "review": view(row)}
     validation = validate_report(
         report, expected_role=reviewer_role, base_sha=base_sha, head_sha=head_sha, diff=diff,
         executor_name=executor_name, executor_role_id=executor_role_id, reviewer_role_id=reviewer_role_id,
-        lead_reviewer_role_id=lead_reviewer_role_id, session_id=session_id,
+        reviewer_name_expected=reviewer_name, lead_reviewer_role_id=lead_reviewer_role_id, session_id=session_id,
         executor_session_id=executor_session_id,
     )
     normalized = validation.get("report") or {}

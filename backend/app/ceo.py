@@ -42,7 +42,7 @@ def canonical(data):
 
 async def scope(db, project_id, team_id):
     project, team = await db.get(Project, project_id), await db.get(Team, team_id)
-    require(project and team and project.team_id == team_id and project.status == "active")
+    require(project and team and team.archived_at is None and project.team_id == team_id and project.status == "active")
     return project.created_at, team.created_at, project.path
 
 
@@ -54,6 +54,8 @@ async def model_pair(db, aid, mid):
     # Native mock providers are useful for isolated provisioning. All real
     # accounts must pass the same subscription-only identity policy as Dot.
     if provider.kind == "mock" and provider.is_mock and not account.credential_ref:
+        from .config import get_settings
+        require(get_settings().allow_mock)
         stamp = (provider.created_at, account.created_at, model.model_key)
     else:
         stamp = read_identity(provider, account, model)
@@ -71,15 +73,17 @@ async def business(db, engine, grant, op, args):
         name = validate_title(args[0], field="name")
         created = await create_team(TeamCreate(name=name), db)
         return {"team": created["id"], "bound": False}
-    if op in ("models", "bind", "prompt"):
+    if op == "models":
         models = []
         for (aid, mid), expected in grant["pairs"].items():
             stamp, account, model, provider = await model_pair(db, aid, mid)
             require(stamp == expected)
             models.append(dict(account=aid, model=mid, key=tag(model.model_key)))
-        if op == "models":
-            require(not args)
-            return models
+        require(not args)
+        return models
+    if op in ("bind", "prompt"):
+        # A change to an unrelated unavailable model must not block binding a
+        # different model. Enforce the pinned identity of the selected model.
         require(len(args) == (4 if op == "bind" else 3))
         rid, version = map(int, args[:2])
         role = await db.get(Role, rid)
@@ -91,13 +95,15 @@ async def business(db, engine, grant, op, args):
         if op == "bind":
             aid, mid = map(int, args[2:])
             require((aid, mid) in grant["pairs"])
-            _, account, model, provider = await model_pair(db, aid, mid)
+            stamp, account, model, provider = await model_pair(db, aid, mid)
+            require(stamp == grant["pairs"][aid, mid])
             if not provider.is_mock:
                 identity(provider, account, model)
             change = RoleUpdate(provider_id=account.provider_id, account_id=aid, model_id=mid)
         else:
             require(args[2].strip() and (role.account_id, role.model_id) in grant["pairs"])
-            _, account, model, provider = await model_pair(db, role.account_id, role.model_id)
+            stamp, account, model, provider = await model_pair(db, role.account_id, role.model_id)
+            require(stamp == grant["pairs"][role.account_id, role.model_id])
             if not provider.is_mock:
                 identity(provider, account, model)
             change = RoleUpdate(system_prompt=args[2])
@@ -189,7 +195,14 @@ async def business(db, engine, grant, op, args):
                 await lease.bind(db, [tid], grant["accounts"])
             return await lease.start(db, engine, task, await db.get(Project, pid), [str(pid), *args])
         if op == "stop":
-            require(len(args) == 1 and task.status in ("pending","draft","paused") and task.id not in engine._active)
+            require(len(args) == 1)
+            active_runner = engine._active.get(task.id)
+            if active_runner is not None and not active_runner.done():
+                require(task.status in ("running", "auditing"))
+                # The signed handler holds the engine mutex. Defer interruption
+                # until the nonce and transaction commit; runner cleanup needs SQLite.
+                return {"task": task.id, "status": "stop_requested", "confirmed": False}
+            require(task.status in ("pending", "draft", "paused"))
             await engine._set_status(db, task, "cancelled", "CEO 已取消未运行任务")
             return {"task": task.id, "status": task.status}
         if op == "pause":
@@ -476,6 +489,11 @@ def install(app, port, log, vault):
                 if op in WRITE:
                     persist(g)
                     await conn.commit()
+                    if op == "stop" and result.get("status") == "stop_requested":
+                        runner = app.state.engine._active.get(result["task"])
+                        if runner is not None and not runner.done():
+                            app.state.engine._mark_control(result["task"], "cancel")
+                            runner.cancel()
             require(live(g))
             status = 200
             return response

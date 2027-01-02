@@ -710,3 +710,10 @@ POST /api/tasks {"title":" 修复 登录  超时 ","role_id":2,"execution_plan":
 - 当前 Alembic 单头：`5e8c68bc826b`（链：`fcac41c50705 → 0462b9b07f73 → 1494c4b3ba9f → 218ef69601ca → 7c1a9e5d2b04 → 9d4e6f8a1b23 → 461a89876d1a → 6f584486f804 → 3bb7195ecb5d → 5e8c68bc826b`）。
 - 新表：`budget_policies`、`budget_reservations`、`usage_observations`、`usage_postings`、`usage_session_aliases`、`control_intents`、`run_snapshots`、`session_bindings`、`evidence`、`review_decisions`、`supply_reviews`；`tasks` 新增 `execution_plan`（默认 `{}`）与 `revision` 等，`teams` 新增 `archived_at`/`revision`。
 - 旧 `usage_records` 保持不动；新账本表初始为空（不重复计量）。旧任务可查询，旧授权不扩张、未决运行重启后恢复为 interrupted/pending 并写恢复事件。
+
+### 独立审计修订（候选）
+
+- CEO v2 的签名 stop 对已授权且正在执行的本 grant 任务可返回 status=stop_requested、confirmed=false；调用方须继续查 status 及真实运行终态，不提前显示已停止。模型 bind/prompt 逐项校对选中账号与模型指纹。
+- tools/authorize 的 previewOnly=true 表示预检结果，非所有原生 CLI 工具调用的强制授权。
+- supply/reviews 记录的 metadataOnly=true 表示仅元数据静态审查；自报 signatureState=verified 不认可为验签，缺 actualDigest 不得启用，旧策略版本须重新审核。摘要匹配不等于软件来源签名已验证。
+- 配置硬预算的调用缺对应单位预占上界会以 budget_bound_unknown 停止派发；不把未报量自动结算为零。外部 CLI 声明上界不是服务商保证的硬消费限制。
